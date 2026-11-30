@@ -2348,11 +2348,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "python-telegram-bot>=21.0.0,<22.0.0"
+          "value": "python-telegram-bot>=22.8,<23.0.0"
         },
         {
           "name": "specifier",
-          "value": ">=21.0.0,<22.0.0"
+          "value": ">=22.8,<23.0.0"
         },
         {
           "name": "autoyou:ecosystem",
@@ -3132,7 +3132,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-11-25T15:25:42+00:00",
+    "timestamp": "2026-11-30T02:36:08+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -3141,7 +3141,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:224313f1-9a72-44f0-98d4-a29f0d7ab9c1",
+  "serialNumber": "urn:uuid:5b20f166-a1f1-47b9-9395-b683866b00f6",
   "specVersion": "1.5",
   "version": 1
 }
