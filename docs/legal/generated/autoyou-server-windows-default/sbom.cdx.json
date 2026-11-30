@@ -2871,11 +2871,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "winrt-Windows.Devices.Bluetooth.Advertisement>=3.1; platform_system == \"Windows\" and python_version >= \"3.12\""
+          "value": "winrt-Windows.Devices.Bluetooth.Advertisement>=4!10.0.28000.2957; platform_system == \"Windows\" and python_version >= \"3.12\""
         },
         {
           "name": "specifier",
-          "value": ">=3.1"
+          "value": ">=4!10.0.28000.2957"
         },
         {
           "name": "autoyou:ecosystem",
@@ -3184,7 +3184,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-11-25T15:25:42+00:00",
+    "timestamp": "2026-11-30T02:36:18+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -3193,7 +3193,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:b7cd41fb-860b-41b2-90b0-312e13888224",
+  "serialNumber": "urn:uuid:ba42b595-d429-4ed9-b394-04ef351bdd8a",
   "specVersion": "1.5",
   "version": 1
 }
