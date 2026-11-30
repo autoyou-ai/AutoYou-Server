@@ -3198,9 +3198,9 @@ python-multipart==0.0.34 \
     #   -r requirements/base.txt
     #   google-adk
     #   mcp
-python-telegram-bot==21.11.1 \
-    --hash=sha256:17f933a7a0569f519d9b672e06d71c29ab3688f1ec575ba59a3ca37922481113 \
-    --hash=sha256:2abda5202f27a838f35e8140e5292af0f4f8fad6c2e5123b2defadd5f4e8ca02
+python-telegram-bot==22.8 \
+    --hash=sha256:42373918097f1b837cc4e717d588c19ea79651497ec712bb5b0c76e5e63c50e1 \
+    --hash=sha256:f9d3847fcb23ee603477e442800b33bb4adf851a73e0619d2050be879decf1ef
     # via -r requirements/messaging.txt
 pyttsx3==2.99 \
     --hash=sha256:a18a5601530a570c43491b4112887fc34c47e118fc937287db8d21905da1f74e \
