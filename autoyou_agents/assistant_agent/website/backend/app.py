@@ -429,7 +429,23 @@ def warm_ai_model() -> bool:
         return False
     import urllib.request
 
-    body = json.dumps({"model": model, "prompt": ""}).encode("utf-8")
+    from shared.ollama_context_policy import ollama_cpu_only, resolve_context_window, resolve_ollama_keep_alive
+
+    try:
+        config = _smc._runtime_server().STATE.config or {}
+        behavior = config.get("model_behavior") or {}
+        override = behavior.get("num_ctx") if isinstance(behavior, dict) else None
+    except (AttributeError, TypeError):
+        override = None
+    num_ctx, _ = resolve_context_window(model, override=override)
+    options = {"num_ctx": num_ctx}
+    if ollama_cpu_only(model):
+        options["num_gpu"] = 0
+    payload = {"model": model, "prompt": "", "options": options}
+    keep_alive = resolve_ollama_keep_alive()
+    if keep_alive is not None:
+        payload["keep_alive"] = keep_alive
+    body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(base + "/api/generate", data=body, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=AI_WARM_TIMEOUT_SECONDS) as response:  # noqa: S310 - own config
         response.read()

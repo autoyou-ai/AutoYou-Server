@@ -415,6 +415,16 @@
         <span class="sr-only">Close settings</span>
       </button>
     </div>
+    <section class="drawer-section" id="server-setup-section">
+      <h3>Server setup and voice devices</h3>
+      <p class="note">Set up the wake word, pair a compatible voice device, and manage connected devices on your AutoYou computer.</p>
+      <details id="server-setup-details">
+        <summary>Wake word and voice devices</summary>
+        <p class="note" id="server-setup-unavailable" hidden>Open the Assistant through the server admin page on this computer to manage voice devices.</p>
+        <iframe id="server-setup-frame" title="Server Assistant and voice device setup" allow="microphone" hidden></iframe>
+        <a id="server-setup-link" href="../../?assistant_setup=1" target="_blank" rel="noopener noreferrer">Open setup in a larger window</a>
+      </details>
+    </section>
     <section class="drawer-section">
       <h3>World &amp; interaction</h3>
       <label class="field">Robot interaction<select id="world-interaction"><option value="tap">Tap to talk</option><option value="wake_word">Wake word</option><option value="hold">Hold to talk</option><option value="off">Off (microphone button only)</option></select></label>
@@ -561,7 +571,7 @@
     <section class="drawer-section">
       <h3>Set on the server</h3>
       <dl class="facts" id="server-facts"></dl>
-      <p class="note">Only an admin on the AutoYou computer changes these: Admin page → Chat → Assistant mode. Whether this page needs an authenticator code is set under Website Apps.</p>
+      <p class="note">Only an admin on the AutoYou computer changes these. Use Server setup and voice devices above. Whether this page needs an authenticator code is set under Website Apps.</p>
     </section>
     <section class="drawer-section">
       <button type="button" class="text-btn" id="clear-btn">Clear the conversation on this device</button>

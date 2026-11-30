@@ -57,6 +57,22 @@ def test_cpp_does_not_silently_replace_an_unsupported_model_with_english():
         whisper_downloader.whisper_cpp_model("synthetic/unsupported")
 
 
+@pytest.mark.parametrize("language, confidence, hint, spoken", [
+    ("so", 0.6, "en-US", "en"),   # an unsure guess gives way to the owner's language
+    ("so", 0.6, "", ""),          # or to the voice's own choice
+    ("zu", 0.73, "so", ""),       # a hint the voice cannot speak is not used either
+    ("so", 1.0, "en", "so"),      # a certain one is kept, so the reply goes out as text
+    ("es", 0.3, "en", "es"),      # languages the voice knows are untouched
+    ("", 0.0, "en", ""),
+])
+def test_unsure_unspeakable_language_guess_does_not_silence_a_reply(monkeypatch, language, confidence, hint, spoken):
+    from shared import speech_language as module
+
+    monkeypatch.setattr(module, "_guesses", lambda text: [(language, confidence)])
+    supported = native_tts.model_languages("supertonic-3")
+    assert module.speakable_language("yooooooooooo", language, hint, supported) == spoken
+
+
 def test_system_voice_matching_ignores_an_english_selection_for_spanish():
     voices = [{"id": "english", "languages": "en-US"}, {"id": "spanish", "languages": [b"\x05es-MX"]}]
     assert matching_system_voice(voices, "es-ES", "english") == "spanish"
@@ -128,6 +144,24 @@ def test_disabled_download_never_accesses_network(tiny_catalog):
 def test_unknown_model_cannot_select_a_path_or_repository(tiny_catalog):
     with pytest.raises(ValueError, match="Unknown"):
         native_tts.ensure_model("../../outside")
+
+
+@pytest.mark.parametrize("hint", ["", "en-US"])
+def test_auto_tts_speaks_with_a_system_voice_when_the_language_guess_is_unsure(monkeypatch, tmp_path, hint):
+    from shared import speech_language as module
+
+    manager = audio_manager.AudioManager.__new__(audio_manager.AudioManager)
+    monkeypatch.setattr(audio_manager, "detect_language", lambda *args: "so")
+    monkeypatch.setattr(module, "_guesses", lambda text: [("so", 0.6)])
+    monkeypatch.setattr(audio_manager, "list_system_tts_voices", lambda: [{"id": "english", "languages": "en-US"}])
+    monkeypatch.setattr(native_tts, "model_installed", lambda model="supertonic-3": False)
+    monkeypatch.setattr(native_tts, "synthesize", lambda *args, **kwargs: pytest.fail("no offline model is installed"))
+    spoken = []
+    monkeypatch.setattr(manager, "_synthesize_system_tts",
+                        lambda text, path, settings: spoken.append(settings["tts"]["system_voice"]))
+    settings = normalize_speech_config({"stt": {"language": hint}})
+    manager._synthesize_auto_tts("yooooooooooo", str(tmp_path / "speech.wav"), settings)
+    assert spoken == ["english"]
 
 
 def test_auto_tts_downloads_for_reply_language_without_using_english_voice(monkeypatch, tmp_path):

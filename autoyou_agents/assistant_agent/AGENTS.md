@@ -254,3 +254,31 @@ wake capture; calls and Lobby microphone use retain priority. Closing or backgro
 the native Assistant releases its capture before computer listening resumes. Skin
 transfer never enables the computer's global listening switch. Trained model upload
 uses authenticated `POST /api/assistant/model`; viewer writes remain forbidden.
+
+## 7. Speaker devices (`device_link/`)
+
+Small voice devices on the home network - ESP32 boards running `autoyou-esp32`,
+or stock XiaoZhi firmware when the owner allows it - pair with a six-digit code
+and talk to this agent. The wire contract is `device_link/PROTOCOL.md`.
+
+| Module | Role |
+|---|---|
+| `settings.py`, `registry.py` | Off by default; paired devices keep only a token digest. Storage follows `AUTOYOU_TEST_ROOT` |
+| `pairing.py` | The code both sides derive from the certificate; rate limits |
+| `service.py`, `web.py` | HTTPS (8470) and pairing (8471) listeners in the server process, mDNS, firmware updates |
+| `session.py`, `audio.py`, `protocol.py` | XiaoZhi voice sessions: Opus, end of speech, spoken replies |
+| `turns.py` | Everything borrowed from the server: speech recognition, noise filter, voice, wake arbiter, chat |
+| `hub.py`, `mcp.py` | The idle control link, device tools and announcements |
+| `worker.py` | This agent's speaker tools (`assistant_set_speaker`, ...) |
+
+Rules for changes:
+
+- A spoken question must stay an Assistant mode turn
+  (`metadata.assistant_turn`), so every change to this agent applies to
+  speakers too. `tests/server/assistant_devices/` checks it.
+- Voice behaviour shared with the website (silence filtering, warm-up, speech)
+  comes from `website/backend/app.py`; change it there, not in `turns.py`.
+- Pairing, removing and controlling devices need an admin on this computer
+  (`routers/assistant_devices.py`).
+- Never send audio or tokens of an `autoyou-esp32` device over the plain
+  pairing listener.

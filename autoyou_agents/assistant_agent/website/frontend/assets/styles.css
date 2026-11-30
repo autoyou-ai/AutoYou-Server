@@ -319,12 +319,17 @@ body.keyboard-open .conversation {
   animation: slide-in 0.25s ease-out;
 }
 .drawer[hidden] { display: none; }
+.drawer.setup-open { width: min(620px, 100%); }
 @keyframes slide-in { from { transform: translateX(24px); opacity: 0; } }
 .drawer-head { display: flex; align-items: center; justify-content: space-between; }
 .drawer-head h2 { margin: 0; font-size: 1.3rem; }
 .drawer-section { padding: 14px 0; border-bottom: 1px solid var(--line); display: grid; gap: 10px; }
 .drawer-section:last-child { border-bottom: 0; }
 .drawer-section h3 { margin: 0; font-size: 0.8rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-faint); }
+#server-setup-details summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+#server-setup-frame { display: block; width: 100%; height: min(76vh, 860px); margin: 10px 0; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-1); }
+#server-setup-frame[hidden] { display: none; }
+#server-setup-link { display: inline-block; margin-top: 8px; color: var(--accent); }
 .switch { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; line-height: 1.35; }
 .switch input { width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--accent-2); flex: none; }
 .field { display: grid; gap: 6px; }

@@ -45,6 +45,7 @@ __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 
 import difflib
 import io
+import itertools
 import math
 import re
 import time
@@ -634,6 +635,7 @@ def build_model(
     readable message when there are not enough usable recordings.
     """
     usable: List[Tuple[np.ndarray, float, str]] = []
+    usable_indexes: List[int] = []
     rejected: List[Dict[str, Any]] = []
     for index, recording in enumerate(recordings):
         check = check_sample(recording)
@@ -646,38 +648,60 @@ def build_model(
             rejected.append({"index": index, **check.to_dict(), "problems": ["too_short"]})
             continue
         usable.append((features, check.duration_seconds, source))
+        usable_indexes.append(index)
     if len(usable) < MIN_TEMPLATES:
         raise ValueError(
             f"Need at least {MIN_TEMPLATES} clear recordings of the wake word; {len(usable)} were usable."
         )
     usable = usable[:MAX_TEMPLATES]
+    usable_indexes = usable_indexes[:MAX_TEMPLATES]
 
-    pairwise: List[float] = []
-    for i in range(len(usable)):
-        for j in range(i + 1, len(usable)):
-            distance = dtw_distance(usable[i][0], usable[j][0])
-            if math.isfinite(distance):
-                pairwise.append(distance)
+    distances = {
+        (i, j): dtw_distance(usable[i][0], usable[j][0])
+        for i in range(len(usable))
+        for j in range(i + 1, len(usable))
+    }
+    kept = list(range(len(usable)))
 
-    # Drop a recording that disagrees with all the others (a mis-capture), as
-    # long as enough remain.
-    if len(usable) > MIN_TEMPLATES:
+    # An unmatchable duration has no legal DTW path to any peer. Drop it only
+    # if a mutually comparable group can still train the model. Otherwise a
+    # lone long capture can expand the live detector's window for every word.
+    while len(kept) > MIN_TEMPLATES:
+        isolated = [
+            i for i in kept
+            if all(not math.isfinite(distances[min(i, j), max(i, j)]) for j in kept if j != i)
+        ]
+        if not isolated:
+            break
+        worst = isolated[0]
+        others = [i for i in kept if i != worst]
+        has_core = any(
+            all(math.isfinite(distances[i, j]) for i, j in itertools.combinations(group, 2))
+            for group in itertools.combinations(others, MIN_TEMPLATES)
+        )
+        if not has_core:
+            break
+        rejected.append({"index": usable_indexes[worst], "problems": ["inconsistent"]})
+        kept.remove(worst)
+
+    # Drop one additional recording that is comparable but disagrees with its
+    # peers, as long as enough remain.
+    if len(kept) > MIN_TEMPLATES:
         averages = []
-        for i in range(len(usable)):
-            distances = [dtw_distance(usable[i][0], usable[j][0]) for j in range(len(usable)) if j != i]
-            finite = [d for d in distances if math.isfinite(d)]
+        for i in kept:
+            finite = [distances[min(i, j), max(i, j)] for j in kept if j != i
+                      and math.isfinite(distances[min(i, j), max(i, j)])]
             averages.append(sum(finite) / len(finite) if finite else math.inf)
-        worst = int(np.argmax(averages))
+        worst_position = int(np.argmax(averages))
+        worst = kept[worst_position]
         median = float(np.median([a for a in averages if math.isfinite(a)] or [0.0]))
-        if math.isfinite(averages[worst]) and averages[worst] > 1.6 * median:
-            rejected.append({"index": worst, "problems": ["inconsistent"]})
-            usable.pop(worst)
-            pairwise = [
-                dtw_distance(usable[i][0], usable[j][0])
-                for i in range(len(usable))
-                for j in range(i + 1, len(usable))
-            ]
-            pairwise = [d for d in pairwise if math.isfinite(d)]
+        if math.isfinite(averages[worst_position]) and averages[worst_position] > 1.6 * median:
+            rejected.append({"index": usable_indexes[worst], "problems": ["inconsistent"]})
+            kept.remove(worst)
+
+    pairwise = [distances[i, j] for i, j in itertools.combinations(kept, 2)
+                if math.isfinite(distances[i, j])]
+    usable = [usable[i] for i in kept]
 
     if not pairwise:
         raise ValueError("The recordings are too different in length to compare; record the word the same way each time.")

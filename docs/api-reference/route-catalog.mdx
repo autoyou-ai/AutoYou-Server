@@ -11,7 +11,7 @@ This page lists every route declared in `routers/`: the FastAPI decorator routes
 
 A route registered on both the admin app and the auth app appears once for each. Summaries come from each handler's docstring, or its name when it has none. Paths in `{braces}` are path parameters. Request and response shapes are in the handlers; this catalog records which routes exist, not their payloads.
 
-Routes counted (Admin app: 328, Admin and auth apps: 3, AI Agent worker: 9, Auth app: 23).
+Routes counted (Admin app: 339, Admin and auth apps: 3, AI Agent worker: 9, Auth app: 23).
 
 ## Admin and configuration
 
@@ -312,6 +312,24 @@ The wake word: settings, recordings, training, testing, the model for in-browser
 | Admin app | `POST` | `/api/assistant-mode/train` | Train the wake word from the recordings and, when enabled, Voice Training clips. This computer only. |
 | Admin app | `POST` | `/api/assistant-mode/transcribe` | Local transcription for a wake heard by the admin page's own detector. |
 | Admin app | `POST` | `/api/assistant-mode/wake` | Assistant mode wake |
+
+## Speaker devices
+
+Hardware speakers for Assistant mode: turning the device service on, pairing by code, per-device settings, announcements, firmware updates, and removal. Source: `routers/assistant_devices.py`.
+
+| App | Method | Path | Summary |
+| :--- | :--- | :--- | :--- |
+| Admin app | `GET` | `/api/assistant-devices` | Speaker device service status, paired devices, and pending pairing requests. |
+| Admin app | `POST` | `/api/assistant-devices/pair` | Approve the pending speaker that shows the typed 6-digit code. |
+| Admin app | `POST` | `/api/assistant-devices/pending/&#123;pair_id&#125;/reject` | Reject a pending pairing request. |
+| Admin app | `POST` | `/api/assistant-devices/settings` | Turn speaker devices on or off and change ports, discovery, or stock firmware support. |
+| Admin app | `DELETE` | `/api/assistant-devices/&#123;device_id&#125;` | Remove a speaker's pairing and disconnect it. |
+| Admin app | `POST` | `/api/assistant-devices/&#123;device_id&#125;` | Rename, enable, or disable a paired speaker. |
+| Admin app | `POST` | `/api/assistant-devices/&#123;device_id&#125;/announce` | Say a short message aloud on a connected speaker. |
+| Admin app | `POST` | `/api/assistant-devices/&#123;device_id&#125;/control` | Change a setting on a connected speaker or send it a command. |
+| Admin app | `DELETE` | `/api/assistant-devices/&#123;device_id&#125;/firmware` | Withdraw a firmware update that has not been installed. |
+| Admin app | `POST` | `/api/assistant-devices/&#123;device_id&#125;/firmware` | Send a firmware update; the request body is the application image (xiaozhi.bin). |
+| Admin app | `GET` | `/api/assistant-devices/&#123;device_id&#125;/tools` | List the controls a connected speaker offers. |
 
 ## Messaging connectors
 

@@ -572,6 +572,7 @@
             items.push(["red", "alert", S.walkError]);
         }
         if (summary && summary.worker && summary.worker.state === "indexing") { items.push(["blue", "refresh", "Finding new content from your agents…"]); }
+        if (summary && summary.worker && summary.worker.state === "organizing") { items.push(["blue", "refresh", summary.worker.message || "Organizing content…"]); }
         if (summary && summary.worker && summary.worker.scan_errors && summary.worker.scan_errors.length) { items.push(["amber", "alert", summary.worker.scan_errors.join(" · ")]); }
         if (summary && summary.abilities && summary.abilities.role !== "owner" && !summary.abilities.delete) {
             items.push(["gray", "lock", "Remote access is set to " + summary.abilities.role + ". " + (summary.abilities.edit ? "You can organize and add content, but not delete it." : "You can browse but not change content.")]);

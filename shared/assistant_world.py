@@ -221,7 +221,7 @@ def randomize_world(seed: Any = None) -> dict:
             "color": sky_color,
             "label": "Sky Light",
             "animation": "pulse",
-            "reaction": "spin",
+            "reaction": "grow" if sky_shape == "moon" else "spin",
             "sound": "bell",
         },
         {

@@ -633,6 +633,7 @@ class SessionExecutionManager:
         timeout_seconds: Optional[float] = None,
         label: str = "chat",
         request_id: Optional[str] = None,
+        cancel_on_abandon: bool = False,
     ) -> Any:
         if self._shutting_down:
             raise SessionTurnCancelledError(SessionExecutionStatus(
@@ -687,8 +688,19 @@ class SessionExecutionManager:
             queue_position=queue_position,
             metadata={"owner_key": identity.owner_key},
         )
-        await _maybe_await(on_status(queued_status) if on_status else None)
-        return await future
+        try:
+            await _maybe_await(on_status(queued_status) if on_status else None)
+            return await future
+        except asyncio.CancelledError:
+            if cancel_on_abandon:
+                # Only stop the turn submitted by this caller. A device can
+                # disconnect or time out while another turn is queued here.
+                turn.cancel_requested = True
+                if not future.done():
+                    future.cancel()
+                if ctx.active_turn is turn and ctx.active_task and not ctx.active_task.done():
+                    ctx.active_task.cancel()
+            raise
 
     async def cancel_turn(self, identity: UnifiedSessionIdentity) -> Dict[str, Any]:
         """Stop the active turn and discard queued turns for one conversation."""

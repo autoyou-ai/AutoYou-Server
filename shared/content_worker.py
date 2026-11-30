@@ -165,6 +165,11 @@ class ContentWorker:
                     rows = db.execute("""SELECT * FROM content WHERE deleted=0 AND
                         (processed_version<source_version OR organization_state IN ('waiting_model','failed')) AND retry_at<=?
                         ORDER BY retry_at,updated LIMIT ?""", (time.time(), limit)).fetchall()
+                if rows:
+                    self.state(library, state="organizing",
+                               message="Organizing content with local AI" if preferences["semantic_labels"]
+                               else "Organizing content from file details",
+                               last_scan=self.last_scan, scan_errors=self.last_scan_errors)
                 for row in rows:
                     if self.cancelled():
                         break

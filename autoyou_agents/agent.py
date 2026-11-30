@@ -4117,6 +4117,16 @@ def _is_music_agent_request(user_text: str) -> bool:
         direct_selection = normalized[direct_match.end():].strip(" .,:;!?\"'")
     return _is_audio_like_path(direct_selection)
 
+def _is_speaker_device_turn(state: Any, invocation_id: str) -> bool:
+    """A question from a speaker device, which has no browser to control."""
+    try:
+        from autoyou_agents.assistant_agent import assistant_tool
+
+        return bool(assistant_tool.claimed_speaker_device(state, invocation_id))
+    except Exception:
+        return False
+
+
 def _is_client_browser_control_request(user_text: str) -> bool:
     try:
         from autoyou_agents.client_browser_control_agent.agent import _is_client_browser_control_request as _is_request
@@ -4940,7 +4950,7 @@ async def _route_assistant_mode_turn(callback_context: Any, user_text: str, invo
     turn = assistant_tool.claim_turn(state, user_text, invocation_id)
     if not turn or not _is_runtime_agent_enabled(_ASSISTANT_RUNTIME_AGENT_NAME):
         return None
-    plan = assistant_tool.plan_request(turn["text"])
+    plan = assistant_tool.plan_request(turn["text"], speaker_device=str(turn.get("device") or ""))
     metadata = {
         "response_author": _ASSISTANT_RUNTIME_AGENT_NAME,
         "route_target": _ASSISTANT_RUNTIME_AGENT_NAME,
@@ -5103,6 +5113,7 @@ async def _root_router_before_model_callback(callback_context: Any, llm_request:
         )
         and _provider_requires_explicit_agent_tools()
         and not _looks_like_internet_agent_request(user_text)
+        and not _is_speaker_device_turn(callback_context.state, invocation_id)
         and _is_client_browser_control_request(user_text)
     ):
         if _is_runtime_agent_enabled(_CLIENT_BROWSER_RUNTIME_AGENT_NAME):

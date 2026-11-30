@@ -52,6 +52,7 @@ from routers.peer_rendezvous import register_routes as register_peer_rendezvous_
 from routers.moderation import register_routes as register_moderation_routes
 from routers.website_gateway import register_routes as register_website_gateway_routes
 from routers.assistant_mode import register_routes as register_assistant_mode_routes
+from routers.assistant_devices import register_routes as register_assistant_device_routes
 from routers.ai_opt_out import register_ai_opt_out_routes
 from routers.ai_agent import (
     attach_ai_agent_endpoints,
@@ -7833,6 +7834,7 @@ globals().update(register_peer_rendezvous_routes(admin_app, auth_app, sys.module
 globals().update(register_moderation_routes(admin_app, auth_app, sys.modules[__name__]))
 globals().update(register_website_gateway_routes(admin_app, auth_app, sys.modules[__name__]))
 globals().update(register_assistant_mode_routes(admin_app, auth_app, sys.modules[__name__]))
+globals().update(register_assistant_device_routes(admin_app, sys.modules[__name__]))
 
 # AI training opt-out: serves /.well-known/ai.txt, /robots.txt, and injects
 # X-Robots-Tag + TDM-Reservation headers on every response.

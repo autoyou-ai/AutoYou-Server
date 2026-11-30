@@ -155,6 +155,85 @@ async def test_session_turn_can_be_cancelled_by_the_active_conversation():
 
 
 @pytest.mark.asyncio
+async def test_abandoned_device_turn_stops_only_its_own_handler():
+    manager = SessionExecutionManager(queue_limit=3, default_turn_timeout_seconds=2.0)
+    identity = manager.bind_transport_owner("local", "synthetic-speaker", raw_session_id="synthetic-session")
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def first():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    running = asyncio.create_task(manager.submit_turn(identity, first, cancel_on_abandon=True))
+    await asyncio.wait_for(started.wait(), 1)
+    queued = asyncio.create_task(manager.submit_turn(identity, lambda: asyncio.sleep(0, result="next")))
+    await asyncio.sleep(0)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    await asyncio.wait_for(stopped.wait(), 1)
+    assert await asyncio.wait_for(queued, 1) == "next"
+    await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_abandoned_queued_device_turn_does_not_stop_active_turn():
+    manager = SessionExecutionManager(queue_limit=3, default_turn_timeout_seconds=2.0)
+    identity = manager.bind_transport_owner("local", "synthetic-speaker", raw_session_id="synthetic-session")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    queued_called = False
+
+    async def first():
+        started.set()
+        await release.wait()
+        return "completed"
+
+    async def queued_handler():
+        nonlocal queued_called
+        queued_called = True
+
+    running = asyncio.create_task(manager.submit_turn(identity, first))
+    await asyncio.wait_for(started.wait(), 1)
+    queued = asyncio.create_task(manager.submit_turn(identity, queued_handler, cancel_on_abandon=True))
+    await asyncio.sleep(0)
+    queued.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await queued
+    release.set()
+    assert await asyncio.wait_for(running, 1) == "completed"
+    assert await asyncio.wait_for(manager.submit_turn(identity, lambda: asyncio.sleep(0, result="next")), 1) == "next"
+    assert not queued_called
+    await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_other_transports_keep_existing_abandoned_turn_behavior():
+    manager = SessionExecutionManager(queue_limit=2, default_turn_timeout_seconds=2.0)
+    identity = manager.bind_transport_owner("local", "synthetic-client", raw_session_id="synthetic-session")
+    started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def handler():
+        started.set()
+        await release.wait()
+        finished.set()
+
+    running = asyncio.create_task(manager.submit_turn(identity, handler))
+    await asyncio.wait_for(started.wait(), 1)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert not finished.is_set()
+    release.set()
+    await asyncio.wait_for(finished.wait(), 1)
+    await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_session_cancel_stops_turn_before_provider_task_is_created():
     manager = SessionExecutionManager(queue_limit=2, default_turn_timeout_seconds=1.0)
     identity = manager.bind_transport_owner(
