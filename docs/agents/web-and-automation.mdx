@@ -13,7 +13,7 @@ This page is generated from the source with `python scripts/generate_reference_d
 
 ## `assistant_agent`
 
-Hands-free assistant for what the owner says after the wake word: opens web pages in the Browser agent's Docker desktop and reads them, focuses or lists desktop windows, hands code-to-automate requests to Pi, and otherwise answers from the recent chat, shared files and the live camera picture.
+Hands-free assistant for what the owner says after the wake word: opens web pages in the Browser agent's Docker desktop and reads them, focuses or lists desktop windows, adjusts paired speaker devices, hands code-to-automate requests to Pi, and otherwise answers from the recent chat, shared files and the live camera picture.
 
 - **Location:** `autoyou_agents/assistant_agent/`
 - **Website:** `/agent/assistant_agent/`
@@ -25,6 +25,9 @@ Hands-free assistant for what the owner says after the wake word: opens web page
 | `assistant_open_web_page` | Open a web page in the browser desktop and read its title (and text). |
 | `assistant_list_windows` | List the windows open on this computer. |
 | `assistant_focus_window` | Bring the window whose title (or app name) matches ``title`` to the front. |
+| `assistant_list_speakers` | List the paired speaker devices (ESP32), whether they are online, and their settings. |
+| `assistant_set_speaker` | Change one setting on a paired speaker device. |
+| `assistant_announce_on_speaker` | Say a short message aloud on a paired speaker device. |
 | `get_current_datetime` | &nbsp; |
 
 ## `browser_agent`
@@ -58,7 +61,11 @@ Internet search, web browsing, web scraping, and content retrieval. Use for: sea
 | Declared tool | Summary |
 | :--- | :--- |
 | `ingest_attachments` | Accept path-backed attachments for internet tasks (e.g., reverse image search). |
+| `research_web` | Deep single-call web research: searches multiple sanctioned providers, fetches top diverse pages in parallel, and indexes them into Research RAG. |
 | `internet_search` | Search Internet for information and return results with URLs, titles, and descriptions (async). |
+| `fetch_webpage` | Fast HTTP-first webpage, RSS/Atom feed, or JSON reader with automatic Research RAG indexing and optional SPA fallback. |
+| `fetch_webpages_batch` | Fetch up to 6 URLs concurrently via fast HTTP and index their full text into Research RAG. |
+| `query_research_memory` | Query the full indexed text of web pages already fetched in this session using BM25/FTS5 RAG (zero network calls). |
 | `scrape_website` | Read a web page and return its text, links and metadata (async). |
 | `take_screenshot` | Take a screenshot of a webpage (async). |
 | `navigate_page` | Navigate and interact with a webpage by performing actions like clicking and typing (async). |

@@ -2194,7 +2194,13 @@ def register_routes(
                 "Modern admin UI assets are missing. Reinstall or rebuild the bundled assets.",
                 status_code=503,
             )
-        return server._set_no_store_headers(HTMLResponse(server._build_admin_ui_shell_html()))
+        response = server._set_no_store_headers(HTMLResponse(server._build_admin_ui_shell_html()))
+        if request.query_params.get("assistant_setup") == "1":
+            # The Assistant website embeds this authenticated view on the same
+            # origin. Do not allow an unrelated website to frame its controls.
+            response.headers["X-Frame-Options"] = "SAMEORIGIN"
+            response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
+        return response
 
     @admin_app.get("/admin")
     async def admin_dashboard_shell_alias(request: Request):

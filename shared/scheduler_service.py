@@ -573,6 +573,8 @@ def _reply_target_delivery_key(reply_target: Dict[str, Any]) -> str:
         return "telegram_user"
     if transport in {"whatsapp", "signal"}:
         return f"{transport}:{normalized.get('to')}"
+    if transport == "speaker":
+        return f"speaker:{normalized.get('device')}"
     if transport == "webrtc":
         session_id = str(normalized.get("session_id") or "").strip()
         owner_key = str(normalized.get("owner_key") or "").strip()
@@ -1157,6 +1159,9 @@ def _reply_target_display_label(reply_target: Optional[Dict[str, Any]]) -> str:
         if recipient:
             return f"{transport.title()} {recipient}"
         return transport.title()
+
+    if transport == "speaker":
+        return "Speaker device"
 
     if transport == "webrtc":
         session_id = str(normalized.get("session_id") or "").strip()
@@ -1765,6 +1770,11 @@ async def _deliver_reply_target_message(
             if not await service.send_message(reply_target["to"], normalized_message):
                 return {"status": "error", "message": "Failed to send Signal message."}
             return {"status": "success", "message": "Sent message via signal."}
+
+        if transport == "speaker":
+            from autoyou_agents.assistant_agent.device_link.service import announce_on_device
+
+            return await announce_on_device(str(reply_target.get("device") or ""), normalized_message)
 
         if transport == "webrtc":
             manager = getattr(server, "WEBRTC", None)

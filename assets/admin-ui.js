@@ -214,6 +214,10 @@
     };
 
     var root = document.getElementById("autoyou-admin-root");
+    // The Assistant website hosts this existing setup panel in its settings.
+    // It is still served by the authenticated admin origin and uses the same
+    // local-admin checks as the rest of this page.
+    var assistantSetupView = new URLSearchParams(window.location.search).get("assistant_setup") === "1";
     var noticeTimer = null;
     var renderState = {
         markup: null,
@@ -5833,7 +5837,7 @@
     function assistantHeadingButton() {
         var status = assistantState().status;
         var on = Boolean(status && status.enabled);
-        return '<button type="button" class="ayu-chat-assistant-pill' + (on ? " on" : "") + '" data-action="assistant-panel-toggle" aria-expanded="' + (assistantState().open ? "true" : "false") + '" title="Set up the wake word and Assistant mode"><span></span>Assistant mode' + (on ? " · on" : " · set up") + '</button>';
+        return '<a class="ayu-chat-assistant-pill' + (on ? " on" : "") + '" href="' + assistantWebsitePath() + '?settings=server" target="_blank" rel="noopener noreferrer" title="Open Assistant settings and speaker devices"><span></span>Assistant &amp; devices' + (on ? " · on" : "") + '</a>';
     }
 
     // Only an admin on this computer (localhost) may change Assistant mode; the
@@ -5967,6 +5971,274 @@
             + '</div></details>';
     }
 
+    // ---- Speaker devices: ESP32 voice devices paired with the Assistant agent ------
+    function speakerState() {
+        if (!state.speakers) {
+            state.speakers = { data: null, loading: false, error: "", code: "", name: "", text: {}, timer: null, signature: "" };
+        }
+        return state.speakers;
+    }
+
+    function speakersApply(data, quiet) {
+        var speakers = speakerState();
+        speakers.data = data;
+        speakers.error = "";
+        var signature = JSON.stringify([data.running, data.error, data.settings, data.addresses, data.editable, data.assistant_mode_enabled, data.wake, data.appearance,
+            (data.pending || []).map(function (item) { return [item.pair_id, item.name, item.ready, item.approved]; }),
+            (data.devices || []).map(function (item) {
+                var status = item.status || {};
+                return [item.device_id, item.name, item.enabled, item.online, item.in_conversation, item.controllable, item.capabilities, item.firmware, item.pending_update, item.wake_revision, item.wake_supported, item.wake_active, item.appearance_revision, status.volume, status.brightness, status.display, status.theme, status.battery, status.charging, status.ip, status.robot_view, status.robot_full, status.robot_world];
+            })]);
+        var changed = signature !== speakers.signature;
+        speakers.signature = signature;
+        if (changed || !quiet) renderApp({ passive: true });
+    }
+
+    function speakersSchedule() {
+        var speakers = speakerState();
+        window.clearTimeout(speakers.timer);
+        speakers.timer = window.setTimeout(function () {
+            if (!assistantState().open || !document.querySelector("[data-role='assistant-speakers']")) return;
+            if (document.hidden) { speakersSchedule(); return; }
+            speakersLoad(true);
+        }, 4000);
+    }
+
+    async function speakersLoad(quiet) {
+        var speakers = speakerState();
+        if (speakers.loading) return;
+        speakers.loading = true;
+        try {
+            var data = await requestJson("/api/assistant-devices");
+            speakers.loading = false;
+            speakersApply(data, quiet);
+        } catch (error) {
+            speakers.error = (error && error.message) || "Speaker devices could not be loaded.";
+            speakers.loading = false;
+            if (!quiet) renderApp({ passive: true });
+        } finally {
+            speakers.loading = false;
+            speakersSchedule();
+        }
+    }
+
+    function speakerRange(device, setting, label, editable) {
+        var value = Number((device.status || {})[setting]);
+        var known = !isNaN(value);
+        var disabled = editable && device.controllable ? "" : " disabled";
+        return '<div class="ayu-field"><span class="ayu-field-label">' + label + (known ? " · " + value + "%" : "") + '</span><input type="range" min="0" max="100" step="5" aria-label="' + label + ' of ' + escapeHtml(device.name) + '" data-speaker-setting="' + setting + '" data-speaker-id="' + escapeHtml(device.device_id) + '" value="' + (known ? value : 50) + '"' + disabled + '></div>';
+    }
+
+    function speakerWakeNote(device, wake) {
+        if (device.kind === "xiaozhi" || !device.online || !wake || !wake.phrase) return "";
+        var text = device.wake_supported === false ? "This device has not reported support for the server wake word. Use its own controls to start a conversation."
+            : !wake.on_device ? "No trained wake word is available. Train one above if this device supports it."
+            : device.wake_revision === wake.revision && device.wake_active === false ? "The speaker could not activate this wake word. Retrain it or check the device."
+            : (device.wake_revision === wake.revision ? "Wake word loaded: “" + wake.phrase + "”. Test it on the speaker." : "Getting your wake word “" + wake.phrase + "”…");
+        return '<p class="ayu-assistant-note">' + escapeHtml(text) + '</p>';
+    }
+
+    function speakerDeviceMarkup(device, editable, wake, appearance) {
+        var status = device.status || {};
+        var capabilities = device.capabilities;
+        var supports = function (name) { return capabilities == null || capabilities[name] === true; };
+        var id = device.device_id;
+        var presence = !device.enabled ? badge("Turned off", "amber") : (device.in_conversation ? badge("Talking", "green") : (device.online ? badge("Online", "green") : badge("Offline", "gray")));
+        var facts = [device.board, device.firmware ? "firmware " + device.firmware : "",
+            status.battery != null ? "battery " + Number(status.battery) + "%" + (status.charging ? ", charging" : "") : "",
+            status.ip || ""].filter(Boolean).join(" · ");
+        var stock = device.kind === "xiaozhi" ? '<p class="ayu-assistant-warning">Stock XiaoZhi firmware: its audio crosses your network unencrypted.</p>' : "";
+        var theme = "";
+        if (status.theme) {
+            theme = '<div class="ayu-field"><span class="ayu-field-label">Theme</span><select class="ayu-select" aria-label="Theme of ' + escapeHtml(device.name) + '" data-speaker-setting="theme" data-speaker-id="' + escapeHtml(id) + '"' + (editable && device.controllable ? "" : " disabled") + '>' + ["light", "dark"].map(function (name) { return '<option value="' + name + '"' + (status.theme === name ? " selected" : "") + '>' + (name === "light" ? "Light" : "Dark") + '</option>'; }).join("") + '</select></div>';
+        }
+        var robotView = "";
+        if (status.robot_view) {
+            var views = [["portrait", "Face and hands"]];
+            if (status.robot_full) views.push(["full", "Full body"]);
+            if (status.robot_world) views.push(["world", "World"]);
+            robotView = '<div class="ayu-field"><span class="ayu-field-label">Assistant view</span><select class="ayu-select" aria-label="Assistant view of ' + escapeHtml(device.name) + '" data-speaker-setting="robot_view" data-speaker-id="' + escapeHtml(id) + '"' + (editable && device.controllable ? "" : " disabled") + '>' + views.map(function (view) { return '<option value="' + view[0] + '"' + (status.robot_view === view[0] ? ' selected' : '') + '>' + view[1] + '</option>'; }).join("") + '</select><span class="ayu-field-hint">Appearance and world follow the Assistant website.</span></div>';
+        }
+        var appearanceNote = "";
+        if (device.online && device.kind !== "xiaozhi" && status.display !== false &&
+            (status.display === true || status.robot_view || status.brightness != null || typeof device.appearance_revision === "string")) {
+            var lookState = appearance || {};
+            var lookText = typeof device.appearance_revision !== "string" ? "This device has not reported support for appearance sync."
+                : lookState.state === "error" ? "Appearance sync could not be prepared. Check the server's browser and image dependencies."
+                : lookState.state === "rendering" ? "Preparing the Assistant appearance for this speaker."
+                : lookState.revision && lookState.revision === device.appearance_revision ? "Appearance is synced with the Assistant website."
+                : "Waiting to sync the Assistant appearance.";
+            appearanceNote = '<p class="ayu-assistant-note">' + escapeHtml(lookText) + '</p>';
+        }
+        var controls = device.controllable
+            ? '<div class="ayu-assistant-grid">' + (status.volume != null ? speakerRange(device, "volume", "Volume", editable) : "") + (status.brightness != null ? speakerRange(device, "brightness", "Brightness", editable) : "") + theme + robotView + '</div>'
+            : '<p class="ayu-assistant-note">' + (device.kind === "xiaozhi" ? "Stock firmware can be adjusted only while it is in a conversation." : device.online && !supports("controls") ? "This device does not provide remote settings." : "Settings appear when the device is online.") + '</p>';
+        var announce = device.online && device.kind !== "xiaozhi" && editable && supports("announce")
+            ? '<div class="ayu-assistant-step-row"><input class="ayu-input" type="text" maxlength="600" placeholder="Say something on this speaker" aria-label="Announcement for ' + escapeHtml(device.name) + '" data-speaker-field="text:' + escapeHtml(id) + '" value="' + escapeHtml(speakerState().text[id] || "") + '">' + button("Announce", "assistant-speaker-announce:" + id, "secondary", "wave", "sm") + '</div>'
+            : "";
+        var update = "";
+        if (device.pending_update) {
+            update = '<span class="ayu-assistant-note">Update ' + escapeHtml(device.pending_update.version) + ' installs at its next check.</span>' + button("Cancel update", "assistant-speaker-update-cancel:" + id, "ghost", "trash", "sm");
+        } else if (device.kind !== "xiaozhi" && supports("firmware_update")) {
+            update = '<label class="ayu-btn ayu-btn-ghost ayu-btn-sm ayu-speaker-file"><span>Update firmware…</span><input type="file" accept=".bin" data-speaker-file="' + escapeHtml(id) + '"></label>';
+        }
+        var actions = editable
+            ? '<div class="ayu-assistant-actions">' + button("Rename", "assistant-speaker-rename:" + id, "ghost", null, "sm")
+                + button(device.enabled ? "Turn off" : "Turn on", "assistant-speaker-enable-device:" + id, "ghost", "power", "sm")
+                + (device.online && device.kind !== "xiaozhi" && supports("restart") ? button("Restart", "assistant-speaker-restart:" + id, "ghost", null, "sm") : "")
+                + update
+                + button("Remove", "assistant-speaker-remove:" + id, "ghost", "trash", "sm") + '</div>'
+            : "";
+        return '<li class="ayu-speaker"><div class="ayu-speaker-head"><div><strong>' + escapeHtml(device.name) + '</strong><small>' + escapeHtml(facts) + '</small></div>' + presence + '</div>' + stock + speakerWakeNote(device, wake) + appearanceNote + controls + announce + actions + '</li>';
+    }
+
+    function speakerPendingMarkup(item, editable) {
+        var label = item.name || "New voice device";
+        var note = item.approved ? "Approved. Waiting for the device to finish." : (item.ready ? "The device is showing or speaking a code. Enter it above." : "Starting to pair…");
+        return '<li class="ayu-speaker-pending"><div><strong>' + escapeHtml(label) + '</strong><small>' + escapeHtml(note) + '</small></div>' + (editable ? button("Dismiss", "assistant-speaker-reject:" + item.pair_id, "ghost", "trash", "sm") : "") + '</li>';
+    }
+
+    function assistantSpeakersMarkup() {
+        var speakers = speakerState();
+        var data = speakers.data;
+        var open = '<details class="ayu-assistant-more" open data-role="assistant-speakers"><summary>Voice devices</summary><div class="ayu-assistant-more-body">';
+        var close = '</div></details>';
+        if (!data) {
+            if (!speakers.loading && !speakers.error) window.setTimeout(function () { speakersLoad(false); }, 0);
+            return open + '<div class="ayu-chat-history-loading"><div class="ayu-spinner"></div>' + escapeHtml(speakers.error || "Loading speaker devices…") + '</div>' + close;
+        }
+        if (!speakers.loading) speakersSchedule();
+        var editable = Boolean(data.editable);
+        var settings = data.settings || {};
+        var intro = '<p class="ayu-field-hint">Connect a voice device on your home network to talk with this computer’s assistant. No account is needed.</p>';
+        var address = (data.addresses || [])[0] || "";
+        var statusLine = settings.enabled
+            ? (data.running ? "Ready for devices on your home network." : "Not running.")
+            : "Off. No port is open.";
+        var power = '<div class="ayu-assistant-actions"><span class="ayu-assistant-note">' + escapeHtml(statusLine) + '</span>'
+            + (editable ? button(settings.enabled ? "Turn off" : "Turn on speaker devices", "assistant-speaker-enable", settings.enabled ? "ghost" : "primary", "power", "sm") : "") + '</div>';
+        var problems = (data.error ? '<p class="ayu-assistant-warning">' + escapeHtml(data.error) + '</p>' : "")
+            + (settings.enabled && !data.assistant_mode_enabled ? '<p class="ayu-assistant-warning">Assistant mode is off, so speakers cannot answer yet. Turn it on above.</p>' : "")
+            + (editable ? "" : '<p class="ayu-assistant-note">Only an admin on this computer (localhost) can pair or change speaker devices.</p>');
+        if (!settings.enabled) return open + intro + power + problems + close;
+        var pairForm = editable
+            ? '<div class="ayu-field"><span class="ayu-field-label">Add a device</span><div class="ayu-assistant-step-row ayu-speaker-pair"><input class="ayu-input" type="text" inputmode="numeric" autocomplete="off" maxlength="7" placeholder="6-digit code" aria-label="Pairing code" data-speaker-field="code" value="' + escapeHtml(speakers.code) + '"><input class="ayu-input" type="text" maxlength="40" placeholder="Name, e.g. Kitchen" aria-label="Device name" data-speaker-field="name" value="' + escapeHtml(speakers.name) + '">' + button("Pair", "assistant-speaker-pair", "primary", "shield", "sm") + '</div><span class="ayu-field-hint">Connect the device to the same network as this computer and start pairing on the device. Enter the code it shows or speaks.</span></div>'
+            : "";
+        var pending = (data.pending || []).length
+            ? '<ul class="ayu-speaker-list">' + data.pending.map(function (item) { return speakerPendingMarkup(item, editable); }).join("") + '</ul>'
+            : "";
+        var devices = (data.devices || []).length
+            ? '<ul class="ayu-speaker-list">' + data.devices.map(function (device) { return speakerDeviceMarkup(device, editable, data.wake, data.appearance); }).join("") + '</ul>'
+            : '<p class="ayu-assistant-note">No device is paired yet.</p>';
+        var stockUrl = settings.allow_stock_xiaozhi && address ? '<p class="ayu-assistant-note">In the device’s Wi-Fi setup page, set the OTA address to <code class="ayu-code">http://' + escapeHtml(address) + ':' + Number(settings.http_port) + '/xiaozhi/ota/</code></p>' : "";
+        var stock = '<label class="ayu-checkbox"><input type="checkbox" data-speaker-stock="1"' + (settings.allow_stock_xiaozhi ? " checked" : "") + (editable ? "" : " disabled") + '><div><span>Also allow stock XiaoZhi firmware</span><small>Unchanged XiaoZhi firmware can use this computer without reflashing. It cannot encrypt, so anyone on your Wi-Fi could listen. AutoYou firmware does not need this.</small></div></label>';
+        var networkDetails = '<details class="ayu-assistant-more"><summary>Connection details and other devices</summary><div class="ayu-assistant-more-body">'
+            + (address ? '<p class="ayu-assistant-note">Server address: ' + escapeHtml(address) + '</p>' : "") + stock + stockUrl + '</div></details>';
+        return open + intro + power + problems + pairForm + pending + devices + networkDetails + close;
+    }
+
+    async function speakersSend(url, payload, method) {
+        var options = { method: method || "POST", headers: { "Content-Type": "application/json" } };
+        if (payload !== undefined) options.body = JSON.stringify(payload);
+        var data = await requestJson(url, options);
+        if (data && data.devices) speakersApply(data, false);
+        return data;
+    }
+
+    async function handleSpeakerAction(action) {
+        var speakers = speakerState();
+        var data = speakers.data || {};
+        if (!data.editable) {
+            setNotice("error", "Only an admin on this computer (localhost) can change speaker devices.");
+            return;
+        }
+        var split = action.indexOf(":");
+        var verb = split < 0 ? action : action.slice(0, split);
+        var id = split < 0 ? "" : action.slice(split + 1);
+        var device = (data.devices || []).filter(function (item) { return item.device_id === id; })[0];
+        var base = "/api/assistant-devices/" + encodeURIComponent(id);
+        if (verb === "assistant-speaker-enable") {
+            var turnOn = !(data.settings && data.settings.enabled);
+            var saved = await speakersSend("/api/assistant-devices/settings", { enabled: turnOn });
+            setNotice(saved.error ? "error" : "success", saved.error || (turnOn ? "Speaker devices are on. If Windows asks, allow AutoYou on private networks." : "Speaker devices are off."));
+            return;
+        }
+        if (verb === "assistant-speaker-pair") {
+            var paired = await speakersSend("/api/assistant-devices/pair", { code: speakers.code, name: speakers.name });
+            speakers.code = "";
+            speakers.name = "";
+            setNotice("success", "Approved " + ((paired.approved && paired.approved.mac) || "the device") + ". It connects in a few seconds.");
+            renderApp({ passive: true });
+            return;
+        }
+        if (verb === "assistant-speaker-reject") {
+            await speakersSend("/api/assistant-devices/pending/" + encodeURIComponent(id) + "/reject", {});
+            return;
+        }
+        if (!device) return;
+        if (verb === "assistant-speaker-rename") {
+            var name = window.prompt("Name this speaker", device.name);
+            if (name && name.trim()) await speakersSend(base, { name: name.trim() });
+            return;
+        }
+        if (verb === "assistant-speaker-enable-device") {
+            await speakersSend(base, { enabled: !device.enabled });
+            return;
+        }
+        if (verb === "assistant-speaker-restart") {
+            await speakersSend(base + "/control", { command: "reboot" });
+            setNotice("success", device.name + " is restarting.");
+            return;
+        }
+        if (verb === "assistant-speaker-announce") {
+            var text = String(speakers.text[id] || "").trim();
+            if (!text) { setNotice("error", "Type what to say."); return; }
+            await speakersSend(base + "/announce", { text: text });
+            speakers.text[id] = "";
+            setNotice("success", "Announced on " + device.name + ".");
+            renderApp({ passive: true });
+            return;
+        }
+        if (verb === "assistant-speaker-update-cancel") {
+            await speakersSend(base + "/firmware", undefined, "DELETE");
+            return;
+        }
+        if (verb === "assistant-speaker-remove") {
+            if (!window.confirm("Remove " + device.name + "?\n\nIt stops working with this computer until it is paired again.")) return;
+            await speakersSend(base, undefined, "DELETE");
+            setNotice("success", device.name + " was removed.");
+        }
+    }
+
+    function speakerSettingChanged(target) {
+        var setting = target.getAttribute("data-speaker-setting");
+        var id = target.getAttribute("data-speaker-id");
+        var tools = { volume: "self.audio_speaker.set_volume", brightness: "self.screen.set_brightness", theme: "self.screen.set_theme", robot_view: "self.screen.set_robot_view" };
+        if (!tools[setting]) return;
+        var args = {};
+        args[setting] = (setting === "theme" || setting === "robot_view") ? target.value : Number(target.value);
+        speakersSend("/api/assistant-devices/" + encodeURIComponent(id) + "/control", { tool: tools[setting], arguments: args }).catch(function (error) {
+            setNotice("error", (error && error.message) || "The speaker did not change.");
+        });
+    }
+
+    async function speakerFirmwareChosen(target) {
+        var id = target.getAttribute("data-speaker-file");
+        var file = target.files && target.files[0];
+        target.value = "";
+        if (!file) return;
+        if (!window.confirm("Send " + file.name + " to this speaker?\n\nIt installs the image and restarts. Choose only a firmware built for this board.")) return;
+        try {
+            var data = await requestJson("/api/assistant-devices/" + encodeURIComponent(id) + "/firmware", {
+                method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file
+            });
+            speakersApply(data, false);
+            setNotice("success", data.installing ? "Installing version " + data.update.version + "…" : "Version " + data.update.version + " installs when the speaker next connects.");
+        } catch (error) {
+            setNotice("error", (error && error.message) || "The update could not be sent.");
+        }
+    }
+
     function assistantPanelMarkup() {
         var assistant = assistantState();
         if (!assistant.open) return "";
@@ -6013,10 +6285,12 @@
             + '<div class="ayu-assistant-status">' + badge(status.enabled ? "On" : "Off", status.enabled ? "green" : "gray") + badge(status.ready ? "Ready" : "Needs setup", status.ready ? "green" : "amber") + (editable ? "" : badge("View only", "gray")) + '</div></div>'
             + assistantLockNote(status)
             + unavailable
+            + (assistantSetupView ? assistantSpeakersMarkup() : "")
             + assistantFlowMarkup(status)
             + '<ol class="ayu-assistant-steps" aria-label="Set up the wake word">' + stepsMarkup + '</ol>'
             + permissions
             + assistantWebsiteMarkup(draft, editable)
+            + (assistantSetupView ? "" : assistantSpeakersMarkup())
             + fineTune
             + (editable ? '<div class="ayu-assistant-actions">' + button("Save settings", "assistant-save", "primary", "save", "sm") + '</div>' : "")
             + '<div class="ayu-assistant-foot"><p class="ayu-assistant-note">' + escapeHtml(liveLine) + '</p>' + button(listening ? "Stop listening here" : "Listen in this browser", "assistant-listen-toggle", listening ? "primary" : "ghost", "wave", "sm") + '</div>'
@@ -6065,13 +6339,12 @@
             return;
         }
         if (action === "assistant-open-setup") {
-            assistant.open = true;
-            setScreen("chat");
-            await assistantLoadStatus(true);
+            window.open(assistantWebsitePath() + "?settings=server", "_blank", "noopener,noreferrer");
             return;
         }
         if (action === "assistant-call-toggle") { assistantToggleCallMode(); return; }
         if (action === "assistant-test") { await assistantTest(); return; }
+        if (action.indexOf("assistant-speaker-") === 0) { await handleSpeakerAction(action); return; }
         if (action === "assistant-listen-toggle") {
             if (assistant.listen) await assistantStopListening();
             else await assistantStartListening();
@@ -6122,7 +6395,12 @@
             assistant.status = trained.status || assistant.status;
             assistant.draft = assistantDraftFromStatus(assistant.status);
             var report = trained.report || {};
-            setNotice("success", "Wake word trained from " + Number(report.templates || 0) + " recordings" + (report.voice_training_templates ? " and " + report.voice_training_templates + " Voice Training clips" : "") + ". Now test it.");
+            var skipped = Array.isArray(report.rejected) ? report.rejected.length : 0;
+            var similar = Array.isArray(report.warnings) && report.warnings.indexOf("similar_to_other_speech") >= 0;
+            var trainNote = "Wake word trained from " + Number(report.templates || 0) + " recordings" + (report.voice_training_templates ? " and " + report.voice_training_templates + " Voice Training clips" : "") + ".";
+            if (skipped) trainNote += " " + skipped + " recording" + (skipped === 1 ? " was" : "s were") + " not used. Use clear, consistent recordings.";
+            if (similar) trainNote += " It resembles other speech; clearer recordings may help.";
+            setNotice(skipped || similar ? "info" : "success", trainNote + " Now test it.");
             await assistantRefreshBrowserListener();
             return;
         }
@@ -6256,7 +6534,7 @@
             + button("Refresh", "chat-refresh", "ghost", "refresh", "sm") + '</div><label class="ayu-chat-search"><span>⌕</span><input data-role="chat-search" type="search" value="' + escapeHtml(chat.search || "") + '" placeholder="Search messages and sessions" aria-label="Search conversations"></label><div class="ayu-chat-filters">' + filters + '</div><div class="ayu-chat-history-list">'
             + (chat.loading && !chat.sessions.length ? '<div class="ayu-chat-history-loading"><div class="ayu-spinner"></div>Loading history…</div>' : chatSessionListMarkup())
             + '</div>' + chatSelfCardMarkup() + '</aside><section class="ayu-chat-thread">' + chatThreadHeadMarkup(serverName) + '<div class="ayu-chat-transcript" data-keep-scroll="chat-transcript:' + escapeHtml(String(chat.userId || "") + "/" + String(chat.sessionId || "")) + '">'
-            + assistantPanelMarkup() + renderChatCallCard() + '<div class="ayu-chat-message-list" data-role="chat-messages" aria-live="polite" aria-relevant="additions">' + messageMarkup + '</div>' + '</div><div class="ayu-chat-composer"' + (chat.view === "training" ? " hidden" : "") + '>' + replyContextMarkup + '<div class="ayu-chat-attachment-tray">' + composerAttachmentMarkup + recordingMarkup + assistantListeningMarkup() + '</div><textarea data-role="chat-input" rows="2" placeholder="Message ' + escapeHtml(serverName) + '…">' + inputValue + '</textarea><div class="ayu-chat-turn-controls" data-role="chat-turn-controls">' + chatTurnControlsMarkup() + '</div><div class="ayu-chat-composer-footer"><div class="ayu-chat-composer-tools"><button type="button" data-action="chat-file-select" aria-label="Attach file" title="Attach file">＋</button><button type="button" data-action="chat-record-toggle" class="' + (chat.recording ? "active" : "") + '" aria-label="Record voice note" title="Record voice note">♩</button><button type="button" data-action="chat-call-toggle" class="ayu-chat-call-tool" aria-label="Start voice call" title="Start voice call">◉</button><button type="button" data-action="assistant-listen-toggle" class="ayu-chat-assistant-tool' + (assistantState().listen ? " active" : "") + '" aria-label="Listen for the wake word" title="' + (assistantState().listen ? "Stop listening for the wake word" : "Listen for the wake word in this browser") + '">◎</button><input type="file" data-role="chat-file-input" multiple accept="image/*,video/*,audio/*,.pdf,.txt,.md,.csv,.json"></div><div class="ayu-chat-composer-hint">Enter to send · Shift+Enter for a new line</div>' + deviceReplyMarkup + '<button type="button" class="ayu-chat-send" data-action="chat-send" aria-label="Send message" title="Send message">↑</button></div></div></section></div></div>';
+            + renderChatCallCard() + '<div class="ayu-chat-message-list" data-role="chat-messages" aria-live="polite" aria-relevant="additions">' + messageMarkup + '</div>' + '</div><div class="ayu-chat-composer"' + (chat.view === "training" ? " hidden" : "") + '>' + replyContextMarkup + '<div class="ayu-chat-attachment-tray">' + composerAttachmentMarkup + recordingMarkup + assistantListeningMarkup() + '</div><textarea data-role="chat-input" rows="2" placeholder="Message ' + escapeHtml(serverName) + '…">' + inputValue + '</textarea><div class="ayu-chat-turn-controls" data-role="chat-turn-controls">' + chatTurnControlsMarkup() + '</div><div class="ayu-chat-composer-footer"><div class="ayu-chat-composer-tools"><button type="button" data-action="chat-file-select" aria-label="Attach file" title="Attach file">＋</button><button type="button" data-action="chat-record-toggle" class="' + (chat.recording ? "active" : "") + '" aria-label="Record voice note" title="Record voice note">♩</button><button type="button" data-action="chat-call-toggle" class="ayu-chat-call-tool" aria-label="Start voice call" title="Start voice call">◉</button><button type="button" data-action="assistant-listen-toggle" class="ayu-chat-assistant-tool' + (assistantState().listen ? " active" : "") + '" aria-label="Listen for the wake word" title="' + (assistantState().listen ? "Stop listening for the wake word" : "Listen for the wake word in this browser") + '">◎</button><input type="file" data-role="chat-file-input" multiple accept="image/*,video/*,audio/*,.pdf,.txt,.md,.csv,.json"></div><div class="ayu-chat-composer-hint">Enter to send · Shift+Enter for a new line</div>' + deviceReplyMarkup + '<button type="button" class="ayu-chat-send" data-action="chat-send" aria-label="Send message" title="Send message">↑</button></div></div></section></div></div>';
     }
 
     async function sendChatTurn() {
@@ -11372,7 +11650,9 @@
             root.innerHTML = "<div class=\"ayu-screen-loading\"><div class=\"ayu-loading-card\"><div class=\"ayu-spinner\"></div><h1>Loading admin shell</h1><p>Fetching the live bootstrap snapshot from the server.</p></div></div>";
             return;
         }
-        var markup = "<div class=\"ayu-shell" + (state.navOpen ? " nav-open" : "") + "\" data-screen=\"" + escapeHtml(state.screen) + "\">" + renderSidebar() + "<div class=\"ayu-backdrop\" data-action=\"close-nav\"></div><div class=\"ayu-main-wrap\">" + renderMobileBar() + "<main class=\"ayu-main\">" + renderSecureStorageAlert() + renderContextBar() + renderCurrentScreen() + "</main></div></div>" + renderNotice() + renderModal();
+        var markup = assistantSetupView
+            ? '<main class="ayu-assistant-embed">' + assistantPanelMarkup() + '</main>' + renderNotice() + renderModal()
+            : "<div class=\"ayu-shell" + (state.navOpen ? " nav-open" : "") + "\" data-screen=\"" + escapeHtml(state.screen) + "\">" + renderSidebar() + "<div class=\"ayu-backdrop\" data-action=\"close-nav\"></div><div class=\"ayu-main-wrap\">" + renderMobileBar() + "<main class=\"ayu-main\">" + renderSecureStorageAlert() + renderContextBar() + renderCurrentScreen() + "</main></div></div>" + renderNotice() + renderModal();
         // Polling often changes data that is not visible on the current screen.
         // Keep its DOM, scrolling, images, and file inputs mounted in that case.
         // Only a background render may be skipped. A render someone asked for must
@@ -13790,6 +14070,12 @@
             if (target.type === "range") renderApp({ passive: true });
             return;
         }
+        if (target.getAttribute("data-speaker-field")) {
+            var speakerField = target.getAttribute("data-speaker-field");
+            if (speakerField.indexOf("text:") === 0) speakerState().text[speakerField.slice(5)] = target.value;
+            else speakerState()[speakerField] = target.value;
+            return;
+        }
         if (target.getAttribute("data-role") === "chat-search") {
             state.chat.search = target.value;
             renderApp({ passive: true });
@@ -13901,6 +14187,14 @@
                 });
             }
             renderApp({ passive: true });
+            return;
+        }
+        if (target.getAttribute("data-speaker-setting")) { speakerSettingChanged(target); return; }
+        if (target.getAttribute("data-speaker-file")) { speakerFirmwareChosen(target); return; }
+        if (target.getAttribute("data-speaker-stock")) {
+            speakersSend("/api/assistant-devices/settings", { allow_stock_xiaozhi: target.checked }).catch(function (error) {
+                setNotice("error", (error && error.message) || "That setting could not be saved.");
+            });
             return;
         }
         if (target.getAttribute("data-role") === "chat-file-input") {
@@ -14158,6 +14452,11 @@
         }
         if (lastError) {
             root.innerHTML = "<div class=\"ayu-screen-loading\"><div class=\"ayu-loading-card\"><h1>Admin shell failed to load</h1><p>" + escapeHtml(lastError.message || String(lastError)) + "</p><p><a href=\"/\">Retry admin shell</a></p></div></div>";
+            return;
+        }
+        if (assistantSetupView) {
+            assistantState().open = true;
+            await assistantLoadStatus(true);
             return;
         }
         applyHashRoute();

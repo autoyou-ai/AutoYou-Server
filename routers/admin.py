@@ -16,6 +16,7 @@ import os
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -45,6 +46,33 @@ from shared.remote_access_policy import REMOTE_BROWSER_HEADER, REMOTE_BROWSER_VI
 __debug_provenance_x__ = "AUTOYOU-PROVENANCE-X-email-0c681cfb79557970d9459e4e"
 
 
+def _shared_admin_lifespan(previous_lifespan, content_worker, chat_jobs):
+    """Share one worker while HTTP and HTTPS serve the same admin app."""
+    active = 0
+    lock = threading.Lock()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        nonlocal active
+        async with previous_lifespan(app):
+            with lock:
+                if active == 0:
+                    content_worker.start()
+                active += 1
+            try:
+                yield
+            finally:
+                with lock:
+                    active -= 1
+                    last = active == 0
+                    if last:
+                        content_worker.stop()
+                if last:
+                    await chat_jobs.shutdown()
+
+    return lifespan
+
+
 def register_routes(
     admin_app: FastAPI,
     auth_app: FastAPI,
@@ -58,17 +86,7 @@ def register_routes(
     chat_jobs = AdminChatJobs()
     previous_lifespan = admin_app.router.lifespan_context
 
-    @asynccontextmanager
-    async def chat_lifespan(app):
-        async with previous_lifespan(app):
-            content_worker.start()
-            try:
-                yield
-            finally:
-                content_worker.stop()
-                await chat_jobs.shutdown()
-
-    admin_app.router.lifespan_context = chat_lifespan
+    admin_app.router.lifespan_context = _shared_admin_lifespan(previous_lifespan, content_worker, chat_jobs)
 
     def _chat_text(value: Any, fallback: str = "", limit: int = 256) -> str:
         text = " ".join(str(value or "").strip().split())

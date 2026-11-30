@@ -4,6 +4,7 @@ Every test runs in a throwaway AUTOYOU_TEST_ROOT with synthetic content only.
 """
 import io
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,37 @@ REMOTE = {"X-AutoYou-Remote-Browser": "webrtc"}
 
 def remote(role):
     return {**REMOTE, "X-AutoYou-Remote-Access-Role": role}
+
+
+def test_worker_reports_model_work_while_it_is_running(sandbox, monkeypatch):
+    from shared import content_worker
+
+    library = ContentLibrary()
+    library.publish("notes_agent", "synthetic-status", "Synthetic note", "note", source_text="Example")
+    entered, release = threading.Event(), threading.Event()
+    original = content_worker.suggest
+
+    def suggest(row, config, *, semantic=True):
+        if semantic:
+            entered.set()
+            assert release.wait(3)
+        return original(row, config, semantic=False)
+
+    monkeypatch.setattr(content_worker, "suggest", suggest)
+    monkeypatch.setattr(content_worker, "index_file", lambda row, cancelled: {})
+    worker = content_worker.ContentWorker()
+    thread = threading.Thread(target=lambda: worker.run_once(scan=False), daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(3)
+        status = content_index.summary(library)["worker"]
+        assert status["state"] == "organizing"
+        assert status["message"] == "Organizing content with local AI"
+    finally:
+        release.set()
+        thread.join(4)
+    assert not thread.is_alive()
+    assert content_index.summary(library)["worker"]["state"] == "idle"
 
 
 @pytest.fixture(autouse=True)

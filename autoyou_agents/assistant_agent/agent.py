@@ -25,6 +25,7 @@ from autoyou_agents.shared_tools.datetime_tool import (
 from shared.assistant_world import WORLD_INSTRUCTIONS
 
 from . import assistant_tool
+from .device_link import worker as device_worker
 from .prompt import AGENT_DESCRIPTION, AGENT_INSTRUCTION, AGENT_NAME
 
 
@@ -53,6 +54,32 @@ def assistant_focus_window(title: str) -> Dict[str, Any]:
     return assistant_tool.focus_window(title)
 
 
+async def assistant_list_speakers() -> Dict[str, Any]:
+    """List paired voice devices, whether they are online, and their settings."""
+    return await device_worker.list_speakers()
+
+
+async def assistant_set_speaker(setting: str, value: str, speaker: str = "") -> Dict[str, Any]:
+    """Change one setting on a paired speaker device.
+
+    Args:
+        setting: "volume", "brightness" or "theme".
+        value: 0-100 for volume and brightness; "light" or "dark" for theme.
+        speaker: The speaker's name. Empty means the one that spoke last.
+    """
+    return await device_worker.control_speaker(setting, value, speaker)
+
+
+async def assistant_announce_on_speaker(message: str, speaker: str = "") -> Dict[str, Any]:
+    """Say a short message aloud on a paired speaker device.
+
+    Args:
+        message: What to say.
+        speaker: The speaker's name. Empty means the one that spoke last.
+    """
+    return await device_worker.announce(message, speaker)
+
+
 def _user_text(callback_context: Any) -> str:
     content = getattr(callback_context, "user_content", None)
     return " ".join(
@@ -63,7 +90,7 @@ def _user_text(callback_context: Any) -> str:
 async def _assistant_before_agent_callback(callback_context: Any) -> Any:
     """Web reads and window steps need no model; everything else does."""
     plan = assistant_tool.plan_request(_user_text(callback_context))
-    if plan.route not in {assistant_tool.ROUTE_BROWSER, assistant_tool.ROUTE_DESKTOP}:
+    if plan.route not in {assistant_tool.ROUTE_BROWSER, assistant_tool.ROUTE_DESKTOP, assistant_tool.ROUTE_SPEAKER}:
         return None
     if plan.route == assistant_tool.ROUTE_BROWSER and not assistant_tool.browser_agent_installed():
         return types.Content(role="model", parts=[types.Part(text=assistant_tool.BROWSER_AGENT_MISSING_REPLY)])
@@ -138,7 +165,8 @@ def create_assistant_agent(model_config: Any) -> Agent:
         model=model_config,
         description=AGENT_DESCRIPTION,
         instruction=AGENT_INSTRUCTION + "\n" + WORLD_INSTRUCTIONS,
-        tools=[assistant_get_world, assistant_update_world, assistant_open_web_page, assistant_list_windows, assistant_focus_window, get_current_datetime],
+        tools=[assistant_get_world, assistant_update_world, assistant_open_web_page, assistant_list_windows, assistant_focus_window,
+               assistant_list_speakers, assistant_set_speaker, assistant_announce_on_speaker, get_current_datetime],
         before_agent_callback=_assistant_before_agent_callback,
         before_model_callback=_assistant_before_model_callback,
     )

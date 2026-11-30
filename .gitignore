@@ -83,6 +83,8 @@ agent_desktop_apps_registry.json
 agent_ui_sessions.json
 # Assistant mode store: wake word recordings, trained model, settings
 /assistant_mode/
+# Paired speaker devices and their settings (runtime state).
+/assistant_devices/
 ui_preferences.json
 reminders.json
 cron_tasks.json

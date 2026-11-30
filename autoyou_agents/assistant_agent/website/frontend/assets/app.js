@@ -2033,6 +2033,8 @@
         if (o.reaction === "grow") scale *= 1 + hit * .25;
         if (o.reaction === "spin") angle += hit * 120;
       }
+      // Keep the moon upright even in previously saved worlds that request rotation.
+      if (o.shape === "moon") angle = 0;
       var filter = o.reaction === "color" && hit > 0 ? "hue-rotate(" + (hit * 160).toFixed(1) + "deg)" :
         o.reaction === "bounce" && hit > 0 && (o.shape === "house" || o.shape === "sign") ? "brightness(" + (1 + hit * .6).toFixed(2) + ")" : "";
       if (item.filter !== filter) { item.el.style.filter = filter; item.filter = filter; }
@@ -2060,7 +2062,7 @@
       name: b.name, sky: b.sky, ground: b.ground, robot_size: randInt(44, 52),
       objects: [
         { id: "mountain-bg", shape: "mountain", x: randInt(28, 72), y: randInt(54, 59), size: randInt(26, 34), color: b.mountain, label: "Peak", animation: "none", reaction: "grow", sound: "none" },
-        { id: "sky-lum", shape: b.lumShape, x: randInt(16, 84), y: randInt(16, 25), size: randInt(14, 18), color: b.lum, label: "Sky Light", animation: "pulse", reaction: "spin", sound: "bell" },
+        { id: "sky-lum", shape: b.lumShape, x: randInt(16, 84), y: randInt(16, 25), size: randInt(14, 18), color: b.lum, label: "Sky Light", animation: "pulse", reaction: b.lumShape === "moon" ? "grow" : "spin", sound: "bell" },
         { id: "cloud-1", shape: "cloud", x: randInt(22, 78), y: randInt(20, 32), size: randInt(15, 21), color: b.cloud, label: "Cloud", animation: "float", reaction: "bounce", sound: "pop" },
         { id: "star-1", shape: "star", x: randInt(15, 85), y: randInt(12, 24), size: randInt(8, 12), color: b.star, label: "Wish Star", animation: "pulse", reaction: "spin", sound: "bell" },
         { id: "cozy-house", shape: "house", x: left ? randInt(18, 28) : randInt(72, 82), y: randInt(64, 69), size: randInt(20, 25), color: b.house, label: "Home", animation: "none", reaction: "color", sound: "bell", lights_on: true },
@@ -2306,6 +2308,30 @@
     ui.settings.hidden = !open;
     ui.settingsBtn.setAttribute("aria-expanded", open ? "true" : "false");
     if (open) { bindPrefs(); ui.settingsClose.focus(); } else { ui.settingsBtn.focus(); }
+  }
+
+  // Reuse the server's existing authenticated setup panel. The website can
+  // also run independently or with a device-only session, neither of which
+  // grants access to the admin APIs.
+  var serverSetup = $("server-setup-details");
+  var serverSetupFrame = $("server-setup-frame");
+  var serverSetupAvailable = /\/agent\/assistant_agent\/?$/.test(location.pathname);
+  function openServerSetup() {
+    ui.settings.classList.toggle("setup-open", serverSetup.open);
+    if (!serverSetup.open) return;
+    if (!serverSetupAvailable) {
+      $("server-setup-unavailable").hidden = false;
+      $("server-setup-link").hidden = true;
+      return;
+    }
+    if (!serverSetupFrame.getAttribute("src")) serverSetupFrame.src = "../../?assistant_setup=1";
+    serverSetupFrame.hidden = false;
+  }
+  serverSetup.addEventListener("toggle", openServerSetup);
+  if (new URLSearchParams(location.search).get("settings") === "server") {
+    toggleSettings(true);
+    serverSetup.open = true;
+    openServerSetup();
   }
 
   $("robot-zone").addEventListener("click", function (event) {

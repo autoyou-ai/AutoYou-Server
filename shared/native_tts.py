@@ -81,6 +81,11 @@ def _model(model: str) -> dict[str, Any]:
     return CATALOG[model]
 
 
+def model_languages(model: str = "supertonic-3") -> tuple:
+    """Language codes the model can speak."""
+    return tuple(_model(model)["languages"])
+
+
 def model_installed(model: str = "supertonic-3") -> bool:
     spec = _model(model)
     root = model_root() / model

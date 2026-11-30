@@ -803,6 +803,16 @@ def test_admin_dashboard_shell_returns_new_ui():
     assert '/assets/admin-ui.js' in response.text
 
 
+def test_assistant_setup_frame_requires_admin_and_same_origin():
+    with TestClient(server.admin_app) as anonymous:
+        assert anonymous.get("/?assistant_setup=1", follow_redirects=False).status_code in (302, 303, 307)
+    with _auth_client() as client:
+        response = client.get("/?assistant_setup=1")
+    assert response.status_code == 200
+    assert response.headers["x-frame-options"] == "SAMEORIGIN"
+    assert response.headers["content-security-policy"] == "frame-ancestors 'self'"
+
+
 def test_admin_dashboard_alias_redirects_to_new_ui():
     with _auth_client() as client:
         response = client.get("/admin", follow_redirects=False)

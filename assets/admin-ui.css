@@ -4905,6 +4905,13 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
     font-size: 12px;
     font-weight: 700;
     cursor: pointer;
+    text-decoration: none;
+}
+
+.ayu-assistant-embed {
+    padding: 12px;
+    max-width: 1100px;
+    margin: 0 auto;
 }
 
 .ayu-chat-assistant-pill span {
@@ -4925,6 +4932,7 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
 
 .ayu-assistant-panel {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 16px;
     margin: 0 0 14px;
     padding: 18px;
@@ -4957,13 +4965,13 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
 
 .ayu-assistant-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
     gap: 14px;
 }
 
 .ayu-assistant-choices {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
     gap: 8px;
 }
 
@@ -5372,6 +5380,25 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
     }
 }
 
+@media (max-width: 360px) {
+    .ayu-chat-thread-head {
+        flex-wrap: wrap;
+    }
+    .ayu-chat-thread-title {
+        flex: 1 1 125px;
+    }
+}
+
+/* Keep the transcript usable on short screens; the page can scroll if needed. */
+@media (max-width: 1050px) and (max-height: 650px) {
+    .ayu-chat-workspace {
+        min-height: 420px;
+    }
+    .ayu-chat-keyboard-open .ayu-chat-workspace {
+        min-height: 0;
+    }
+}
+
 /* Interact: live camera video from connected devices. */
 .ayu-interact-video-grid {
     display: grid;
@@ -5459,3 +5486,63 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
 .ayu-interact-event small { color: var(--ayu-muted); flex-shrink: 0; }
 .ayu-interact-event p, .ayu-interact-text p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; }
 @media (max-width: 980px) { .ayu-interact-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* Speaker devices (ESP32) in the Assistant panel */
+.ayu-speaker-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 12px;
+}
+
+.ayu-speaker,
+.ayu-speaker-pending {
+    border: 1px solid rgba(120, 130, 150, 0.28);
+    border-radius: 12px;
+    padding: 12px;
+    display: grid;
+    gap: 10px;
+}
+
+.ayu-speaker-pending {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    border-style: dashed;
+}
+
+.ayu-speaker-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+}
+
+.ayu-speaker strong,
+.ayu-speaker small,
+.ayu-speaker-pending strong,
+.ayu-speaker-pending small {
+    display: block;
+    overflow-wrap: anywhere;
+}
+
+.ayu-speaker small,
+.ayu-speaker-pending small {
+    opacity: 0.75;
+}
+
+.ayu-speaker-pair {
+    flex-wrap: wrap;
+}
+
+.ayu-speaker-file {
+    position: relative;
+    cursor: pointer;
+}
+
+.ayu-speaker-file input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
+}

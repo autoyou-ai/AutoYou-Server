@@ -38,6 +38,7 @@ ROUTE_BROWSER = "browser"
 ROUTE_DESKTOP = "desktop"
 ROUTE_CODE = "code"
 ROUTE_ANSWER = "answer"
+ROUTE_SPEAKER = "speaker"
 
 _VOICE_PREFIX_RE = re.compile(r"^\s*\[voice transcript\]\s*", re.IGNORECASE)
 # Speech-to-text often spells a domain out ("example dot com").
@@ -76,6 +77,52 @@ _FOCUS_WINDOW_RE = re.compile(
 )
 _DESKTOP_HINT_RE = re.compile(r"\b(?:window|windows|desktop|on\s+my\s+(?:computer|screen|pc|mac))\b", re.IGNORECASE)
 
+# Settings of a speaker device: "set the speaker volume to 30", "louder", "dim your screen".
+_SPEAKER_WORD_RE = re.compile(r"\bspeakers?\b", re.IGNORECASE)
+_OTHER_MACHINE_RE = re.compile(r"\b(?:computer|pc|mac|laptop|windows|phone|tv|television|spotify|youtube)\b", re.IGNORECASE)
+_AMOUNT = (r"(\d{1,3}|zero|ten|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|"
+           r"(?:one\s+)?hundred|half|full|maximum|max|minimum)")
+_AMOUNT_WORDS = {"zero": 0, "ten": 10, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+                 "seventy": 70, "eighty": 80, "ninety": 90, "hundred": 100, "one hundred": 100, "half": 50,
+                 "full": 100, "maximum": 100, "max": 100, "minimum": 10}
+_SETTING_SET_RE = re.compile(
+    r"\b(volume|brightness)\b[^.?!]{0,30}?(?:\bto\b|\bat\b|:)?\s*\b" + _AMOUNT + r"\b\s*(?:%|percent\b)?",
+    re.IGNORECASE,
+)
+_SETTING_VERB_RE = re.compile(r"\b(?:set|turn|change|put|make|adjust|lower|raise|increase|decrease)\b", re.IGNORECASE)
+_VOLUME_UP_RE = re.compile(
+    r"\b(?:volume\s+up|turn\s+up\s+(?:the\s+|your\s+)?(?:speaker\s+)?volume|(?:raise|increase)\s+(?:the\s+|your\s+)?(?:speaker\s+)?volume)\b",
+    re.IGNORECASE,
+)
+_VOLUME_DOWN_RE = re.compile(
+    r"\b(?:volume\s+down|turn\s+down\s+(?:the\s+|your\s+)?(?:speaker\s+)?volume|(?:lower|decrease|reduce)\s+(?:the\s+|your\s+)?(?:speaker\s+)?volume)\b",
+    re.IGNORECASE,
+)
+# Short phrases that only mean the device when the whole request is about it.
+_LOUDER_RE = re.compile(r"\b(?:louder|speak\s+up|turn\s+(?:it|yourself)\s+up)\b", re.IGNORECASE)
+_QUIETER_RE = re.compile(r"\b(?:quieter|softer|turn\s+(?:it|yourself)\s+down|too\s+loud)\b", re.IGNORECASE)
+_BRIGHTER_RE = re.compile(r"\b(?:brighter|brightness\s+up|(?:raise|increase|turn\s+up)\s+(?:the\s+|your\s+)?(?:screen\s+)?brightness)\b", re.IGNORECASE)
+_DIMMER_RE = re.compile(
+    r"\b(?:dimmer|brightness\s+down|dim\s+(?:the\s+|your\s+)?(?:screen|display)|too\s+bright|(?:lower|decrease|reduce|turn\s+down)\s+(?:the\s+|your\s+)?(?:screen\s+)?brightness)\b",
+    re.IGNORECASE,
+)
+_THEME_RE = re.compile(
+    r"\b(?:switch|change|set|use|turn\s+on|enable)\b[^.?!]{0,30}?\b(dark|light)\s+(?:theme|mode)\b", re.IGNORECASE
+)
+_MUTE_RE = re.compile(r"^(?:please\s+)?(mute|unmute)\s+(?:yourself|the\s+speaker|your\s+speaker|speaker)\b", re.IGNORECASE)
+_ANNOUNCE_ON_RE = re.compile(
+    r"^(?:please\s+)?(?:announce|broadcast|say)\s+(?P<message>.+?)\s+(?:on|over|through)\s+(?:the\s+|my\s+)?"
+    r"(?:(?P<name>[\w' ]{1,40}?)\s+)?speakers?[.!?]*$",
+    re.IGNORECASE,
+)
+_ANNOUNCE_FIRST_RE = re.compile(
+    r"^(?:please\s+)?(?:announce|broadcast|say)\s+(?:on|over|through)\s+(?:the\s+|my\s+)?"
+    r"(?:(?P<name>[\w' ]{1,40}?)\s+)?speakers?\s*(?:that\s+|[:,]\s*)?(?P<message>.+)$",
+    re.IGNORECASE,
+)
+_NAMED_SPEAKER_RE = re.compile(r"\b(?:the|my)\s+(?P<name>[a-z][\w']{1,30})\s+speaker\b", re.IGNORECASE)
+SHORT_PHRASE_WORDS = 7
+
 
 @dataclass(frozen=True)
 class AssistantPlan:
@@ -87,6 +134,11 @@ class AssistantPlan:
     needs_browser_agent: bool = False
     window: str = ""
     list_windows: bool = False
+    # Speaker device steps.
+    setting: str = ""
+    value: str = ""
+    speaker: str = ""
+    message: str = ""
 
 
 def clean_request_text(text: Any) -> str:
@@ -155,9 +207,63 @@ def find_url(text: str) -> str:
     return ""
 
 
-def plan_request(text: Any) -> AssistantPlan:
+def plan_speaker_step(request: str, speaker_device: str = "") -> Optional[AssistantPlan]:
+    """A speaker device's volume, screen or announcement, or None.
+
+    A request is about a speaker when it came from one (``speaker_device``) or
+    names one; requests about the computer, a phone or a TV are not.
+    """
+    for pattern in (_ANNOUNCE_FIRST_RE, _ANNOUNCE_ON_RE):
+        match = pattern.match(request)
+        if match:
+            message = match.group("message").strip(" .!?\"'")
+            if message:
+                name = " ".join((match.group("name") or "").split())
+                name = "" if name.casefold() in {"every", "all", "all the"} else name
+                return AssistantPlan(route=ROUTE_SPEAKER, request=request, setting="announce",
+                                     message=message, speaker=name)
+    if not (speaker_device or _SPEAKER_WORD_RE.search(request)) or _OTHER_MACHINE_RE.search(request):
+        return None
+    named = _NAMED_SPEAKER_RE.search(request)
+    target = named.group("name") if named else speaker_device
+
+    def step(setting: str, value: Any) -> AssistantPlan:
+        return AssistantPlan(route=ROUTE_SPEAKER, request=request, setting=setting, value=str(value), speaker=target)
+
+    mute = _MUTE_RE.match(request)
+    if mute:
+        return step("volume", 0 if mute.group(1).casefold() == "mute" else 60)
+    theme = _THEME_RE.search(request)
+    if theme:
+        return step("theme", theme.group(1).casefold())
+    amount = _SETTING_SET_RE.search(request)
+    # A command ("set ... to 30", "volume 30%"), not a question that mentions a volume.
+    if amount and (_SETTING_VERB_RE.search(request) or re.search(r"%|\bpercent\b", amount.group(0))
+                   or len(request.split()) <= 4):
+        word = " ".join(amount.group(2).casefold().split())
+        number = int(word) if word.isdigit() else _AMOUNT_WORDS.get(word)
+        if number is not None and number <= 100:
+            return step(amount.group(1).casefold(), number)
+    short = len(request.split()) <= SHORT_PHRASE_WORDS
+    for pattern, setting, direction, anywhere in (
+        (_VOLUME_UP_RE, "volume", "up", True),
+        (_VOLUME_DOWN_RE, "volume", "down", True),
+        (_BRIGHTER_RE, "brightness", "up", False),
+        (_DIMMER_RE, "brightness", "down", False),
+        (_LOUDER_RE, "volume", "up", False),
+        (_QUIETER_RE, "volume", "down", False),
+    ):
+        if pattern.search(request) and (anywhere or short):
+            return step(setting, direction)
+    return None
+
+
+def plan_request(text: Any, *, speaker_device: str = "") -> AssistantPlan:
     """Decide what a spoken request needs. Pure; no I/O."""
     request = clean_request_text(text)
+    speaker = plan_speaker_step(request, speaker_device)
+    if speaker is not None:
+        return speaker
     url = find_url(request)
     if url and (_WEB_VERB_RE.search(request) or _TITLE_RE.search(request)):
         return AssistantPlan(
@@ -333,19 +439,60 @@ def focus_window(title: str, *, desktop: Any = None) -> Dict[str, Any]:
     return {"status": "success", "reply": f"Switched to {best.get('title')}."}
 
 
+# -- Speaker devices (via the device service) -----------------------------------
+
+def _speaker_tools() -> Any:
+    from .device_link import worker
+
+    return worker
+
+
+async def speaker_step(plan: AssistantPlan, *, speakers: Any = None) -> Dict[str, Any]:
+    """Change or announce on a speaker, with a spoken reply saying what happened."""
+    speakers = speakers or _speaker_tools()
+    if plan.setting == "announce":
+        result = await speakers.announce(plan.message, plan.speaker)
+        done = f"Announced on {result.get('speaker') or 'the speaker'}."
+    elif plan.value in {"up", "down"}:
+        result = await speakers.adjust_speaker(plan.setting, plan.value, plan.speaker)
+        done = f"{plan.setting.capitalize()} {result.get(plan.setting)} percent."
+    else:
+        result = await speakers.control_speaker(plan.setting, plan.value, plan.speaker)
+        unit = "" if plan.setting == "theme" else " percent"
+        done = f"{plan.setting.capitalize()} set to {result.get(plan.setting)}{unit}."
+    if not result.get("success"):
+        return {"status": str(result.get("status") or "error"),
+                "reply": str(result.get("reply") or "The speaker did not change.")}
+    return {"status": "success", "reply": done}
+
+
+def claimed_speaker_device(state: Any, invocation_id: str) -> str:
+    """The speaker device behind this invocation's Assistant mode turn, if any."""
+    try:
+        raw = state.get(AUTOYOU_ASSISTANT_TURN_STATE_KEY)
+    except Exception:
+        return ""
+    if not isinstance(raw, Mapping) or str(raw.get("claimed") or "") != str(invocation_id or "1"):
+        return ""
+    return str(raw.get("device") or "")
+
+
 async def run_plan(
     plan: AssistantPlan,
     *,
     browser_tools: Any = None,
     desktop: Any = None,
+    speakers: Any = None,
 ) -> Optional[Dict[str, Any]]:
-    """Carry out a browser read or desktop step; None for other routes."""
+    """Carry out a browser read, desktop or speaker step; None for other routes."""
     if plan.route == ROUTE_BROWSER and not plan.needs_browser_agent:
         return await read_web_page(plan.url, read_text=plan.read_text, tools=browser_tools)
     if plan.route == ROUTE_DESKTOP:
         if plan.list_windows:
             return list_windows(desktop=desktop)
         return focus_window(plan.window, desktop=desktop)
+    if plan.route == ROUTE_SPEAKER:
+        return await speaker_step(plan, speakers=speakers)
     return None
 
 
@@ -357,6 +504,10 @@ __all__ = [
     "ROUTE_BROWSER",
     "ROUTE_CODE",
     "ROUTE_DESKTOP",
+    "ROUTE_SPEAKER",
+    "claimed_speaker_device",
+    "plan_speaker_step",
+    "speaker_step",
     "claim_turn",
     "clean_request_text",
     "find_url",

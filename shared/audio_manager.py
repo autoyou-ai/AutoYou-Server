@@ -66,7 +66,7 @@ except Exception as exc:
         raise RuntimeError(f"Custom voice runtime is unavailable: {_CUSTOM_VOICE_IMPORT_ERROR}")
 
 from shared.speech_config import deepcopy_speech_config, normalize_speech_config, speech_language
-from shared.speech_language import detect_language, matching_system_voice, voice_languages
+from shared.speech_language import detect_language, matching_system_voice, speakable_language, voice_languages
 from shared import native_tts
 from shared.emotivoice_tts import status as emotivoice_status, synthesize as synthesize_emotivoice
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json, write_secure_file
@@ -3241,7 +3241,11 @@ class AudioManager:
             self._emit_status(readiness["state"], detail)
 
     def _native_tts_with_status(self, text: str, temp_path: str, settings: Dict[str, Any], language: str) -> None:
-        if not native_tts.model_installed(settings["tts"]["native"]["model"]):
+        model = settings["tts"]["native"]["model"]
+        if not settings["tts"].get("language"):  # a language the owner chose is kept
+            language = speakable_language(text, language, settings["stt"].get("language", ""),
+                                          native_tts.model_languages(model))
+        if not native_tts.model_installed(model):
             self._report_speech_detail("Preparing multilingual speech model. Download progress is available in Speech settings.")
         native_tts.synthesize(text, temp_path, settings, language=language)
         self._report_speech_detail("Multilingual speech output ready.")
@@ -3249,7 +3253,16 @@ class AudioManager:
     def _synthesize_auto_tts(self, text: str, temp_path: str, settings: Dict[str, Any]):
         language = settings["tts"].get("language") or detect_language(text, settings["stt"].get("language", ""))
         voices = list_system_tts_voices()
+        model = settings["tts"]["native"]["model"]
+        if not settings["tts"].get("language"):  # a language the owner chose is kept
+            speakable = set(native_tts.model_languages(model)).union(*(voice_languages(item) for item in voices))
+            language = speakable_language(text, language, settings["stt"].get("language", ""), speakable)
         voice = matching_system_voice(voices, language, settings["tts"].get("system_voice", ""))
+        if not language and not native_tts.model_installed(model):
+            # No language to go by and no offline model yet: the system's own voice, not silence.
+            usable = [str(item.get("id", "")) for item in voices if item.get("id") != CUSTOM_VOICE_SYSTEM_VOICE_ID]
+            chosen = settings["tts"].get("system_voice", "")
+            voice = chosen if chosen in usable else next(iter(usable), "")
         if voice:
             local_settings = normalize_speech_config(settings)
             local_settings["tts"]["system_voice"] = voice

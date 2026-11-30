@@ -94,12 +94,16 @@ def normalize_assistant_turn(value: Any) -> Optional[Dict[str, Any]]:
         at = float(value.get("at") or 0.0)
     except (TypeError, ValueError):
         at = 0.0
-    return {
+    turn = {
         "text": text,
         "at": at,
         "wake": str(value.get("wake") or "")[:16],
         "live_frame": bool(value.get("live_frame")),
     }
+    device = str(value.get("device") or "")[:64]
+    if device:
+        turn["device"] = device  # the speaker device that asked
+    return turn
 
 
 def state_get_first(state_like: Any, *keys: str) -> Any:
@@ -130,11 +134,18 @@ def normalize_reply_target(value: Any) -> Optional[Dict[str, Any]]:
     transport = str(value.get("transport") or "").strip().lower()
     if transport in {"webrtc-datachannel", "datachannel"}:
         transport = "webrtc"
-    if transport not in {"telegram", "telegram_user", "whatsapp", "signal", "webrtc"}:
+    if transport not in {"telegram", "telegram_user", "whatsapp", "signal", "webrtc", "speaker"}:
         return None
 
     normalized: Dict[str, Any] = {"transport": transport}
     if transport == "telegram_user":
+        return normalized
+
+    if transport == "speaker":
+        device = str(value.get("device") or "").strip()[:64]
+        if not device:
+            return None
+        normalized["device"] = device
         return normalized
 
     if transport == "telegram":
@@ -194,4 +205,7 @@ def derive_reply_target_from_owner_key(owner_key: Any) -> Optional[Dict[str, Any
         return {"transport": "whatsapp", "to": normalized_sender_id}
     if normalized_transport == "signal":
         return {"transport": "signal", "to": normalized_sender_id}
+    if normalized_transport == "autoyou-device":
+        # A speaker device (autoyou_agents/assistant_agent/device_link).
+        return {"transport": "speaker", "device": normalized_sender_id}
     return None

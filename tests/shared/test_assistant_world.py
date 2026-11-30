@@ -16,6 +16,15 @@ def test_world_roundtrip_and_appearance_preserve_scene(tmp_path, monkeypatch):
     assert assistant_skin.import_skin_pack(pack)["world"] == world
 
 
+def test_random_world_moons_grow_instead_of_spin():
+    from shared.assistant_world import randomize_world
+
+    luminaries = [next(obj for obj in randomize_world(seed)["objects"] if obj["id"] == "sky-luminary")
+                  for seed in range(30)]
+    assert {obj["shape"] for obj in luminaries} == {"moon", "sun"}
+    assert all(obj["reaction"] == ("grow" if obj["shape"] == "moon" else "spin") for obj in luminaries)
+
+
 def test_failed_scene_write_keeps_previous_pack(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTOYOU_ASSISTANT_MODE_DIR", str(tmp_path / "assistant"))
     old = assistant_skin.save_active_skin({"id": "autoyou_classic", "world": {"name": "Keep me"}})

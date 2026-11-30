@@ -113,6 +113,8 @@ import {collectDroppedFiles, relativePath} from './content-drop.js';
         const errors = worker.scan_errors || [];
         $('sync-status').textContent = worker.state === 'indexing' || syncRequestedAt
             ? 'Syncing agent content…'
+            : worker.state === 'organizing'
+                ? (worker.message || 'Organizing content…')
             : errors.length
                 ? errors.join(' · ')
                 : lastSync ? 'Last agent sync: ' + dateFormat.format(new Date(lastSync * 1000)) : '';

@@ -177,6 +177,21 @@ def test_inconsistent_recording_is_dropped_when_enough_remain():
     assert len(model.templates) == 4
 
 
+def test_unmatchable_long_recording_is_dropped_with_original_index():
+    rng = np.random.default_rng(29)
+    silence = ww.float_to_pcm16(np.zeros(SR))
+    long_word = ww.float_to_pcm16(with_noise(synth_word(WAKE * 3, rng=rng), rng=rng, pad_seconds=0.1))
+    recordings = [silence] + enroll(rng, count=4) + [long_word]
+    assert ww.check_sample(long_word).ok
+
+    model, report = ww.build_model("hey autoyou", recordings)
+
+    assert {item["index"] for item in report["rejected"]} == {0, 5}
+    assert report["rejected"][-1]["problems"] == ["inconsistent"]
+    assert len(model.templates) == 4
+    assert max(template.duration_seconds for template in model.templates) < 1.2
+
+
 def test_model_round_trips_and_sensitivity_moves_the_threshold():
     rng = np.random.default_rng(10)
     model, _ = ww.build_model("hey autoyou", enroll(rng))

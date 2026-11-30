@@ -3582,12 +3582,29 @@ async def sync_managed_frontend_backends() -> Dict[str, Optional[int]]:
     for agent_name in sorted(desired_agents):
         started_ports[agent_name] = await runtime._start_managed_frontend_backend(agent_name)
 
+    await _sync_assistant_device_service(runtime)
     runtime._sync_frontend_registry_from_builder_payload(runtime._build_agent_builder_listing_payload())
     return started_ports
 
 
+async def _sync_assistant_device_service(runtime: Any) -> None:
+    """Start or stop the Assistant agent's device service to match its settings."""
+    try:
+        from autoyou_agents.assistant_agent.device_link.service import sync_device_service
+
+        await sync_device_service(runtime)
+    except Exception as exc:
+        runtime.LOGGER.warning("Assistant device service could not be updated: %s", exc)
+
+
 async def stop_managed_frontend_backends() -> bool:
     runtime = _runtime()
+    try:
+        from autoyou_agents.assistant_agent.device_link.service import stop_device_service
+
+        await stop_device_service()
+    except Exception as exc:
+        runtime.LOGGER.warning("Assistant device service did not stop cleanly: %s", exc)
     agent_names = list((runtime.STATE.managed_frontend_servers or {}).keys())
     results = await runtime.asyncio.gather(
         *(runtime._stop_managed_frontend_backend(agent_name) for agent_name in agent_names),
