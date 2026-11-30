@@ -16,7 +16,7 @@
 # Only what the English model imports is listed; the multilingual tokenizers,
 # Gradio demo and loudness tools are left out.
 transformers==5.12.1; python_version < "3.11"
-transformers==5.23.0; python_version >= "3.11"
+transformers==5.24.1; python_version >= "3.11"
 diffusers==0.38.0; python_version < "3.11"
 diffusers==0.43.0; python_version >= "3.11"
 safetensors==0.8.0

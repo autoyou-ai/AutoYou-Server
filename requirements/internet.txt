@@ -1,6 +1,6 @@
 # Optional browser-backed internet tooling and smoke tests.
 playwright>=1.65.2
 # Auto-browser integration for advanced browser automation
-auto-browser-client==1.18.1
-auto-browser-langchain==1.18.1
-auto-browser-mcp==1.18.1
+auto-browser-client==1.19.0
+auto-browser-langchain==1.19.0
+auto-browser-mcp==1.19.0
