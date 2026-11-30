@@ -4425,26 +4425,9 @@ winrt-windows-devices-bluetooth==3.2.1 \
     # via
     #   -r requirements/bluetooth.txt
     #   bleak
-winrt-windows-devices-bluetooth-advertisement==3.2.1 \
-    --hash=sha256:0223852a7b7fa5c8dea3c6a93473bd783df4439b1ed938d9871f947933e574cc \
-    --hash=sha256:07af19b1d252ddb9dd3eb2965118bc2b7cabff4dda6e499341b765e5038ca61d \
-    --hash=sha256:18d4c5d8b80ee2d29cc13c2fc1353fdb3c0f620c8083701c9b9ecf5e6c503c8d \
-    --hash=sha256:2985565c265b3f9eab625361b0e40e88c94b03d89f5171f36146f2e88b3ee214 \
-    --hash=sha256:4122348ea525a914e85615647a0b54ae8b2f42f92cdbf89c5a12eea53ef6ed90 \
-    --hash=sha256:447d19defd8982d39944642eb7ebe89e4e20259ec9734116cf88879fb2c514ff \
-    --hash=sha256:6c4747d2e5b0e2ef24e9b84a848cf8fc50fb5b268a2086b5ee8680206d1e0197 \
-    --hash=sha256:6d5d2295474deab444fc4311580c725a2ca8a814b0f3344d0779828891d75401 \
-    --hash=sha256:75dd856611d847299078d56aee60e319df52975b931c992cd1d32ad5143fe772 \
-    --hash=sha256:78e99dd48b4d89b71b7778c5085fdba64e754dd3ebc54fd09c200fe5222c6e09 \
-    --hash=sha256:901933cc40de5eb7e5f4188897c899dd0b0f577cb2c13eab1a63c7dfe89b08c4 \
-    --hash=sha256:a758c5f81a98cc38347fdfb024ce62720969480e8c5b98e402b89d2b09b32866 \
-    --hash=sha256:b66410c04b8dae634a7e4b615c3b7f8adda9c7d4d6902bcad5b253da1a684943 \
-    --hash=sha256:d102f3fac64fde32332e370969dfbc6f37b405d8cc055d9da30d14d07449a3c2 \
-    --hash=sha256:e6c66e7d4f4ca86d2c801d30efd2b9673247b59a2b4c365d9e11650303d68d89 \
-    --hash=sha256:e88a72e1e09c7ccc899a9e6d2ab3fc0f43b5dd4509bcc49ec4abf65b55ab015f \
-    --hash=sha256:f982ef72e729ddd60cdb975293866e84bb838798828933012a57ee4bf12b0ea1 \
-    --hash=sha256:fe17c2cf63284646622e8b2742b064bf7970bbf53cfab02062136c67fa6b06c9 \
-    --hash=sha256:ffeb5e946cd42c32c6999a62e240d6730c653cdfb7b49c7839afba375e20a62a
+winrt-windows-devices-bluetooth-advertisement==4!10.0.28000.2957 \
+    --hash=sha256:0123ebd97b37c5cfacc7b67cb348b9be839e645c8ea07df40e58db989eca676d \
+    --hash=sha256:ddf2b1bd17e92a63c892273fceb2a4aba3263123cba7be979b51e93ff7d7e32c
     # via
     #   -r requirements/bluetooth.txt
     #   bleak
