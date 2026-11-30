@@ -2310,11 +2310,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "python-dateutil>=2.9.0.post0"
+          "value": "python-dateutil>=4.0.0"
         },
         {
           "name": "specifier",
-          "value": ">=2.9.0.post0"
+          "value": ">=4.0.0"
         },
         {
           "name": "autoyou:ecosystem",
@@ -3184,7 +3184,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-11-25T15:25:42+00:00",
+    "timestamp": "2026-11-30T02:36:10+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -3193,7 +3193,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:b7cd41fb-860b-41b2-90b0-312e13888224",
+  "serialNumber": "urn:uuid:a1834013-e347-4c38-b524-605a4e89b709",
   "specVersion": "1.5",
   "version": 1
 }
