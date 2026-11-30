@@ -1,5 +1,5 @@
 # Optional messaging transports.
-python-telegram-bot>=21.0.0,<22.0.0
+python-telegram-bot>=22.8,<23.0.0
 # Telegram User session transport.  Keep the crypto dependencies explicit so
 # release SBOMs and non-lockfile installs use the audited versions.
 Telethon==1.46.0
