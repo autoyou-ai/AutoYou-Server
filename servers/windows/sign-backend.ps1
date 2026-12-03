@@ -26,6 +26,11 @@
 #        -ArtifactSigningMetadataPath metadata.json -TimestampUrl http://timestamp.acs.microsoft.com
 #   pwsh servers/windows/sign-backend.ps1 -PreflightOnly -CertThumbprint ABCD...
 #
+# For a bundle with runtime_integrity.json, the inventory is checked before
+# signing and updated only after all signatures verify. Sign tracked modules
+# through -BundleRoot -IncludeModules, not with individual -FilePath arguments.
+# If signing fails partway through, rebuild or restore the bundle before retrying.
+#
 # Environment fallbacks: AUTOYOU_WIN_CERT_THUMBPRINT, AUTOYOU_WIN_PFX_PATH,
 # AUTOYOU_WIN_PFX_PASSWORD, AUTOYOU_WIN_ARTIFACT_SIGNING_DLIB,
 # AUTOYOU_WIN_ARTIFACT_SIGNING_METADATA, AUTOYOU_WIN_TIMESTAMP_URL.
@@ -162,6 +167,29 @@ function Resolve-ExplicitPesToSign {
     }
 }
 
+function Assert-ExplicitFilesAreNotTrackedRuntime {
+    param([System.IO.FileInfo[]]$Files)
+    foreach ($file in $Files) {
+        $parent = $file.Directory
+        while ($parent) {
+            $inventoryPath = Join-Path $parent.FullName "runtime_integrity.json"
+            if (Test-Path -LiteralPath $inventoryPath -PathType Leaf) {
+                $inventory = Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json
+                if ($null -eq $inventory.files) { throw "The runtime integrity inventory has no file hashes." }
+                $prefix = $parent.FullName.TrimEnd([char[]]@('\', '/')) + [System.IO.Path]::DirectorySeparatorChar
+                if ($file.FullName.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $relative = $file.FullName.Substring($prefix.Length).Replace('\', '/')
+                    if ($inventory.files.PSObject.Properties.Name -icontains $relative) {
+                        throw "Signing an individual tracked runtime file would invalidate its integrity inventory. Sign the bundle with -BundleRoot and -IncludeModules instead."
+                    }
+                }
+                break
+            }
+            $parent = $parent.Parent
+        }
+    }
+}
+
 function Build-SignArgs {
     param([string]$file)
     $args = @("sign", "/fd", "sha256", "/td", "sha256", "/tr", $TimestampUrl, "/d", $Description)
@@ -229,6 +257,28 @@ if (-not $files -or $files.Count -eq 0) {
 }
 Write-Step ("Will {0} {1} file(s){2}." -f $(if ($VerifyOnly) { "verify" } else { "sign" }), $files.Count, $(if ($IncludeModules) { " (incl. modules)" } else { "" }))
 
+# The runtime inventory hashes compiled modules byte-for-byte. Authenticode
+# changes those bytes, so verify the original inventory before signing and
+# reconcile only the files that were successfully signed and verified.
+$reconcileRuntime = -not $usingExplicitFiles -and
+    (Test-Path -LiteralPath (Join-Path $BundleRoot "runtime_integrity.json") -PathType Leaf)
+$integrityHelper = Join-Path (Get-RepoRoot) "scripts\reconcile_signed_windows_runtime.py"
+if (-not $DryRun -and $usingExplicitFiles -and -not $VerifyOnly) {
+    Assert-ExplicitFilesAreNotTrackedRuntime -Files $files
+}
+if (-not $DryRun -and $reconcileRuntime) {
+    Assert-PathExists -Path $integrityHelper -Description "runtime signing integrity helper"
+    $integrityPython = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $integrityPythonArgs = @()
+    if (-not $integrityPython) {
+        $integrityPython = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $integrityPythonArgs = @("-3.12")
+    }
+    if (-not $integrityPython) { throw "Python is required to verify the runtime integrity inventory before signing." }
+    & $integrityPython.Source @integrityPythonArgs $integrityHelper verify --bundle-root $BundleRoot
+    if ($LASTEXITCODE -ne 0) { throw "Runtime integrity verification failed before signing." }
+}
+
 $signed = 0; $failed = 0
 foreach ($f in $files) {
     if ($VerifyOnly) {
@@ -261,6 +311,19 @@ foreach ($f in $files) {
 }
 
 if ($DryRun -and -not $VerifyOnly) { Write-Ok "Dry run complete (no files modified)."; exit 0 }
+if (-not $VerifyOnly -and $failed -eq 0 -and $reconcileRuntime) {
+    $signedListPath = [System.IO.Path]::GetTempFileName()
+    try {
+        $signedPaths = @($files | ForEach-Object { $_.FullName })
+        $signedPathsJson = ConvertTo-Json -InputObject $signedPaths -Compress
+        [System.IO.File]::WriteAllText($signedListPath, $signedPathsJson, (New-Object System.Text.UTF8Encoding($false)))
+        & $integrityPython.Source @integrityPythonArgs $integrityHelper finalize --bundle-root $BundleRoot --signed-files-json $signedListPath
+        if ($LASTEXITCODE -ne 0) { throw "Runtime integrity reconciliation failed after signing." }
+    }
+    finally {
+        [System.IO.File]::Delete($signedListPath)
+    }
+}
 if ($VerifyOnly) {
     Write-Ok ("Verified {0} file(s); {1} failure(s)." -f $signed, $failed)
 } else {
