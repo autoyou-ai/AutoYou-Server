@@ -1122,7 +1122,7 @@ class _SessionAssistant:
 
     def _submit(self, command: str, config: _Config, *, phrase_score: Optional[float]) -> None:
         self.stats["commands"] += 1
-        meta: Dict[str, Any] = {"source": "assistant_mode", "wake": self.wake_source}
+        meta: Dict[str, Any] = {"source": "assistant_mode", "wake": self.wake_source, "is_transcription": True}
         if self.wake_score is not None:
             meta["wake_score"] = round(float(self.wake_score), 3)
         if phrase_score is not None:
@@ -2015,11 +2015,13 @@ def transcript_is_noise(text: str, voiced: Optional[float] = None) -> bool:
     return _loops(words)
 
 
-def local_transcriber(settings_provider: Optional[Callable[[], Mapping[str, Any]]] = None) -> Transcribe:
+def local_transcriber(settings_provider: Optional[Callable[[], Mapping[str, Any]]] = None,
+                      *, hotwords: str = "", vad_filter: bool = True) -> Transcribe:
     """Local Whisper via the voice-note path; audio is a temp file deleted at once.
 
-    Strict: Whisper decodes only where it hears speech and drops segments that
-    are probably silence or loop on themselves.
+    Strict: by default Whisper decodes only where it hears speech, and it
+    drops segments that are probably silence or loop on themselves. A caller
+    may keep pauses for a wake-word retry while retaining the segment checks.
     """
 
     def transcribe(pcm: bytes) -> str:
@@ -2033,7 +2035,12 @@ def local_transcriber(settings_provider: Optional[Callable[[], Mapping[str, Any]
             with open(path, "wb") as output:
                 output.write(ww.pcm16_to_wav_bytes(pcm))
             settings = settings_provider() if settings_provider else None
-            return str(transcribe_voice_note(path, settings=dict(settings) if settings else None, strict=True) or "").strip()
+            options = {"settings": dict(settings) if settings else None, "strict": True}
+            if hotwords:
+                options["hotwords"] = hotwords
+            if not vad_filter:
+                options["vad_filter"] = False
+            return str(transcribe_voice_note(path, **options) or "").strip()
         finally:
             try:
                 os.unlink(path)

@@ -58,7 +58,7 @@ def inject_realtime_datetime_into_request(llm_request: Any) -> None:
         datetime_line = f"[SYSTEM CLOCK] Today is {date_text}, {time_text}"
         if tz and tz != "system-local":
             datetime_line += f" ({tz})"
-        datetime_line += ". This is the real current date from the host machine clock. Your training data may be older - trust this date."
+        datetime_line += ". This is the real current date and time from the host clock, not a past conversation. Use the clock for current-time answers."
 
         config = getattr(llm_request, "config", None)
         if config is None:

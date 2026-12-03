@@ -4102,8 +4102,10 @@ def _format_human_datetime(dt: datetime) -> tuple[str, str]:
     return date_text, time_text
 
 def _is_datetime_request(user_text: str) -> bool:
-    normalized = " ".join(str(user_text or "").split())
-    return bool(normalized) and any(pattern.search(normalized) for pattern in _DATETIME_QUERY_PATTERNS)
+    normalized = _normalize_audio_request_text(user_text).strip(" \t\r\n.,!?")
+    # Only take the shortcut for a standalone clock question. A match inside a
+    # larger request may refer to a story, an event, or a different location.
+    return bool(normalized) and any(pattern.fullmatch(normalized) for pattern in _DATETIME_QUERY_PATTERNS)
 
 def _is_music_agent_request(user_text: str) -> bool:
     normalized = _normalize_audio_request_text(user_text)

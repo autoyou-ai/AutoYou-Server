@@ -48,6 +48,10 @@ class FakeBackend:
         self.reply = "It is nine o'clock. Anything else?"
         self.accept_wake = True
         self.heard: List[int] = []
+        self.hint_attempts = 0
+        self.hinted_transcript = ""
+        self.wake_prefix_result = None
+        self.wake_prefix_inputs = []
         self.spoken: List[str] = []
         self.confirm = "both"
         self.revision = "rev-1"
@@ -62,9 +66,16 @@ class FakeBackend:
     def warm_up(self) -> None:
         return None
 
-    async def transcribe(self, pcm: bytes) -> str:
+    async def transcribe(self, pcm: bytes, *, wake_hint: bool = False) -> str:
         self.heard.append(len(pcm))
+        if wake_hint:
+            self.hint_attempts += 1
+            return self.hinted_transcript
         return self.transcripts.pop(0) if self.transcripts else "what time is it"
+
+    async def transcribe_wake_prefix(self, pcm: bytes):
+        self.wake_prefix_inputs.append(len(pcm))
+        return self.wake_prefix_result
 
     def strip_wake_phrase(self, text: str) -> str:
         return text.replace("hey autoyou", "").strip()
@@ -390,6 +401,33 @@ async def test_thinking_continues_until_the_first_voice_is_ready():
     assert states == ["start", "sentence_start", "stop"]
 
 
+@pytest.mark.asyncio
+async def test_missing_speech_part_is_diagnosed_without_logging_the_reply(caplog):
+    messages, packets = [], []
+
+    class Backend(FakeBackend):
+        async def synthesize(self, text):
+            return None if text.startswith("Private example") else sim.speech_pcm(0.3, rate=24000)
+
+    class Socket:
+        async def send_text(self, text):
+            messages.append(json.loads(text))
+
+        async def send_bytes(self, packet):
+            packets.append(packet)
+
+    session = VoiceSession(Socket(), SimpleNamespace(device_id="synthetic-device"),
+                           SimpleNamespace(), Backend())
+    reply = "Private example segment. Another segment follows."
+    await session._speak(reply)
+    assert [item.get("state") for item in messages if item.get("type") == "tts"] == [
+        "start", "sentence_start", "sentence_start", "stop"
+    ]
+    assert packets
+    assert "speech part 1/2 has no audio" in caplog.text
+    assert "Private example" not in caplog.text
+
+
 def test_a_spoken_question_is_answered_and_followed_up(service, clients):
     _http, https = clients
     _device, paired = pair(service, clients)
@@ -416,6 +454,30 @@ def test_a_spoken_question_is_answered_and_followed_up(service, clients):
         texts, _ = collect_until(socket_, lambda m: False)
         assert texts[-1] == {"type": "closed"}
     assert service.hub.voices == {}
+
+
+def test_multiple_spoken_segments_keep_audio_after_punctuation(service, clients):
+    _http, https = clients
+    _device, paired = pair(service, clients)
+    service.backend.reply = (
+        "First, an example (with details). Next is another sentence. "
+        "A third sentence follows. Finally, the reply ends."
+    )
+    with connect_voice(https, paired["token"]) as socket_:
+        session = hello(socket_)
+        socket_.send_json({"session_id": session, "type": "listen", "state": "start", "mode": "auto"})
+        send_speech(socket_)
+        texts, packets = collect_until(socket_, tts_stop)
+
+    segments = [item["text"] for item in texts if item.get("state") == "sentence_start"]
+    assert segments == [
+        "First, an example (with details).", "Next is another sentence.",
+        "A third sentence follows.", "Finally, the reply ends.",
+    ]
+    decoder = audio.OpusDecoder(rate=24000)
+    decoded = b"".join(decoder.decode(packet) for packet in packets)
+    assert audio.pcm_seconds(decoded, 24000) >= 1.2
+    assert service.backend.spoken == segments
 
 
 def test_manual_mode_waits_for_stop_and_goodbye_ends(service, clients):
@@ -508,7 +570,7 @@ def test_wake_word_answered_elsewhere_closes_quietly(service, clients):
 
 def ask_after_wake(service, https, token, *, word: str, transcript: str, wake_seconds: float = 0.8):
     """What an autoyou-esp32 speaker does after hearing a wake word itself."""
-    service.backend.transcripts = [transcript]
+    service.backend.transcripts = list(transcript) if isinstance(transcript, list) else [transcript]
     with connect_voice(https, token) as socket_:
         session = hello(socket_)
         for packet in sim.opus_frames(sim.speech_pcm(wake_seconds)):
@@ -531,14 +593,89 @@ def test_server_wake_word_audio_begins_the_question(service, clients, confirm, t
     ask_after_wake(service, https, paired["token"], word="Hey AutoYou", transcript=transcript, wake_seconds=2.0)
     assert [item["text"] for item in service.backend.asked] == [question]
     assert service.backend.heard[0] >= 16000 * 2 * 3, "the wake word audio and the question"
+    assert service.backend.hint_attempts == 0
+
+
+def test_wake_confirmation_retries_with_phrase_hint(service, clients):
+    _http, https = clients
+    _device, paired = pair(service, clients)
+    service.backend.hinted_transcript = "hey autoyou what is six times seven"
+    ask_after_wake(service, https, paired["token"], word="Hey AutoYou",
+                   transcript="a misheard wake what is six times seven")
+    assert service.backend.hint_attempts == 1
+    assert [item["text"] for item in service.backend.asked] == ["what is six times seven"]
+
+
+def test_wake_prefix_retry_keeps_the_question_after_its_timestamp(service, clients):
+    _http, https = clients
+    _device, paired = pair(service, clients)
+    service.backend.wake_prefix_result = ("hey autoyou", 3200)
+    ask_after_wake(service, https, paired["token"], word="Hey AutoYou",
+                   transcript=["misheard wake", "explain the stars"])
+    assert [item["text"] for item in service.backend.asked] == ["explain the stars"]
+    assert len(service.backend.wake_prefix_inputs) == 1
+    assert service.backend.heard[-1] == service.backend.heard[0] - 3200
+
+
+@pytest.mark.parametrize("result", [
+    ("other words", 3200), ("hey autoyou", -2), ("hey autoyou", 3),
+    ("hey autoyou", 1000000),
+])
+def test_wake_prefix_retry_rejects_unconfirmed_or_unsafe_boundaries(service, clients, result):
+    _http, https = clients
+    _device, paired = pair(service, clients)
+    service.backend.wake_prefix_result = result
+    texts = ask_after_wake(service, https, paired["token"], word="Hey AutoYou", transcript="other speech")
+    assert texts == [{"type": "closed"}]
+    assert service.backend.asked == []
 
 
 def test_unconfirmed_wake_word_gets_no_answer(service, clients):
     _http, https = clients
     _device, paired = pair(service, clients)
+    service.backend.hinted_transcript = "the television is still talking"
     texts = ask_after_wake(service, https, paired["token"], word="Hey AutoYou", transcript="the television talking")
     assert texts == [{"type": "closed"}]
+    assert service.backend.hint_attempts == 1
     assert service.backend.asked == [] and service.backend.spoken == []
+
+
+def test_missing_wake_audio_does_not_bypass_confirmation(service, clients):
+    _http, https = clients
+    _device, paired = pair(service, clients)
+    service.backend.transcripts = ["the television talking"]
+    with connect_voice(https, paired["token"]) as socket_:
+        session = hello(socket_)
+        socket_.send_json({"session_id": session, "type": "listen", "state": "detect", "text": "Hey AutoYou"})
+        socket_.send_json({"session_id": session, "type": "listen", "state": "start", "mode": "auto"})
+        send_speech(socket_)
+        texts, _ = collect_until(socket_, lambda message: False)
+    assert texts == [{"type": "closed"}]
+    assert service.backend.wake_prefix_inputs == []
+    assert service.backend.asked == []
+
+
+@pytest.mark.asyncio
+async def test_backend_uses_configured_wake_hint_only_for_retry(monkeypatch):
+    calls = []
+
+    def make_transcriber(**kwargs):
+        calls.append(kwargs)
+        return lambda _pcm: "hey orbit turn on the light"
+
+    async def ready():
+        return None
+
+    website = SimpleNamespace(MIN_VOICED_SECONDS=0.2, wait_for_speech_warm_up=ready,
+                              is_silence_phrase=lambda _text, _voiced: False)
+    backend = AssistantBackend(SimpleNamespace())
+    monkeypatch.setattr(backend, "_website", lambda: website)
+    monkeypatch.setattr(backend, "_assistant_mode", lambda: SimpleNamespace(local_transcriber=make_transcriber))
+    monkeypatch.setattr(backend, "settings", lambda: {"wake_phrase": "hey orbit"})
+    monkeypatch.setattr(backend, "voiced_seconds", lambda _pcm: 1.0)
+    assert await backend.transcribe(b"synthetic")
+    assert await backend.transcribe(b"synthetic", wake_hint=True)
+    assert calls == [{}, {"hotwords": "hey orbit", "vad_filter": False}]
 
 
 def test_built_in_wake_word_audio_is_not_part_of_the_question(service, clients):
@@ -894,9 +1031,10 @@ async def test_device_questions_are_assistant_mode_turns(monkeypatch, tmp_path):
     reply = await AssistantBackend(server).ask("open example.com", device, wake="voice")
     assert reply == "Sure." and captured["url"] == "http://127.0.0.1:18999"
     request = captured["request"]
+    assert request.metadata["is_transcription"] is True
     assert request.metadata["assistant_turn"]["text"] == "open example.com"
     state = rest_api._build_autoyou_state_delta_from_metadata(request.metadata)
-    turn = assistant_tool.claim_turn(state, request.message, "inv-1")
+    turn = assistant_tool.claim_turn(state, f"[voice transcript] {request.message}", "inv-1")
     assert turn is not None and turn["text"] == "open example.com" and turn["device"] == "dev_abc"
     assert request.user_id == "user::autoyou-device:dev_abc"
     assert state["autoyou_reply_target"] == {"transport": "speaker", "device": "dev_abc"}

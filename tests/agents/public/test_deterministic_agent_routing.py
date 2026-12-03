@@ -127,6 +127,27 @@ def test_root_router_short_circuits_datetime_queries(monkeypatch):
     assert callback_context.state[root_agent_module._ROOT_LAST_ROUTED_AGENT_STATE_KEY] == root_agent_module.root_prompt.AGENT_NAME
 
 
+@pytest.mark.parametrize("question", ["what is the current time?", "[voice transcript] what is the current time?"])
+def test_clock_routing_uses_live_tool_and_preserves_errors(monkeypatch, question):
+    monkeypatch.setattr(root_agent_module, "get_current_datetime", lambda: {"error": "Synthetic clock error."})
+    context = SimpleNamespace(state={}, invocation_id="synthetic-clock-error")
+
+    response = asyncio.run(root_agent_module._root_router_before_model_callback(context, _llm_request(question)))
+
+    assert response.content.parts[0].text == "Synthetic clock error."
+
+
+@pytest.mark.parametrize("question", [
+    "Here is a time when the story started.",
+    "What is the time when the story starts?",
+    "Write a story about current time.",
+    "What is the current time in another city?",
+    "[voice transcript] Write a story about current time.",
+])
+def test_clock_shortcut_does_not_take_over_a_contextual_request(question):
+    assert not root_agent_module._is_datetime_request(question)
+
+
 def test_root_router_leaves_direct_conversation_to_the_model(monkeypatch):
     monkeypatch.setattr(root_agent_module, "_provider_requires_explicit_agent_tools", lambda: True)
 
