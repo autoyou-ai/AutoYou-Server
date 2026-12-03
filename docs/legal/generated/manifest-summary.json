@@ -16,7 +16,7 @@
       ]
     },
     {
-      "componentCount": 110,
+      "componentCount": 112,
       "displayName": "AutoYou Server Windows binary-default build",
       "id": "autoyou-server-windows-default",
       "notice": "docs/legal/generated/autoyou-server-windows-default/NOTICE.txt",
@@ -33,7 +33,7 @@
       ]
     },
     {
-      "componentCount": 108,
+      "componentCount": 110,
       "displayName": "AutoYou Server macOS binary-default build",
       "id": "autoyou-server-macos-default",
       "notice": "docs/legal/generated/autoyou-server-macos-default/NOTICE.txt",
