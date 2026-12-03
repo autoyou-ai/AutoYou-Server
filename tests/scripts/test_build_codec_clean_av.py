@@ -117,3 +117,23 @@ def test_installed_codec_runtime_requires_configuration_evidence(installed_codec
     _, metadata = installed_codec_runtime
     metadata.clear()
     assert "PyAV does not report its loaded FFmpeg configuration" in build.installed_av_problems(macos=False)
+
+
+def test_relaxed_check_allows_only_the_named_encoder_findings(monkeypatch, capsys):
+    findings = [
+        "PyAV has the libx264 encoder",
+        "FFmpeg was configured with --enable-libx265",
+        "libavformat was configured with --enable-libx264",
+        r"C:\synthetic\av.libs\libx265-example.dll is GPL",
+    ]
+    monkeypatch.setattr(build, "installed_av_problems", lambda: findings)
+    assert build.main(["--check-installed"]) == 1
+    assert build.main(["--check-installed", "--allow-unresolved-codecs"]) == 0
+    result = capsys.readouterr()
+    assert "internal testing only" in result.err
+    assert "licensing is unresolved" in result.out
+
+    findings.append("PyAV lacks the libopus codec required for calls")
+    assert build.main(["--check-installed", "--allow-unresolved-codecs"]) == 1
+    findings[-1] = "FFmpeg was configured with --enable-gpl"
+    assert build.main(["--check-installed", "--allow-unresolved-codecs"]) == 1
