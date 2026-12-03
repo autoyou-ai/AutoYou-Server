@@ -15,28 +15,29 @@ def _write_text(path: Path, content: str = "pass\n") -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def test_macos_builds_independent_runtime_modules_concurrently(tmp_path, monkeypatch):
-    paths = (Path("pkg/a.py"), Path("pkg/b.py"))
+@pytest.mark.parametrize("platform_name, jobs, worker_count", [("darwin", 4, 2), ("win32", 32, 8)])
+def test_desktop_builds_independent_runtime_modules_concurrently(tmp_path, monkeypatch, platform_name, jobs, worker_count):
+    paths = tuple(Path(f"pkg/module_{index}.py") for index in range(worker_count))
     plan = runtime_builder.RuntimeModulePlan(
         tuple(map(runtime_builder.ModuleBuildSpec, paths)), (), (), ()
     )
-    barrier = Barrier(2, timeout=5)
+    barrier = Barrier(worker_count, timeout=5)
     roots = []
 
     def fake_compile(*, build_root, output_root, spec, job_count, **_kwargs):
-        assert job_count == 2
+        assert job_count == jobs // worker_count
         roots.append(build_root)
         barrier.wait()
         _write_text(output_root / spec.source_relative_path.with_suffix(".so"))
 
-    monkeypatch.setattr(runtime_builder.sys, "platform", "darwin")
+    monkeypatch.setattr(runtime_builder.sys, "platform", platform_name)
     monkeypatch.setattr(runtime_builder, "build_runtime_module_plan", lambda *_a, **_kw: plan)
     monkeypatch.setattr(runtime_builder, "_run_nuitka_module_build", fake_compile)
     manifest = runtime_builder.build_packaged_runtime_modules(
         repo_root=tmp_path, bundle_root=tmp_path / "bundle", build_root=tmp_path / "work",
-        job_count=4, extra_nuitka_args=(),
+        job_count=jobs, extra_nuitka_args=(),
     )
-    assert len(set(roots)) == 2
+    assert len(set(roots)) == worker_count
     # The manifest uses forward slashes on every platform; str(Path) would use backslashes on Windows.
     assert set(manifest["files"]) == {f"runtime_modules/{path.with_suffix('.so').as_posix()}" for path in paths}
 
