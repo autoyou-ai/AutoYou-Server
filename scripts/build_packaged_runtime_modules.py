@@ -828,7 +828,14 @@ def build_packaged_runtime_modules(
     output_root.mkdir(parents=True, exist_ok=True)
     build_root.mkdir(parents=True, exist_ok=True)
 
-    workers = max(1, min(job_count // 2, 5)) if sys.platform == "darwin" else 1
+    if sys.platform == "darwin":
+        workers = max(1, min(job_count // 2, 5))
+    elif sys.platform == "win32":
+        # Each worker has its own build directory. Split the requested compiler
+        # jobs across independent modules instead of compiling them serially.
+        workers = max(1, min(job_count // 2, 8))
+    else:
+        workers = 1
 
     def compile_one(index: int, spec: ModuleBuildSpec) -> None:
         print(f"[runtime-modules] compiling {spec.source_relative_path.as_posix()}")
