@@ -120,6 +120,10 @@ requirements_has_voice() {
     esac
 }
 
+requirements_has_faster_whisper() {
+    [[ "$REQUIREMENTS_TYPE" == "binary-default" ]] || requirements_has_voice
+}
+
 requirements_has_tuning() {
     [[ "$REQUIREMENTS_TYPE" == "training-full" ]]
 }
@@ -386,6 +390,10 @@ install_runtime_site_packages_overlay() {
     rm -rf "$runtime_site_packages_root"
     mkdir -p "$runtime_site_packages_root"
 
+    if requirements_has_faster_whisper && ! requirements_has_voice && [[ "$GOOGLE_NUITKA_INCLUDE_MODE" != "runtime" ]]; then
+        # Broad launcher builds need only the transcription dependency closure.
+        distribution_overlay=()
+    fi
     if requirements_has_voice; then
         # Voice/full profiles install these heavy native packages.
         MACOS_RUNTIME_SITE_PACKAGE_OVERLAY+=("torch" "torchgen" "torchaudio")
@@ -517,7 +525,11 @@ PY
     elif requirements_has_voice; then
         log "Installing runtime distribution overlay closure for voice dependencies..."
     fi
-    if [[ "$GOOGLE_NUITKA_INCLUDE_MODE" == "runtime" ]] || requirements_has_tuning || requirements_has_voice; then
+    if [[ "$GOOGLE_NUITKA_INCLUDE_MODE" == "runtime" ]] || requirements_has_tuning || requirements_has_voice || requirements_has_faster_whisper; then
+
+        if requirements_has_faster_whisper; then
+            distribution_overlay+=("faster-whisper")
+        fi
 
         if ! dist_overlay_output=$(
             "$PYTHON_CMD" - "$runtime_site_packages_root" "${distribution_overlay[@]}" <<'PY'
@@ -1572,6 +1584,9 @@ verify_packaged_backend_imports() {
         runtime_verify_args+=(--verify-runtime-import "av" --verify-runtime-import "cv2")
     fi
 
+    if requirements_has_faster_whisper; then
+        runtime_verify_args+=(--verify-runtime-import "faster_whisper" --verify-runtime-import "ctranslate2")
+    fi
     if requirements_has_voice; then
         log "Verifying packaged voice/STT imports..."
         runtime_verify_args+=(
@@ -1590,8 +1605,6 @@ verify_packaged_backend_imports() {
             --verify-runtime-import "nltk"
             --verify-runtime-import "scipy"
             --verify-runtime-import "RealtimeSTT"
-            --verify-runtime-import "faster_whisper"
-            --verify-runtime-import "ctranslate2"
         )
     fi
 
@@ -1877,18 +1890,12 @@ verify_voice_processing_libs() {
     
     local resources_root="$1"
 
-    # CTranslate2 wheels already contain the native macOS library. Confirm it
-    # and the runtime STT packages are in the bundle before shipping a full
-    # voice build. Binary-default builds keep using whisper.cpp and skip here.
+    # CTranslate2 wheels already contain the native macOS library.
     
-    local voice_packages=(
-        "torch"
-        "torchgen"
-        "torchaudio"
-        "ctranslate2"
-        "faster_whisper"
-        "RealtimeSTT"
-    )
+    local voice_packages=("ctranslate2" "faster_whisper")
+    if requirements_has_voice; then
+        voice_packages+=("torch" "torchgen" "torchaudio" "RealtimeSTT")
+    fi
     
     local missing_fast_stt=()
     for pkg in "${voice_packages[@]}"; do
@@ -1912,8 +1919,13 @@ verify_voice_processing_libs() {
     if [[ -n "$ctranslate2_dylib" ]]; then
         log "  ✓ CTranslate2 native library detected"
     else
-        log_error "Required CTranslate2 native library is missing from the full voice bundle"
+        log_error "Required CTranslate2 native library is missing from the speech bundle"
         missing_fast_stt+=("libctranslate2*.dylib")
+    fi
+
+    if ! find "$resources_root" -type f -name 'silero_vad_v6.onnx' -print -quit 2>/dev/null | grep -q .; then
+        log_error "Required Faster Whisper voice-activity model is missing"
+        missing_fast_stt+=("silero_vad_v6.onnx")
     fi
 
     if [[ ${#missing_fast_stt[@]} -gt 0 ]]; then
@@ -3614,6 +3626,9 @@ compile_python_backend() {
                 "--include-package-data=RealtimeSTT"
             )
         fi
+    elif requirements_has_faster_whisper; then
+        # The default profile loads these from the copied runtime overlay.
+        nuitka_args+=("--nofollow-import-to=faster_whisper" "--nofollow-import-to=ctranslate2")
     else
         log "Skipping voice/STT Nuitka includes for requirements profile: $REQUIREMENTS_TYPE"
     fi
@@ -3834,7 +3849,7 @@ compile_python_backend() {
     log_success "Node runtime + whatsapp/tunnelmole services verified present in bundle"
 
     # ── Verify voice/STT processing libraries ────────────────────────────────
-    if requirements_has_voice; then
+    if requirements_has_faster_whisper; then
         verify_voice_processing_libs "$resources_root"
     else
         log "Skipping voice/STT verification for requirements profile: $REQUIREMENTS_TYPE"

@@ -101,10 +101,10 @@ def test_windows_full_voice_bundle_stages_and_verifies_fast_stt_dlls():
     assert '"--verify-runtime-import", "RealtimeSTT"' in text
     assert '"--verify-runtime-import", "faster_whisper"' in text
     assert '"--verify-runtime-import", "ctranslate2"' in text
-    assert "-RequireFastTranscription:$requirementsIncludesVoice" in text
+    assert "-RequireFastTranscription:$requirementsIncludesFastTranscription" in text
 
 
-def test_windows_binary_default_removes_stale_optional_stt_dlls():
+def test_windows_minimal_profile_removes_stale_optional_stt_dlls():
     text = _build_backend_text()
     helper_start = text.index("function Copy-VoiceProcessingDlls")
     helper_end = text.index("\nfunction Install-WhisperCppRuntime", helper_start)

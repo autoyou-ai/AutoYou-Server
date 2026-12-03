@@ -1,0 +1,5 @@
+# Local speech transcription for compiled server packages.
+# Faster Whisper uses CTranslate2's prebuilt native runtime; model weights are
+# downloaded separately through the existing speech model settings.
+faster-whisper==1.2.1
+ctranslate2>=4.9.0

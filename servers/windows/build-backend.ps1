@@ -201,6 +201,7 @@ $realtimeSttRuntimeRequirementsFile = Join-Path $repoRoot "requirements\realtime
 $includeCogneeEnv = "$env:AUTOYOU_INCLUDE_COGNEE".Trim().ToLower()
 $includeCogneeRuntime = $IncludeCognee -or ($includeCogneeEnv -in @("1", "true", "yes", "on"))
 $requirementsIncludesVoice = $Requirements -in @("full", "source-full", "connector-full", "training-full")
+$requirementsIncludesFastTranscription = $requirementsIncludesVoice -or $Requirements -eq "binary-default"
 $requirementsIncludesTuning = $Requirements -eq "training-full"
 
 $defaultPythonHasVenvCfg = Test-Path -LiteralPath (Join-Path $repoRoot ".venv\pyvenv.cfg") -PathType Leaf
@@ -943,8 +944,7 @@ function Copy-VoiceProcessingDlls {
     $runtimeStdlibDllRoot = Join-Path $BackendRoot "runtime_stdlib\DLLs"
     New-Item -ItemType Directory -Force -Path $runtimeStdlibDllRoot | Out-Null
 
-    # Keep the commercial default profile free of stale optional STT DLLs if a
-    # build directory is reused after a full voice build.
+    # Minimal profiles must not retain optional STT DLLs from a reused build.
     if (-not $RequireFastTranscription) {
         Write-Host "CTranslate2 DLLs are not required for '$Requirements'; whisper.cpp remains the bundled STT path."
         foreach ($optionalDll in @("ctranslate2.dll", "libiomp5md.dll")) {
@@ -979,9 +979,8 @@ function Copy-VoiceProcessingDlls {
         return $null
     }
 
-    # The default binary profile uses the bundled whisper.cpp fallback. The
-    # optional full voice profile uses the precompiled CPU libraries shipped by
-    # the pinned CTranslate2 wheel; do not build or fetch these DLLs separately.
+    # Faster Whisper uses native libraries from the installed CTranslate2 wheel;
+    # do not build or fetch these DLLs separately.
     $requiredDlls = @("msvcp140.dll", "vcruntime140.dll")
     if ($RequireFastTranscription) {
         $requiredDlls = @("ctranslate2.dll", "libiomp5md.dll") + $requiredDlls
@@ -1057,6 +1056,12 @@ function Copy-VoiceProcessingDlls {
         Write-Warning $message
     } else {
         Write-Host "Windows audio libraries verified present"
+    }
+    if ($RequireFastTranscription) {
+        $vadModel = Join-Path $runtimeSitePackagesRoot "faster_whisper\assets\silero_vad_v6.onnx"
+        if (-not (Test-Path -LiteralPath $vadModel -PathType Leaf)) {
+            throw "The packaged Faster Whisper voice-activity model is missing: '$vadModel'."
+        }
     }
 }
 
@@ -1453,12 +1458,16 @@ function Assert-PackagedBackendServerImports {
             "--verify-runtime-import", "shared.intent_router"
         )
     }
+    if ($requirementsIncludesFastTranscription) {
+        $verifyArguments += @(
+            "--verify-runtime-import", "faster_whisper",
+            "--verify-runtime-import", "ctranslate2"
+        )
+    }
     if ($requirementsIncludesVoice) {
         $verifyArguments += @(
             "--verify-runtime-import", "shared.emotivoice_tts",
             "--verify-runtime-import", "RealtimeSTT",
-            "--verify-runtime-import", "faster_whisper",
-            "--verify-runtime-import", "ctranslate2",
             "--verify-runtime-import", "modelscope",
             "--verify-runtime-import", "nltk",
             "--verify-runtime-import", "numba",
@@ -1639,12 +1648,16 @@ if ($AllowUnresolvedCodecLicenses) {
 Invoke-CheckedCommand -FilePath $pythonExe -Arguments $codecCheckArguments
 Assert-PipDependencyConsistency -PythonExe $pythonExe
 Assert-InstalledOptionalRuntimeImports -PythonExe $pythonExe -PackageNames @("huggingface-hub", "transformers")
+if ($requirementsIncludesFastTranscription) {
+    Assert-InstalledRuntimePackageImports -PythonExe $pythonExe -PackageImports @(
+        "faster-whisper=faster_whisper",
+        "ctranslate2"
+    )
+}
 if ($requirementsIncludesVoice) {
     Assert-InstalledRuntimePackageImports -PythonExe $pythonExe -PackageImports @(
         "PyAudioWPatch=pyaudiowpatch",
         "RealtimeSTT=RealtimeSTT",
-        "faster-whisper=faster_whisper",
-        "ctranslate2",
         "modelscope",
         "nltk",
         "numba",
@@ -2047,7 +2060,7 @@ if (Test-Path -LiteralPath $tiktokenDir -PathType Container) {
     }
 }
 
-Copy-VoiceProcessingDlls -BackendRoot $finalBackendRoot -PythonExe $pythonExe -RequireFastTranscription:$requirementsIncludesVoice
+Copy-VoiceProcessingDlls -BackendRoot $finalBackendRoot -PythonExe $pythonExe -RequireFastTranscription:$requirementsIncludesFastTranscription
 
 $runtimeRoot = Join-Path $finalBackendRoot "runtime"
 $runtimeNodeRoot = Join-Path $runtimeRoot "node"

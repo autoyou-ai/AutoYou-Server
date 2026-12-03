@@ -9,6 +9,8 @@ package sources with the installer's permissions.
 - `base.txt` supplies core runtime requirements.
 - `full.txt` composes runtime profiles; `training-full.txt` adds optional tuning.
 - `binary-default.txt` selects the normal native package profile.
+- `speech-transcription.txt` supplies Faster Whisper and its native runtime
+  without installing the full voice and speech-provider stack.
 - `test.txt` and `e2e.txt` are development dependencies.
 - `cognee.txt` includes optional upstream Git sources pinned to full commit IDs.
 - `realtimestt-runtime.txt` describes the separately installed RealtimeSTT
