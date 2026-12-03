@@ -30,6 +30,7 @@ __license__ = "AutoYou Source-Available License (see LICENSE)"
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -207,6 +208,15 @@ def installed_av_problems(*, macos: bool = sys.platform == "darwin") -> list[str
     return problems
 
 
+def is_unresolved_encoder_issue(problem: str) -> bool:
+    """Recognize only the x264/x265 findings allowed for local testing."""
+    if problem in {f"PyAV has the {name} encoder" for name in GPL_LIBRARY_NAMES}:
+        return True
+    if re.fullmatch(r"(?:FFmpeg|lib[a-z0-9_]+) was configured with --enable-libx(?:264|265)", problem):
+        return True
+    return bool(re.search(r"(?:^|[\\/])libx(?:264|265)-[^\\/]+\.dll is GPL$", problem))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--work-dir", type=Path, default=REPO_ROOT / "build" / "codec-clean-av")
@@ -216,14 +226,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, help="default: <work-dir>/dist")
     parser.add_argument("--check-installed", action="store_true",
                         help="only check the PyAV installed for this interpreter, then exit")
+    parser.add_argument("--allow-unresolved-codecs", action="store_true",
+                        help="allow x264/x265 only for an internal, non-distribution build")
     args = parser.parse_args(argv)
+    if args.allow_unresolved_codecs and not args.check_installed:
+        parser.error("--allow-unresolved-codecs is only supported with --check-installed")
     if args.check_installed:
         problems = installed_av_problems()
+        if args.allow_unresolved_codecs:
+            unresolved = [problem for problem in problems if is_unresolved_encoder_issue(problem)]
+            problems = [problem for problem in problems if not is_unresolved_encoder_issue(problem)]
+            if unresolved:
+                print("WARNING: x264/x265 licensing remains unresolved; this build is for internal testing only.",
+                      file=sys.stderr)
+                for problem in unresolved:
+                    print(f"WARNING: {problem}", file=sys.stderr)
         for problem in problems:
             print(f"ERROR: {problem}", file=sys.stderr)
         if not problems:
-            h264 = "VideoToolbox" if sys.platform == "darwin" else "OpenH264"
-            print(f"PyAV uses LGPL FFmpeg with VP8, Opus, and {h264}; no x264 or x265.")
+            if args.allow_unresolved_codecs and unresolved:
+                print("PyAV passed codec availability checks for an internal test build; licensing is unresolved.")
+            else:
+                h264 = "VideoToolbox" if sys.platform == "darwin" else "OpenH264"
+                print(f"PyAV uses LGPL FFmpeg with VP8, Opus, and {h264}; no x264 or x265.")
         return 1 if problems else 0
     if os.name != "nt":
         parser.error("this builds the Windows wheel; run it on Windows")

@@ -14,6 +14,8 @@ param(
     [switch]$DesktopV2,
     [switch]$AcceptTerms,
     [switch]$SkipLocalBuildAcknowledgement,
+    # Internal testing only; the produced runtime is not cleared for distribution.
+    [switch]$AllowUnresolvedCodecLicenses,
     [string]$Version,
     [int]$JobCount = 0,  # 0 = auto-detect CPU cores
     # A PyAV wheel from scripts/build_codec_clean_av.py, or preinstall a qualified wheel.
@@ -1629,7 +1631,12 @@ if (-not [string]::IsNullOrWhiteSpace($AvWheel)) {
 }
 # A missing -AvWheel must not silently package PyPI's GPL FFmpeg libraries.
 # This also accepts a qualified wheel already installed in the build environment.
-Invoke-CheckedCommand -FilePath $pythonExe -Arguments @((Join-Path $repoRoot "scripts\build_codec_clean_av.py"), "--check-installed")
+$codecCheckArguments = @((Join-Path $repoRoot "scripts\build_codec_clean_av.py"), "--check-installed")
+if ($AllowUnresolvedCodecLicenses) {
+    Write-Warning "Allowing unresolved x264/x265 licensing for internal testing only. Do not distribute this build."
+    $codecCheckArguments += "--allow-unresolved-codecs"
+}
+Invoke-CheckedCommand -FilePath $pythonExe -Arguments $codecCheckArguments
 Assert-PipDependencyConsistency -PythonExe $pythonExe
 Assert-InstalledOptionalRuntimeImports -PythonExe $pythonExe -PackageNames @("huggingface-hub", "transformers")
 if ($requirementsIncludesVoice) {
@@ -1848,6 +1855,10 @@ if (-not $compiledDist) {
 Remove-Item $finalBackendRoot -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $finalBackendRoot | Out-Null
 Copy-Item (Join-Path $compiledDist.FullName "*") $finalBackendRoot -Recurse -Force
+if ($AllowUnresolvedCodecLicenses) {
+    Set-Content -LiteralPath (Join-Path $finalBackendRoot "LOCAL-TEST-ONLY-UNRESOLVED-CODECS.txt") `
+        -Value "Internal testing only. x264/x265 licensing is unresolved. Do not distribute this build."
+}
 # Ensure packaged assets match the repo source assets even when Nuitka's standalone dist cache was reused
 if (Test-Path -LiteralPath (Join-Path $repoRoot "assets")) {
     Copy-Item (Join-Path $repoRoot "assets\*") (Join-Path $finalBackendRoot "assets") -Recurse -Force
