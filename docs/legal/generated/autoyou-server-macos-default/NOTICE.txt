@@ -4,7 +4,7 @@ AutoYou Artifact Notice Bundle
 Artifact: AutoYou Server macOS binary-default build (autoyou-server-macos-default)
 Release profile: binary-default
 Dependency profile: binary-default
-Generated: 2026-11-25T15:25:42+00:00
+Generated: 2026-12-03T09:45:54+00:00
 Inventory scope: Repository manifests and manual component declarations.
 This inventory does not establish actual installed or bundled versions.
 
@@ -30,7 +30,7 @@ Third-Party Components
 - qrcode-terminal 0.12.0 [npm] - MIT - node/whatsapp/package.json
 - tunnelmole 2.2.14 [npm] - MIT - node/tunnelmole/package.json
 - whatsapp-web.js 1.34.7 [npm] - Apache-2.0 - node/whatsapp/package.json
-- ws 8.22.1 [npm] - MIT - node/whatsapp/package.json
+- ws 8.23.0 [npm] - MIT - node/whatsapp/package.json
 - Pillow [pypi] - MIT-CMU - requirements/base.txt
 - PyAudio [pypi] - MIT - requirements/binary-default.txt
 - PyAudioWPatch 0.2.12.8 [pypi] - Apache-2.0 - requirements/binary-default.txt
@@ -51,9 +51,11 @@ Third-Party Components
 - certifi [pypi] - MPL-2.0 - requirements/base.txt
 - cryptg 0.6.1 [pypi] - CC0-1.0 - requirements/messaging.txt
 - cryptography [pypi] - Apache-2.0 OR BSD-3-Clause - requirements/base.txt
+- ctranslate2 [pypi] - MIT - requirements/speech-transcription.txt
 - dnspython [pypi] - ISC - requirements/base.txt
 - docker [pypi] - Apache-2.0 - requirements/base.txt
 - fastapi 0.165.0 [pypi] - MIT - requirements/base.txt
+- faster-whisper 1.2.1 [pypi] - MIT - requirements/speech-transcription.txt
 - filelock [pypi] - MIT - requirements/base.txt
 - fsspec 2026.9.0 [pypi] - BSD-3-Clause - requirements/local-llm.txt
 - google-adk 2.15.0 [pypi] - Apache-2.0 - requirements/base.txt

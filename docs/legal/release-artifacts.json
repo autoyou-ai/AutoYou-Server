@@ -90,14 +90,6 @@
         "reason": "Heavy optional voice/ML runtime; keep out of binary-default artifacts unless a connector/full release is approved."
       },
       {
-        "name": "faster-whisper",
-        "reason": "Optional local STT dependency for voice builds; keep out of binary-default artifacts."
-      },
-      {
-        "name": "ctranslate2",
-        "reason": "Optional local STT transitive/runtime dependency; keep out of binary-default artifacts."
-      },
-      {
         "name": "soundfile",
         "reason": "Optional voice/audio dependency; keep out of binary-default artifacts."
       }

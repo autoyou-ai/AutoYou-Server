@@ -235,6 +235,8 @@ short. See [how small models are kept on track](autoyou_agents/README.md#small-l
 Call your AI and talk. Speech recognition runs on your computer (whisper.cpp in the default
 build, faster-whisper in full voice builds), with voice activity detection, interruption when you
 start speaking, and a **Wait until I finish talking** hold for long thoughts.
+Assistant mode and voice notes also use the bundled Faster Whisper engine. Models
+are downloaded separately through the speech settings when needed.
 
 - **Speak in your language.** Leave **STT language** on `auto` and a multilingual model detects
   the language you speak. Locales such as `ja-JP` and `es-MX` are accepted.
