@@ -15,9 +15,10 @@ __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 import json
 import os
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Mapping, Optional
 
 from .agent_identity import resolve_runtime_agent_name
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
@@ -126,6 +127,31 @@ DEFAULT_AGENT_INSTALL_STATES: Dict[str, bool] = {
 # is discovered on disk, starts uninstalled, and a compiled server accepts it
 # only when the build manifest confirms its modules were actually bundled.
 BUILTIN_AGENT_PACKAGE_NAMES = frozenset(DEFAULT_AGENT_INSTALL_STATES.keys())
+
+# The native Full Windows desktop app includes these public built-in agents in
+# its first-run defaults. Other server and desktop distributions keep their
+# existing defaults. Explicitly saved install choices always take precedence.
+WINDOWS_V2_FULL_EXTRA_DEFAULT_AGENTS = frozenset({
+    "browser_agent", "coding_agent", "files_agent", "model_picker_agent", "organizer_agent",
+})
+
+
+def _runtime_default_install_states(
+    compiled_runtime: bool, *, platform_name: Optional[str] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Dict[str, bool]:
+    env = os.environ if environ is None else environ
+    platform_name = sys.platform if platform_name is None else platform_name
+    defaults = dict(DEFAULT_AGENT_INSTALL_STATES)
+    if (
+        compiled_runtime
+        and platform_name == "win32"
+        and env.get("AUTOYOU_PROFILE") == "full"
+        and env.get("AUTOYOU_V2_BUNDLED") == "1"
+        and env.get("AUTOYOU_NATIVE_OWNED_SERVER") == "1"
+    ):
+        defaults.update(dict.fromkeys(WINDOWS_V2_FULL_EXTRA_DEFAULT_AGENTS, True))
+    return defaults
 
 
 def _load_packaged_sibling_agent_names() -> frozenset[str]:
@@ -321,6 +347,7 @@ def _normalize_registry_payload(
     except Exception:
         compiled_runtime = False
 
+    defaults = _runtime_default_install_states(compiled_runtime)
     agents: Dict[str, Dict[str, Any]] = {}
     for agent_name in discovered_agents:
         stored_entry = stored_agents.get(agent_name)
@@ -328,7 +355,7 @@ def _normalize_registry_payload(
             stored_entry = {}
         installed = stored_entry.get("installed")
         if installed is None:
-            installed = DEFAULT_AGENT_INSTALL_STATES.get(agent_name, False)
+            installed = defaults.get(agent_name, False)
         if compiled_runtime and bool(installed) and not can_install_agent_in_runtime(agent_name, compiled=True):
             installed = False
         agents[agent_name] = {

@@ -160,6 +160,54 @@ def test_release_agent_defaults_match_public_private_policy():
         assert can_install_agent_in_runtime(agent_name, compiled=True) is True
 
 
+@pytest.mark.parametrize("compiled, platform_name, overrides, use_desktop_defaults", [
+    (True, "win32", {}, True),
+    (False, "win32", {}, False),
+    (True, "darwin", {}, False),
+    (True, "linux", {}, False),
+    (True, "win32", {"AUTOYOU_PROFILE": "connect"}, False),
+    (True, "win32", {"AUTOYOU_V2_BUNDLED": "0"}, False),
+    (True, "win32", {"AUTOYOU_NATIVE_OWNED_SERVER": "0"}, False),
+])
+def test_productivity_defaults_are_scoped_to_full_packaged_windows_desktop(
+    compiled, platform_name, overrides, use_desktop_defaults,
+):
+    import autoyou_agents.shared_tools.agent_install_registry as registry
+
+    env = {"AUTOYOU_PROFILE": "full", "AUTOYOU_V2_BUNDLED": "1", "AUTOYOU_NATIVE_OWNED_SERVER": "1"}
+    env.update(overrides)
+    defaults = registry._runtime_default_install_states(compiled, platform_name=platform_name, environ=env)
+    additions = {name for name in defaults if defaults[name] and not DEFAULT_AGENT_INSTALL_STATES[name]}
+    expected = {"browser_agent", "coding_agent", "files_agent", "model_picker_agent", "organizer_agent"}
+    assert additions == (expected if use_desktop_defaults else set())
+
+
+def test_windows_desktop_defaults_preserve_saved_agent_choices(tmp_path, monkeypatch):
+    import autoyou_agents.shared_tools.agent_install_registry as registry
+
+    root = tmp_path / "autoyou_agents"
+    root.mkdir()
+    monkeypatch.setattr(platform_runtime, "is_compiled", lambda: True)
+    monkeypatch.setattr(platform_runtime, "iter_agent_roots", lambda *args, **kwargs: (root,))
+    defaults = registry._runtime_default_install_states(
+        True, platform_name="win32", environ={
+            "AUTOYOU_PROFILE": "full", "AUTOYOU_V2_BUNDLED": "1", "AUTOYOU_NATIVE_OWNED_SERVER": "1",
+        },
+    )
+    monkeypatch.setattr(registry, "_runtime_default_install_states", lambda compiled: defaults)
+    registry_path = tmp_path / "agent_install_registry.json"
+
+    fresh = refresh_agent_install_registry(agents_root=root, registry_path=registry_path)
+    assert {"browser_agent", "coding_agent", "files_agent", "model_picker_agent", "organizer_agent"} <= set(
+        fresh["installed_agents"]
+    )
+    assert "voice_training_agent" in fresh["available_agents"]
+    set_agent_installed("files_agent", False, agents_root=root, registry_path=registry_path)
+    reloaded = refresh_agent_install_registry(agents_root=root, registry_path=registry_path)
+    assert "files_agent" in reloaded["available_agents"]
+    assert "browser_agent" in reloaded["installed_agents"]
+
+
 def test_an_overlay_agent_found_on_disk_starts_uninstalled(tmp_path, monkeypatch):
     agents_root = tmp_path / "autoyou_agents"
     _write_agent_dir(agents_root / "private", "lantern_agent")
