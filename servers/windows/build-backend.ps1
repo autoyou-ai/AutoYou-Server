@@ -167,6 +167,29 @@ function Resolve-Python312Executable {
     return $null
 }
 
+function Initialize-Python312BuildEnvironment {
+    param([string]$BootstrapPython, [string]$EnvironmentRoot)
+
+    $buildPython = Join-Path $EnvironmentRoot "Scripts\python.exe"
+    $config = Join-Path $EnvironmentRoot "pyvenv.cfg"
+    if (-not (Test-Path -LiteralPath $EnvironmentRoot)) {
+        Write-Host "Creating isolated Python 3.12 build environment at '$EnvironmentRoot'."
+        & $BootstrapPython -m venv $EnvironmentRoot | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create the Python 3.12 build environment at '$EnvironmentRoot'."
+        }
+    }
+    if (-not (Test-Path -LiteralPath $config -PathType Leaf) -or
+        -not (Test-Python312Executable -Candidate $buildPython)) {
+        throw "The Python 3.12 build environment at '$EnvironmentRoot' is incomplete or invalid. Repair it before building."
+    }
+    $isIsolated = & $buildPython -c "import sys; print(int(sys.prefix != sys.base_prefix))"
+    if (($LASTEXITCODE -ne 0) -or ($isIsolated -ne '1')) {
+        throw "The build Python at '$buildPython' is not an isolated virtual environment."
+    }
+    return (Resolve-Path -LiteralPath $buildPython).Path
+}
+
 $backendRuntimeRequirementsFile = Resolve-BackendRequirementsFile -RepoRoot $repoRoot -Requirements $Requirements
 if (-not (Test-Path $backendRuntimeRequirementsFile)) {
     throw "Requirements profile '$Requirements' was requested, but '$backendRuntimeRequirementsFile' was not found."
@@ -182,8 +205,8 @@ $defaultPythonHasVenvCfg = Test-Path -LiteralPath (Join-Path $repoRoot ".venv\py
 if (-not (Test-Path $defaultPythonExe) -or -not $defaultPythonHasVenvCfg) {
     $fallbackPython312 = Resolve-Python312Executable
     if ($fallbackPython312) {
-        Write-Warning "Using Python 3.12 executable '$fallbackPython312' because '$defaultPythonExe' is missing or incomplete."
-        $defaultPythonExe = $fallbackPython312
+        $buildVenvRoot = Join-Path $repoRoot ".venv-build312"
+        $defaultPythonExe = Initialize-Python312BuildEnvironment -BootstrapPython $fallbackPython312 -EnvironmentRoot $buildVenvRoot
     } else {
         throw "Expected build Python at '$defaultPythonExe' (or a Python 3.12 installation)."
     }
@@ -199,16 +222,7 @@ if ($defaultPythonVersion -eq "3.13") {
     $python312Exe = Resolve-Python312Executable
     if ($python312Exe) {
         $buildVenvRoot = Join-Path $repoRoot ".venv-build312"
-        $buildPythonExe = Join-Path $buildVenvRoot "Scripts\python.exe"
-        if (-not (Test-Path $buildPythonExe)) {
-            Write-Warning "Using dedicated Python 3.12 build virtualenv for Windows Nuitka packaging from '$python312Exe'."
-            & $python312Exe -m venv $buildVenvRoot
-            if (($LASTEXITCODE -ne 0) -or (-not (Test-Path $buildPythonExe))) {
-                throw "Failed to create Python 3.12 build virtualenv at '$buildVenvRoot'."
-            }
-        }
-
-        $pythonExe = $buildPythonExe
+        $pythonExe = Initialize-Python312BuildEnvironment -BootstrapPython $python312Exe -EnvironmentRoot $buildVenvRoot
     }
     else {
         Write-Warning "Python 3.13 is active and no Python 3.12 build interpreter was found. Set AUTOYOU_BUILD_PYTHON312 to a Python 3.12 executable for the most compatible Nuitka toolchain."
