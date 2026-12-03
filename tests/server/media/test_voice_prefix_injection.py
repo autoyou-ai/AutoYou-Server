@@ -245,6 +245,14 @@ class TestSendMessageToAiAgentVoicePayload(unittest.TestCase):
             f"Expected voice prefix, got: {parts[0]['text']!r}",
         )
 
+    def test_assistant_voice_sources_reach_the_model_as_transcriptions(self):
+        for source in ("assistant_device", "assistant_mode"):
+            with self.subTest(source=source):
+                captured = self._call_send("Tell me a story.", {"source": source, "is_transcription": True})
+                self.assertTrue(captured)
+                self.assertEqual(captured[0]["new_message"]["parts"][0]["text"],
+                                 "[voice transcript] Tell me a story.")
+
     def test_regular_message_no_prefix_in_parts(self):
         captured = self._call_send(
             "What is the capital of France?",

@@ -121,18 +121,30 @@ class AssistantBackend:
     def voiced_seconds(self, pcm: bytes) -> float:
         return float(self._website().voiced_seconds(pcm))
 
-    async def transcribe(self, pcm: bytes) -> str:
+    async def transcribe(self, pcm: bytes, *, wake_hint: bool = False) -> str:
         """What was said, or "" for silence, noise and Whisper's inventions."""
         website = self._website()
         voiced = await asyncio.to_thread(self.voiced_seconds, pcm)
         if voiced < website.MIN_VOICED_SECONDS:
             return ""
         await website.wait_for_speech_warm_up()
-        transcriber = self._assistant_mode().local_transcriber()
+        mode = self._assistant_mode()
+        transcriber = (mode.local_transcriber(hotwords=self.settings()["wake_phrase"], vad_filter=False)
+                       if wake_hint else mode.local_transcriber())
         transcript = str(await asyncio.to_thread(transcriber, pcm) or "").strip()
         if website.is_silence_phrase(transcript, voiced):
             return ""
         return transcript
+
+    async def transcribe_wake_prefix(self, pcm: bytes) -> Optional[tuple[str, int]]:
+        """Confirm just the recorded wake and return where its speech ends."""
+        website = self._website()
+        if not pcm or await asyncio.to_thread(self.voiced_seconds, pcm) < website.MIN_VOICED_SECONDS:
+            return None
+        await website.wait_for_speech_warm_up()
+        from shared.voice_messaging import transcribe_wake_prefix
+
+        return await asyncio.to_thread(transcribe_wake_prefix, pcm, self.settings()["wake_phrase"])
 
     def strip_wake_phrase(self, transcript: str) -> str:
         from shared import wake_word as ww
@@ -151,6 +163,7 @@ class AssistantBackend:
         identity = server._resolve_conversation_identity(identity)
         metadata: Dict[str, Any] = {
             "source": "assistant_device",
+            "is_transcription": True,
             "client": "autoyou-esp32" if device.kind == KIND_AUTOYOU else "xiaozhi-esp32",
             "client_display_name": device.name,
             "assistant_mode": True,

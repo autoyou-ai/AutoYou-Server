@@ -189,6 +189,9 @@ class VoiceSession:
                     # Another listener in the home is answering this wake word.
                     await self.close()
         elif kind == "abort":
+            if self.speaking:
+                reason = "wake" if payload.get("reason") == "wake_word_detected" else "other"
+                LOGGER.info("Assistant device %s: speech interrupted by device (%s)", self.device.device_id, reason)
             await self._interrupt()
         elif kind == "mcp":
             if self.mcp is not None:
@@ -198,7 +201,7 @@ class VoiceSession:
         """Keep the audio around the server's wake word, which the speaker detected."""
         ahead = bytes(self._ahead)
         self._ahead.clear()
-        if self.device.kind != KIND_AUTOYOU or not ahead:
+        if self.device.kind != KIND_AUTOYOU:
             return
         confirm = await asyncio.to_thread(self.backend.wake_check, heard)
         if confirm:
@@ -247,12 +250,13 @@ class VoiceSession:
 
     def _finish_utterance(self) -> None:
         self.listening = False
-        pcm = self._lead + b"".join(self._buffer)
+        lead = self._lead
+        pcm = lead + b"".join(self._buffer)
         confirm, self._lead, self._confirm = self._confirm, b"", False
         self._buffer = []
         self._buffered = 0
         self._cancel_turn()
-        self.turn_task = asyncio.ensure_future(self._turn(pcm, confirm=confirm))
+        self.turn_task = asyncio.ensure_future(self._turn(pcm, confirm=confirm, wake_audio=lead))
         self.turn_task.add_done_callback(self._turn_done)
 
     def _turn_done(self, task: asyncio.Task) -> None:
@@ -280,8 +284,28 @@ class VoiceSession:
 
     # -- one question ----------------------------------------------------------
 
-    async def _turn(self, pcm: bytes, *, confirm: bool = False) -> None:
+    async def _turn(self, pcm: bytes, *, confirm: bool = False, wake_audio: bytes = b"") -> None:
         transcript = await self.backend.transcribe(pcm)
+        if confirm and not (transcript and self.backend.confirms_wake(transcript)):
+            # A proper name can be missed by the speech model even when the
+            # speaker detected it. Retry with the configured phrase as a
+            # vocabulary hint, then still require a matching spoken prefix.
+            hinted = await self.backend.transcribe(pcm, wake_hint=True)
+            if hinted and self.backend.confirms_wake(hinted):
+                transcript = hinted
+                LOGGER.info("Assistant device %s: wake word confirmed on recognition retry", self.device.device_id)
+        if confirm and wake_audio and not (transcript and self.backend.confirms_wake(transcript)):
+            # A short wake clip can be recognized more accurately on its own.
+            # Use the recognized word's timestamp so a question already in
+            # the clip is retained instead of discarding the whole pre-roll.
+            result = await self.backend.transcribe_wake_prefix(wake_audio)
+            if result:
+                prefix, boundary = result
+                if (isinstance(boundary, int) and 0 < boundary <= len(wake_audio) and boundary % 2 == 0
+                        and self.backend.confirms_wake(prefix)):
+                    question = await self.backend.transcribe(pcm[boundary:])
+                    transcript = (prefix + " " + question).strip()
+                    LOGGER.info("Assistant device %s: wake word confirmed from recorded prefix", self.device.device_id)
         if confirm and not (transcript and self.backend.confirms_wake(transcript)):
             # The owner's setting: the words must confirm the wake word. Say nothing.
             LOGGER.info("Assistant device %s: the wake word was not confirmed", self.device.device_id)
@@ -348,10 +372,15 @@ class VoiceSession:
                     await self.send("llm", emotion=protocol.emotion_for(reply), text="")
                 await self.send("tts", state="sentence_start", text=sentence)
                 if not pcm:
+                    LOGGER.warning("Assistant device %s: speech part %d/%d has no audio",
+                                   self.device.device_id, index + 1, len(parts))
                     # No voice: leave the text up long enough to read.
                     await asyncio.sleep(min(6.0, 1.0 + 0.05 * len(sentence)))
                     continue
                 packets = await asyncio.to_thread(audio.encode_opus_packets, pcm)
+                LOGGER.info("Assistant device %s: speech part %d/%d audio_ms=%d packets=%d",
+                            self.device.device_id, index + 1, len(parts),
+                            round(audio.pcm_seconds(pcm, audio.DOWNLINK_RATE) * 1000), len(packets))
                 # A gap while synthesizing is real silence on the device.
                 now = loop.time()
                 if started is None or now > started + sent * FRAME_SECONDS:

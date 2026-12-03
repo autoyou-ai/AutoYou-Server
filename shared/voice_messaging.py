@@ -364,14 +364,15 @@ def _get_whisper_model(model_name: str, device: str, compute_type: str) -> Any:
         _whisper_model_key = key
         return _whisper_model
 
-def transcribe_voice_note(path: str, *, settings: Optional[Dict[str, Any]] = None, strict: bool = False) -> str:
+def transcribe_voice_note(path: str, *, settings: Optional[Dict[str, Any]] = None, strict: bool = False,
+                          hotwords: str = "", vad_filter: bool = True) -> str:
     """Transcribe an audio *file* locally using faster-whisper. Returns ``""`` when
     transcription is unavailable (caller should then fall back to today's behavior).
 
-    ``strict`` is for short spoken questions (Assistant mode): Whisper decodes
-    only where its voice detector hears speech, nothing carries over between
-    segments, and a segment that is probably not speech or that loops on itself
-    is dropped. Without this, near-silence came back as "You" and a mumble as
+    ``strict`` is for short spoken questions (Assistant mode): by default Whisper
+    decodes only where its voice detector hears speech; nothing carries over
+    between segments, and a segment that is probably not speech or that loops
+    on itself is dropped. Without this, near-silence came back as "You" and a mumble as
     "200g de quake 20g de quake 20g de quake". Works the same in every language.
     """
     if not path or not os.path.isfile(path):
@@ -380,6 +381,10 @@ def transcribe_voice_note(path: str, *, settings: Optional[Dict[str, Any]] = Non
     cfg = normalize_speech_config(settings) if settings is not None else _normalized_speech_settings()
     stt = cfg.get("stt", {}) if isinstance(cfg, dict) else {}
     if _WhisperModel is None:
+        if hotwords:
+            # This backend does not expose the same hotword bias. Do not treat
+            # a second identical transcription as an independent retry.
+            return ""
         # Default compiled profiles ship whisper.cpp rather than the torch stack.
         try:
             from shared.whisper_downloader import WhisperCppRecorder, download_whisper_model, get_whisper_cpp_binary, whisper_cpp_model
@@ -415,9 +420,11 @@ def transcribe_voice_note(path: str, *, settings: Optional[Dict[str, Any]] = Non
     except Exception:
         beam_size = 5
     options: Dict[str, Any] = {"language": language, "beam_size": beam_size}
+    if hotwords:
+        options["hotwords"] = str(hotwords)[:256]
     if strict:
         options.update(
-            vad_filter=True,
+            vad_filter=vad_filter,
             vad_parameters={"min_silence_duration_ms": 500},
             condition_on_previous_text=False,
         )
@@ -447,6 +454,74 @@ def _segment_is_speech(segment: Any) -> bool:
     if no_speech > 0.85:
         return False
     return compression <= 2.4
+
+
+def transcribe_wake_prefix(pcm: bytes, phrase: str, *,
+                           settings: Optional[Dict[str, Any]] = None) -> Optional[Tuple[str, int]]:
+    """Confirm a wake prefix in short 16 kHz PCM and return its end in bytes.
+
+    The word timestamps let a caller keep any question already recorded after
+    the wake word. A missing model, unsafe boundary, or unconfirmed prefix is
+    never treated as a match. Audio is kept in memory.
+    """
+    if _WhisperModel is None or not phrase or not pcm:
+        return None
+    try:
+        import math
+        import numpy as np
+
+        from shared import wake_word as ww
+        from shared.speech_config import normalize_speech_config, speech_language
+
+        samples = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2], dtype="<i2").astype("float32") / 32768.0
+        if samples.size == 0:
+            return None
+        cfg = normalize_speech_config(settings) if settings is not None else _normalized_speech_settings()
+        stt = cfg.get("stt", {}) if isinstance(cfg, dict) else {}
+        model = _get_whisper_model(str(stt.get("model") or "base"), str(stt.get("device") or "auto"),
+                                   str(stt.get("compute_type") or "int8"))
+        if model is None:
+            return None
+        try:
+            beam_size = int(stt.get("beam_size") or 5)
+        except (TypeError, ValueError):
+            beam_size = 5
+        segments, _ = model.transcribe(
+            samples, language=speech_language(stt.get("language")) or None, beam_size=beam_size,
+            vad_filter=False, condition_on_previous_text=False, hotwords=str(phrase)[:256],
+            word_timestamps=True,
+        )
+        prefix = ""
+        speech_segments = rejected_segments = word_count = 0
+        for segment in segments:
+            if not _segment_is_speech(segment):
+                rejected_segments += 1
+                continue
+            speech_segments += 1
+            for word in getattr(segment, "words", None) or ():
+                word_count += 1
+                prefix += str(getattr(word, "word", "") or "")
+                match = ww.match_wake_prefix(phrase, prefix)
+                if not match.matched:
+                    continue
+                # A timestamp for a combined wake-and-command token cannot
+                # safely identify where the question begins.
+                if match.remainder:
+                    LOGGER.info("Wake prefix confirmation could not separate a word boundary")
+                    return None
+                end = float(getattr(word, "end", 0.0) or 0.0)
+                if not math.isfinite(end) or end <= 0 or end > samples.size / ww.SAMPLE_RATE:
+                    LOGGER.info("Wake prefix confirmation had an invalid word timestamp")
+                    return None
+                boundary = int(round(end * ww.SAMPLE_RATE)) * 2
+                return (prefix.strip(), boundary) if 0 < boundary <= len(pcm) else None
+        LOGGER.info(
+            "Wake prefix not confirmed: duration_ms=%d speech_segments=%d rejected_segments=%d words=%d",
+            round(samples.size * 1000 / ww.SAMPLE_RATE), speech_segments, rejected_segments, word_count,
+        )
+    except Exception as exc:  # noqa: BLE001 - recognition failure is not a wake
+        LOGGER.debug("Wake prefix transcription unavailable: %s", type(exc).__name__)
+    return None
 
 
 async def transcribe_voice_note_async(path: str, *, settings: Optional[Dict[str, Any]] = None) -> str:

@@ -195,6 +195,7 @@ def test_voice_wake_word_gates_transcription_and_hands_over_one_command():
         assert recorder.commands[0][0] == "phone"
         assert recorder.commands[0][1] == "what time is it"
         assert recorder.commands[0][2]["source"] == "assistant_mode"
+        assert recorder.commands[0][2]["is_transcription"] is True
         assert recorder.commands[0][2]["wake"] == "voice"
         assert len(recorder.transcribed) == 1
         assert recorder.wait_for(lambda r: ("idle", "submitted") in r.states())

@@ -216,6 +216,18 @@ around it (Opus, as upstream's wake word data) before `listen`/`detect` with
 `text` set to the phrase, then listens. The server puts that audio in front of
 the question. With confirmation `both` the transcript must start with the phrase,
 or the conversation ends without an answer.
+If faster-whisper does not initially recognize that prefix, the server retries
+with the configured phrase as a vocabulary hint and preserves pauses in the
+audio. It still filters implausible speech and requires the prefix.
+If that still fails, the server can recognize the captured wake audio on its
+own. It requires the same spoken prefix, then uses its word timestamp to keep
+and transcribe the question, including any words captured before listening.
+Other transcription backends keep the original confirmation behavior.
+AutoYou firmware retains the trained model's search window with a short audio
+chunk allowance, then keeps the following audio while connecting. This limits
+unrelated earlier speech without truncating the detected window.
+It buffers live audio during the handoff and sends it after `listen`/`start`,
+so words spoken while the wake audio is being sent are not discarded.
 
 ## 8. Announcements
 

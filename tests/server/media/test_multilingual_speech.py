@@ -4,7 +4,7 @@
 """Multilingual contracts, isolated data-only installs, and common audio paths."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import io
 from pathlib import Path
@@ -294,3 +294,73 @@ def test_recorded_stt_languages_and_lazy_audio_lifetime(monkeypatch, tmp_path, l
     monkeypatch.setattr(voice_messaging, "_get_whisper_model", lambda *args: SimpleNamespace(transcribe=transcribe))
     monkeypatch.setattr(voice_messaging, "materialize_secure_file", materialize)
     assert voice_messaging.transcribe_voice_note(str(path), settings={"stt": {"model": "base", "language": language}}) == "\u3053\u3093\u306b\u3061\u306f"
+
+
+def test_wake_hint_keeps_strict_speech_filtering(monkeypatch, tmp_path):
+    path = tmp_path / "synthetic.wav"
+    path.write_bytes(b"synthetic-audio")
+    calls = []
+
+    def transcribe(_path, **kwargs):
+        calls.append(kwargs)
+        return iter([SimpleNamespace(text="hey orbit do something", no_speech_prob=0.1,
+                                     avg_logprob=-0.2, compression_ratio=1.0)]), None
+
+    monkeypatch.setattr(voice_messaging, "_WhisperModel", object())
+    monkeypatch.setattr(voice_messaging, "_get_whisper_model", lambda *args: SimpleNamespace(transcribe=transcribe))
+    monkeypatch.setattr(voice_messaging, "materialize_secure_file", lambda _: nullcontext(path))
+    result = voice_messaging.transcribe_voice_note(str(path), strict=True, hotwords="hey orbit")
+    assert result == "hey orbit do something"
+    assert calls[0]["hotwords"] == "hey orbit"
+    assert calls[0]["vad_filter"] is True
+    assert calls[0]["condition_on_previous_text"] is False
+
+
+def test_wake_retry_can_keep_pauses_without_skipping_segment_filter(monkeypatch, tmp_path):
+    path = tmp_path / "synthetic.wav"
+    path.write_bytes(b"synthetic-audio")
+    calls = []
+
+    def transcribe(_path, **kwargs):
+        calls.append(kwargs)
+        return iter([
+            SimpleNamespace(text="hey orbit ask a question", no_speech_prob=0.1,
+                            avg_logprob=-0.2, compression_ratio=1.0),
+            SimpleNamespace(text="repeated noise", no_speech_prob=0.95,
+                            avg_logprob=-1.2, compression_ratio=1.0),
+        ]), None
+
+    monkeypatch.setattr(voice_messaging, "_WhisperModel", object())
+    monkeypatch.setattr(voice_messaging, "_get_whisper_model", lambda *args: SimpleNamespace(transcribe=transcribe))
+    monkeypatch.setattr(voice_messaging, "materialize_secure_file", lambda _: nullcontext(path))
+    result = voice_messaging.transcribe_voice_note(str(path), strict=True, hotwords="hey orbit", vad_filter=False)
+    assert result == "hey orbit ask a question"
+    assert calls[0]["vad_filter"] is False
+    assert calls[0]["hotwords"] == "hey orbit"
+
+
+@pytest.mark.parametrize("words, expected", [
+    ([(' hey', 0.1, 0.3), (' orbit', 0.3, 0.7), (' stars', 0.7, 1.0)], ("hey orbit", 22400)),
+    ([(' hello', 0.1, 0.3), (' orbit', 0.3, 0.7)], None),
+    ([(' hey orbit stars', 0.1, 0.9)], None),
+    ([(' hey', 0.1, 0.3), (' orbit', 0.3, 5.0)], None),
+])
+def test_wake_prefix_boundary_uses_recognized_word_timestamps(monkeypatch, words, expected):
+    import numpy as np
+
+    calls = []
+
+    def transcribe(samples, **kwargs):
+        calls.append(kwargs)
+        segment = SimpleNamespace(
+            no_speech_prob=0.1, avg_logprob=-0.2, compression_ratio=1.0,
+            words=[SimpleNamespace(word=text, start=start, end=end) for text, start, end in words],
+        )
+        return iter([segment]), None
+
+    monkeypatch.setattr(voice_messaging, "_WhisperModel", object())
+    monkeypatch.setattr(voice_messaging, "_get_whisper_model", lambda *args: SimpleNamespace(transcribe=transcribe))
+    pcm = np.zeros(16000 * 2, dtype=np.int16).tobytes()
+    assert voice_messaging.transcribe_wake_prefix(pcm, "hey orbit") == expected
+    assert calls[0]["word_timestamps"] is True
+    assert calls[0]["hotwords"] == "hey orbit"
