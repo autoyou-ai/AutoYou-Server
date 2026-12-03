@@ -31,6 +31,9 @@ trial, since smaller profiles leave those dependency bundles out.
 
 The **Web** column marks agents that ship a browser page under `website/`. Defaults come from
 `DEFAULT_AGENT_INSTALL_STATES` in [`shared_tools/agent_install_registry.py`](shared_tools/agent_install_registry.py).
+For new installations, the compiled Full Windows desktop app also enables Browser, Coding,
+Files, Model Picker, and Organizer. Existing saved agent choices are preserved; guided setup
+can change agents according to the options a user selects.
 
 ### Everyday
 
