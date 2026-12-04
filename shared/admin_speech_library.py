@@ -71,8 +71,8 @@ _MODEL_DESCRIPTIONS: Dict[str, Dict[str, str]] = {
     },
     "base": {
         "label": "Base Multilingual",
-        "summary": "General multilingual model for local-first installs that need a wider language range.",
-        "profile": "Best for: multilingual home labs",
+        "summary": "Light multilingual model. It often mistakes the language of short phrases outside English and major European languages.",
+        "profile": "Best for: light multilingual use on modest machines",
     },
     "small.en": {
         "label": "Small English",
@@ -100,9 +100,9 @@ _MODEL_DESCRIPTIONS: Dict[str, Dict[str, str]] = {
         "profile": "Best for: GPU-backed servers",
     },
     "distil-large-v3": {
-        "label": "Distil Large v3",
-        "summary": "Optimized large-class model with a better speed-to-quality balance than full large-v3.",
-        "profile": "Best for: fast high-quality transcription",
+        "label": "Distil Large v3 English",
+        "summary": "Fast large-class English-only model. Automatic or non-English recognition uses Large v3 Turbo instead.",
+        "profile": "Best for: fast high-quality English transcription",
     },
     "distil-small.en": {
         "label": "Distil Small English",
@@ -116,8 +116,8 @@ _MODEL_DESCRIPTIONS: Dict[str, Dict[str, str]] = {
     },
     "large-v3-turbo": {
         "label": "Large v3 Turbo",
-        "summary": "Turbo-flavored large-v3 variant for faster inference on stronger machines.",
-        "profile": "Best for: modern GPU systems",
+        "summary": "Fast multilingual large-v3 variant; the strongest choice for short phrases and languages beyond English.",
+        "profile": "Best for: multilingual households on stronger machines",
     },
     "turbo": {
         "label": "Turbo Alias",

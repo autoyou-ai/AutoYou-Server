@@ -16,7 +16,8 @@ __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 
 import copy
 import os
-from typing import Any, Dict, Optional
+import re
+from typing import Any, Dict, List, Optional
 
 __debug_provenance_n__ = "AUTOYOU-PROVENANCE-N-license-54e615afd3c85e49d6777619"
 
@@ -118,8 +119,7 @@ DEFAULT_SPEECH_CONFIG: Dict[str, Any] = {
 }
 
 
-def speech_language(value: Any) -> str:
-    """Backend ISO language, or empty for detection (including BCP-47 locales)."""
+def _one_language(value: Any) -> str:
     language = str(value or "").strip().lower().replace("_", "-")
     if language in {"", "auto", "detect", "multilingual"}:
         return ""
@@ -127,10 +127,56 @@ def speech_language(value: Any) -> str:
     return {"iw": "he", "in": "id", "ji": "yi", "cmn": "zh"}.get(language, language)
 
 
+# Languages Whisper recognizes (faster_whisper.tokenizer._LANGUAGE_CODES).
+WHISPER_LANGUAGES = frozenset(
+    "af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu ha haw he hi hr ht hu "
+    "hy id is it ja jw ka kk km kn ko la lb ln lo lt lv mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro "
+    "ru sa sd si sk sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo zh yue".split()
+)
+_LANGUAGE_SEPARATORS = re.compile(r"[,;/|\s]+")
+
+
+def speech_languages(value: Any) -> List[str]:
+    """Every language the owner listed, in order ("en, ta" -> ["en", "ta"]).
+
+    Empty means automatic detection. Locales count as their language
+    ("es-MX" -> "es"). In a list, only languages Whisper knows are kept, so a
+    stray word is ignored rather than handed to a recognizer that rejects it.
+    """
+    items = value if isinstance(value, (list, tuple, set)) else _LANGUAGE_SEPARATORS.split(str(value or "").strip())
+    items = [item for item in items if str(item or "").strip()]
+    languages: List[str] = []
+    for item in items:
+        code = _one_language(item)
+        known = code in WHISPER_LANGUAGES or (len(items) == 1 and re.fullmatch(r"[a-z]{2,3}", code))
+        if known and code not in languages:
+            languages.append(code)
+    return languages
+
+
+def speech_language(value: Any) -> str:
+    """Backend ISO language when exactly one is set; empty for detection or a list."""
+    if isinstance(value, str) and not _LANGUAGE_SEPARATORS.search(value.strip()):
+        return _one_language(value)
+    languages = speech_languages(value)
+    return languages[0] if len(languages) == 1 else ""
+
+
+_ENGLISH_ONLY_LARGE = {
+    "distil-large-v2": "large-v2",
+    "distil-large-v3": "large-v3-turbo",
+    "distil-large-v3.5": "large-v3-turbo",
+}
+
+
 def effective_stt_model(model: str, language: Any) -> str:
     """English-only weights cannot implement automatic or non-English STT."""
     model = str(model or "base").strip()
-    if model.endswith(".en") and speech_language(language) != "en":
+    if speech_languages(language) != ["en"] and model in _ENGLISH_ONLY_LARGE:
+        # Distil-Whisper large models were trained on English alone; anything
+        # else comes out as English. Use the multilingual model of that speed.
+        return _ENGLISH_ONLY_LARGE[model]
+    if model.endswith(".en") and speech_languages(language) != ["en"]:
         # Distilled English-only models have no multilingual distil-small or
         # distil-medium counterpart. Use the corresponding multilingual model.
         if model in {"distil-small.en", "distil-medium.en"}:
@@ -208,9 +254,11 @@ def normalize_speech_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if isinstance(stt, dict):
         normalized["stt"]["model"] = str(stt.get("model") or normalized["stt"]["model"]).strip()
         # An explicitly empty language is automatic detection, not English.
-        normalized["stt"]["language"] = str(stt.get("language") or "").strip()
-        if not speech_language(normalized["stt"]["language"]):
-            normalized["stt"]["language"] = ""
+        # Several languages ("en, ta") mean detection limited to those.
+        raw_language = str(stt.get("language") or "").strip()
+        languages = speech_languages(raw_language)
+        single_locale = len(languages) == 1 and not _LANGUAGE_SEPARATORS.search(raw_language)
+        normalized["stt"]["language"] = raw_language if single_locale else ", ".join(languages)
         normalized["stt"]["model"] = effective_stt_model(normalized["stt"]["model"], normalized["stt"]["language"])
         normalized["stt"]["device"] = str(
             stt.get("device") or normalized["stt"]["device"]

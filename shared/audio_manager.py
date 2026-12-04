@@ -65,8 +65,8 @@ except Exception as exc:
     def synthesize_custom_voice_to_file(*args, **kwargs):  # type: ignore[no-redef]
         raise RuntimeError(f"Custom voice runtime is unavailable: {_CUSTOM_VOICE_IMPORT_ERROR}")
 
-from shared.speech_config import deepcopy_speech_config, normalize_speech_config, speech_language
-from shared.speech_language import detect_language, matching_system_voice, speakable_language, voice_languages
+from shared.speech_config import deepcopy_speech_config, normalize_speech_config, speech_language, speech_languages
+from shared.speech_language import collapse_repeats, detect_language, matching_system_voice, speakable_language, voice_languages
 from shared import native_tts
 from shared.emotivoice_tts import status as emotivoice_status, synthesize as synthesize_emotivoice
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json, write_secure_file
@@ -203,7 +203,7 @@ class _UtteranceFlushRequest:
     timestamp_ms: Optional[int] = None
 
 def _normalize_transcription_text(text: Any) -> str:
-    return str(text or "").strip()
+    return collapse_repeats(str(text or "").strip()).strip()
 
 def _should_ignore_transcription_text(text: Any) -> bool:
     normalized = _normalize_transcription_text(text)
@@ -2696,13 +2696,36 @@ class AudioManager:
         )
         self._transcription_thread.start()
 
+    def _in_owner_language(self, recorder, text: Any) -> Any:
+        """Redo an utterance the recognizer heard as a close relative of an owner language.
+
+        The live recognizer detects each utterance's language on its own and
+        often mistakes one related language for another. With several owner
+        languages set ("en, ta"), an utterance heard as a relative of one of
+        them (Malayalam for Tamil) is transcribed again in that language;
+        otherwise the text is unchanged.
+        """
+        detected = str(getattr(recorder, "detected_language", "") or "")
+        if not str(text or "").strip() or not detected:
+            return text
+        with self._settings_lock:
+            settings = self._settings_snapshot
+        if len(speech_languages(((settings or {}).get("stt") or {}).get("language"))) < 2:
+            return text
+        from shared.voice_messaging import transcribe_in_owner_language
+
+        redone = transcribe_in_owner_language(
+            getattr(recorder, "last_transcription_bytes", None), detected, settings=settings
+        )
+        return redone or text
+
     def _transcription_loop(self, recorder, generation: int):
         if not recorder:
             return
 
         while not self._closed and generation == self._stt_generation and self.recorder is recorder:
             try:
-                text = recorder.text()
+                text = self._in_owner_language(recorder, recorder.text())
                 normalized = _normalize_transcription_text(text)
                 if not normalized:
                     continue

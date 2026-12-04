@@ -5510,7 +5510,7 @@ async def build_legacy_dashboard_html(bot_status: str = "Unknown", bot_name: str
             <div>
               <label for='speech_stt_language'>STT Language</label>
               <input type='text' id='speech_stt_language' name='speech_stt_language' value='{html.escape(str(speech_stt.get("language") or ""), quote=True)}' placeholder='en'>
-              <small>Use an ISO language code such as en, en-US, hi, fr, or de. Leave blank to let the model auto-detect.</small>
+              <small>Use an ISO language code such as en, en-US, hi, fr, or de, or list the languages you speak, such as en, ta, so speech heard as a close relative is transcribed in yours. Leave blank to let the model detect any language.</small>
             </div>
           </div>
 
