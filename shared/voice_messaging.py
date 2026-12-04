@@ -42,6 +42,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from shared.secure_storage import FILE_HEADER as SPM_FILE_HEADER, materialize_secure_file, read_secure_file
+from shared.speech_config import speech_languages
+from shared.speech_language import collapse_repeats, owner_language_choice
 
 __debug_provenance_b__ = "AUTOYOU-PROVENANCE-B-yearly-e881dea4f811a773d4ecad83"
 
@@ -403,7 +405,8 @@ def transcribe_voice_note(path: str, *, settings: Optional[Dict[str, Any]] = Non
                             pcm.extend(bytes(chunk.planes[0])[:chunk.samples * 2])
                     for chunk in resampler.resample(None):
                         pcm.extend(bytes(chunk.planes[0])[:chunk.samples * 2])
-                return WhisperCppRecorder(binary, model_path, language=speech_language(stt.get("language")) or "auto")._transcribe(bytes(pcm))
+                text = WhisperCppRecorder(binary, model_path, language=speech_language(stt.get("language")) or "auto")._transcribe(bytes(pcm))
+                return collapse_repeats(text).strip()
         except Exception as exc:
             LOGGER.warning("whisper.cpp voice-note transcription failed: %s", exc)
             return ""
@@ -415,6 +418,7 @@ def transcribe_voice_note(path: str, *, settings: Optional[Dict[str, Any]] = Non
     if model is None:
         return ""
     language = speech_language(stt.get("language")) or None
+    owner_languages = speech_languages(stt.get("language"))
     try:
         beam_size = int(stt.get("beam_size") or 5)
     except Exception:
@@ -430,15 +434,81 @@ def transcribe_voice_note(path: str, *, settings: Optional[Dict[str, Any]] = Non
         )
     try:
         with materialize_secure_file(path) as readable_path:
-            segments, _info = model.transcribe(str(readable_path), **options)
+            audio: Any = str(readable_path)
+            if len(owner_languages) > 1:
+                # Several owner languages: let Whisper detect, but only among them.
+                audio = _decode_16k(audio)
+                detected, choice = _owner_language_for(model, audio, owner_languages)
+                options["language"] = choice or detected
+            segments, _info = model.transcribe(audio, **options)
             # faster-whisper returns a lazy generator; consume it before the
             # decrypted temporary file is removed by materialize_secure_file.
             kept = [segment for segment in segments if not strict or _segment_is_speech(segment)]
             text = " ".join((segment.text or "").strip() for segment in kept).strip()
-        return text
+        return collapse_repeats(text).strip()
     except Exception as exc:
         LOGGER.error("Voice note transcription failed for %s: %s", path, exc)
         return ""
+
+
+def _decode_16k(path: str) -> Any:
+    """Mono 16 kHz float samples of an audio file, as Whisper reads it."""
+    from faster_whisper.audio import decode_audio
+
+    return decode_audio(path, sampling_rate=16000)
+
+
+def _owner_language_for(model: Any, audio: Any, owner_languages: List[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Whisper's language guess, and the owner's language to use instead when it strayed to a relative."""
+    try:
+        detected, _probability, probabilities = model.detect_language(audio)
+    except Exception as exc:
+        LOGGER.debug("Language detection failed; leaving it to the recognizer: %s", exc)
+        return None, None
+    choice = owner_language_choice(detected, probabilities, owner_languages)
+    if choice:
+        LOGGER.info("Speech heard as %s, a relative of the owner's %s; transcribing as %s", detected, choice, choice)
+    return (str(detected) if detected else None), choice
+
+
+def transcribe_in_owner_language(samples: Any, detected: str, *,
+                                 settings: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Transcribe audio again when a live recognizer heard a close relative of an owner language.
+
+    ``samples`` is 16 kHz float audio and ``detected`` the recognizer's guess.
+    With two or more owner languages and a guess that is a close relative of
+    one of them, the audio is transcribed in that owner language. Returns None
+    when nothing needs redoing or no local model can redo it, so the caller
+    keeps its text.
+    """
+    from shared.speech_config import normalize_speech_config
+    cfg = normalize_speech_config(settings) if settings is not None else _normalized_speech_settings()
+    stt = cfg.get("stt", {}) if isinstance(cfg, dict) else {}
+    owner_languages = speech_languages(stt.get("language"))
+    if len(owner_languages) < 2 or not detected or detected in owner_languages or samples is None or not len(samples):
+        return None
+    model = _get_whisper_model(str(stt.get("model") or "base"), str(stt.get("device") or "auto"),
+                               str(stt.get("compute_type") or "int8"))
+    if model is None:
+        return None
+    try:
+        import numpy as np
+
+        audio = np.asarray(samples, dtype="float32")
+        _detected, language = _owner_language_for(model, audio, owner_languages)
+        if not language:
+            return None
+        try:
+            beam_size = int(stt.get("beam_size") or 5)
+        except (TypeError, ValueError):
+            beam_size = 5
+        segments, _info = model.transcribe(audio, language=language, beam_size=beam_size,
+                                           condition_on_previous_text=False)
+        text = " ".join((segment.text or "").strip() for segment in segments if _segment_is_speech(segment))
+        return collapse_repeats(text).strip() or None
+    except Exception as exc:
+        LOGGER.warning("Owner-language retranscription failed: %s", exc)
+        return None
 
 def _segment_is_speech(segment: Any) -> bool:
     """Whisper's own signals that a segment is real speech.
