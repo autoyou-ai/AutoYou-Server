@@ -44,19 +44,27 @@
 
 ---
 
-Turn the computer on your desk into a private AI server for every device you own. AutoYou
-Server runs your AI models and agents, voice and video calls, remote desktop, games, and your
-own web apps on your Windows, macOS, or Linux machine. Your phone, other computers, and
-browsers reach it over encrypted peer-to-peer connections, at home or away.
+Ask an AI to help with a task or save a note. AutoYou Server connects a model to agents,
+files, memory and web apps on your Windows, macOS or Linux computer. Your phone can be the
+interface while that computer runs the assistant. It must stay awake and reachable for a
+paired phone to use it.
 
-Your conversations, files, and agent activity stay on that computer, not in a hosted AutoYou
-service. Run local models through Ollama to chat without a token bill, or connect the cloud
-provider you prefer. Pair a device once, and everything the server offers is in your pocket:
-chat, a hands-free assistant, live voice in many languages, your desktop, your games, and any
-web service you already run.
+Choose the model separately from the connection. Ollama can run inference on your computer.
+An external provider receives the requests you send it under its own terms and may charge
+for them. Local Pair connects devices on your trusted network without an AutoYou account or
+pairing subscription. Optional paid Cloud Pair helps devices find each other across networks
+and requires an AutoYou account. Enabled models, tools and integrations determine what data
+leaves your devices.
 
-> **New here?** Run the launcher, open **http://127.0.0.1:8001/**, and the setup guide walks
-> you through choosing your AI, turning on the features you want, and pairing your first device.
+| Your first setup | What to install first | First useful action |
+| --- | --- | --- |
+| Phone only | The [iPhone/iPad](https://apps.apple.com/us/app/autoyou/id6760363728) or [Android](https://play.google.com/store/apps/details?id=com.autoyou.app) app and a supported on-device model | Open Local chat and ask for a short note idea. Model availability depends on the app, device and OS. |
+| A Windows PC or Mac | The full desktop app from [Downloads](https://www.autoyou.me/downloads/), which includes its server runtime; configure a model after installation | Get one answer on the computer, then pair the phone over home Wi-Fi. AutoYou Connect reaches an existing host. |
+| Source or Docker | This source repository or the [published full Docker image](https://hub.docker.com/r/openstorey/autoyou/tags) | Follow the quick start below, configure a model, then test one chat. |
+
+> **Start here:** [Choose your setup](https://www.autoyou.me/start/), or follow the source
+> quick start below. A standalone phone's Local chat runs on that phone. Pairing lets it use
+> the computer's model and tools.
 
 <a id="quick-start"></a>
 
@@ -64,6 +72,13 @@ web service you already run.
 
 You need Git and Python 3.11 or newer. Some optional features need a newer Python or a
 particular platform; see the [dependency profiles](requirements/README.md).
+
+This checkout's source version is **81.8.0**. As checked on December 4, 2026, the latest
+[published source release](https://github.com/autoyou-ai/AutoYou-Server/releases/latest)
+is **81.7.0**, and the published full Docker image is **81.6.0**. Store versions follow their
+own release schedules. The source checkout's version does not establish package availability.
+[AutoYou Lite 81.7.0](https://pypi.org/project/autoyou-lite/81.7.0/#files) currently supplies
+a CPython 3.12 Windows x64 wheel. Check its files before choosing Lite for another platform.
 
 ### 1. Get the server
 
@@ -101,6 +116,27 @@ can safely modify.
 Go to **http://127.0.0.1:8001/**, choose a unique server password, and follow the setup. It
 asks what you want to use AutoYou for (chat, a hands-free assistant, calls, games, coding,
 and more), installs the matching agents, and shows a pairing QR code for your phone.
+
+For a first local answer, open **AI**, select **Ollama + Agents**, and install and select a
+model that fits the computer. Wait until the model is ready. A running server alone cannot
+produce an AI reply. See [AI models](docs/admin-ui/ai-and-speech.mdx).
+
+For Local Pair, enable home network access on the computer and restart AutoYou. Read its
+current address and port in the **Local Pair** panel. On the phone's **Connect/Connection**
+tab, choose **Local Pair**, enter the address, port and server password, and match the
+computer's security mode and pairing tier. Secure Professional also needs the current
+authenticator code. Keep both devices on the same trusted network and allow the configured
+port through the host firewall. See the [mobile walkthrough](https://www.autoyou.me/guides/mobile-pairing/)
+for the version-specific controls.
+
+Send this in the paired app's **Chat** tab:
+
+> Format this list with one item per line, each starting with a dash and a space. Output only the list: Buy apples, Return library books, Water plants.
+
+Then ask which item should be returned to the library. A reply referring to **library books**
+confirms that chat and the follow-up reached the selected model. Model formatting can vary.
+The linked walkthrough records this action on Android 80.7.0 with a local test server and
+`ministral-3:3b` in an emulator. It does not verify every phone, store build or remote network.
 
 For unattended first setup, provide `AUTOYOU_SERVER_PASSWORD` through your environment or a
 secret manager. Keep real passwords out of shared commands, issues, and screenshots.
@@ -485,17 +521,20 @@ vulnerabilities privately through [SECURITY.md](SECURITY.md).
 
 ## Supported clients
 
-AutoYou Server runs on your computer; the apps reach it from everywhere else. The client apps are
-distributed separately and their source is not part of this repository.
+AutoYou Server runs on your computer. Mobile and Connect clients reach that running host.
+The full Windows and macOS desktop apps include a server runtime and can also connect to
+another host. Models still need configuration. The separately distributed app sources are
+outside this repository. Mobile Local chat can also run a supported model on the phone.
 
 | Platform        | Get it                                                                                             |
 | --------------- | -------------------------------------------------------------------------------------------------- |
 | iPhone and iPad | [App Store](https://apps.apple.com/us/app/autoyou/id6760363728)                                    |
 | Android         | [Google Play](https://play.google.com/store/apps/details?id=com.autoyou.app)                       |
-| Windows         | [Microsoft Store](https://apps.microsoft.com/detail/9mw8l2wfw7wv?hl=en-US&gl=US)                   |
-| macOS and Linux | [Downloads](https://www.autoyou.me/downloads/)                                                     |
+| Windows         | [AutoYou Full on Microsoft Store](https://apps.microsoft.com/detail/9mw8l2wfw7wv?hl=en-US&gl=US); choose Connect separately when reaching an existing host |
+| macOS           | [Downloads](https://www.autoyou.me/downloads/): full app, Apple silicon and macOS 14+; hosted installer requires AutoYou sign-in |
+| Linux           | [Server source](#quick-start) or Docker for the host; use a supported browser client to reach another computer |
 | Browser         | Chrome extension and web client, listed on the [ecosystem page](https://www.autoyou.me/ecosystem/) |
-| Raspberry Pi    | A Python voice client for Assistant mode ([setup](docs/admin-ui/assistant-mode.mdx))               |
+| Raspberry Pi    | The Assistant mode reference describes a Python client, but this repository supplies no verified Pi installer. Check availability before choosing it as a first setup. |
 
 | Pairing modes | Chat with your own AI | Nearby Lobbies | Local AI on the phone |
 | --- | --- | --- | --- |
