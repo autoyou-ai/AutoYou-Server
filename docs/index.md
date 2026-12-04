@@ -5,7 +5,18 @@ description: "Technical reference, architecture guide, API reference, and agent 
 
 # AutoYou Server Documentation
 
-Welcome to the **AutoYou Server** developer documentation. AutoYou Server is a self-hosted AI server that runs on your own computer. It coordinates AI agents, supervises local model and speech runtimes, provides WebRTC audio, video, and DataChannel transport, manages device pairing, and hosts an admin console.
+AutoYou Server connects a model to agents, files, memory and web apps on your computer.
+Your phone can be its interface after pairing. Follow the [quickstart](quickstart.mdx)
+to configure a local model, connect over home Wi-Fi and get a first answer.
+
+The full Windows and macOS apps include a server runtime. AutoYou Connect reaches an
+existing host. A supported mobile on-device model can also answer in Local chat without a
+computer. [Choose your setup](https://www.autoyou.me/start/).
+
+Local Pair requires no AutoYou account or pairing subscription. Optional paid Cloud Pair
+helps connect devices across networks. Local models run on your hardware. External providers
+receive the requests you send them and may charge separately for model use. The server is
+[source-available](../LICENSE).
 
 For the interactive documentation site, host [`docs/`](index.mdx) with Mintlify. The pages are plain Markdown and MDX and can also be read directly in the repository.
 

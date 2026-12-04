@@ -27,6 +27,13 @@ AutoYou Server is built to run on a computer you control. When you run it on a d
 
 ## 2. Docker Compose
 
+The [published full image](https://hub.docker.com/r/openstorey/autoyou/tags) was **81.6.0**
+when checked on December 4, 2026. This source checkout is **81.8.0**. The command below builds
+the checked-out source and uses its Compose configuration. Check the image tag and platform
+before using a registry image. AutoYou Lite is a separate distribution; its published
+81.7.0 wheel targets CPython 3.12 on Windows x64 and cannot be assumed to install in a Linux
+container.
+
 The repository ships a `docker-compose.yml` that you can run with:
 
 ```bash
@@ -41,6 +48,12 @@ It requires `AUTOYOU_SERVER_PASSWORD`; Compose refuses to start without it. Its 
 - **Models.** `OLLAMA_API_BASE` points to Ollama on the host.
 - **Page service trust.** `AUTOYOU_PAGE_TRUST_NETWORK_PEERS=1` is set because port `8067` is published on the host's loopback only, so the Docker gateway peer is this computer's own browser.
 - **Admin sign-in trust.** `AUTOYOU_ADMIN_TRUST_PUBLISHED_LOOPBACK=1` is set for the same reason: port `8001` is published on the host's loopback only, so a browser on this computer reaches it from the Docker gateway rather than from `127.0.0.1`. Without it the sign-in page answers "This endpoint requires localhost or HTTPS". It applies only when the address bar names `localhost`, `127.0.0.1` or `[::1]`; a LAN address, a proxy, or a paired device still needs HTTPS. Leave it out if you publish port `8001` on any other interface.
+
+Once the container is healthy, open `http://127.0.0.1:8001/` on the host, configure the model,
+and get one reply. The default loopback-only port mappings do not allow a phone to reach
+the container over the LAN. If you choose LAN access, review the bind, TLS and trust settings
+together and allow only the intended network. Follow the [quickstart](../quickstart.mdx)
+for the model and first-chat task.
 
 Build arguments let you leave out optional components, for example `AUTOYOU_INCLUDE_COGNEE=0` and `AUTOYOU_INCLUDE_TUNING=0`.
 

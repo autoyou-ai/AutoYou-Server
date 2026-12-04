@@ -7,6 +7,16 @@ description: "How devices find and pair with AutoYou Server: pairing methods, lo
 
 Pairing connects an AutoYou app to your computer. Which methods are available depends on your configuration, and every method ends in the same kind of encrypted WebRTC link. Pairing connects an app to a **server**; Peer Link, which connects one app to another app, is described in [Pairing](../technical/pairing-protocols.md).
 
+For a first connection, follow the [Local Pair quickstart](../quickstart.mdx). Install a
+full desktop host or run the server source, configure a model, then connect the phone on
+the same trusted network. Keep the computer awake and reachable. Local Pair needs no
+AutoYou account or pairing subscription. Optional paid Cloud Pair needs an account.
+
+The pairing method determines how devices connect. The chosen model determines where
+inference runs: on the host for a local model, or with the configured external provider.
+Provider charges and enabled external tools are independent of the pairing method. A
+phone's supported on-device Local chat can run without pairing.
+
 ---
 
 ## Pairing methods
