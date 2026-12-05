@@ -8023,11 +8023,18 @@ async def _software_update_status_payload(*, apply: bool = False) -> Dict[str, A
     return {"success": True, **healthy, "signed_in": True, "needs_reregister": False, **result}
 
 
+_MAX_DEFERRED_AI_RESTART_SECONDS = 120
+_DEFERRED_AI_RESTART_TASKS: Set["asyncio.Task[Any]"] = set()
+
+
 async def _apply_admin_ui_config_update(
     payload: Dict[str, Any],
     *,
     security_mode: Optional[str] = None,
+    defer_ai_restart_seconds: Optional[int] = None,
 ) -> Dict[str, Any]:
+    if defer_ai_restart_seconds is not None:
+        defer_ai_restart_seconds = max(0, min(int(defer_ai_restart_seconds), _MAX_DEFERRED_AI_RESTART_SECONDS))
     if isinstance(payload.get("ai_provider"), dict) and str(payload["ai_provider"].get("provider", "")).strip().lower() == "apple_intelligence":
         from shared.apple_intelligence import status as apple_intelligence_status
         apple = await apple_intelligence_status()
@@ -8139,24 +8146,41 @@ async def _apply_admin_ui_config_update(
                     reset_odysseus_cache()
                 except Exception as exc:
                     LOGGER.debug("Could not reset Odysseus gateway cache: %s", exc)
-        if _is_native_gateway_provider():
-            await stop_ai_agent_server()
-            if requested_ai_port is not None:
-                from core_server.services import set_ai_agent_runtime_port
-                set_ai_agent_runtime_port(requested_ai_port)
-            if str(os.getenv("AI_PROVIDER") or "").strip().lower() == "ollama_gateway":
-                await asyncio.to_thread(_ensure_local_ollama_runtime_ready)
-        elif bool((STATE.config or {}).get("ai_agent", {}).get("enabled", True)):
-            restarted = (await restart_ai_agent_server(port=requested_ai_port)
-                         if requested_ai_port is not None else await restart_ai_agent_server())
-            if restarted is False:
-                raise RuntimeError("Settings were saved, but AutoYou AI could not restart. Check its port and server log.")
-        else:
-            await stop_ai_agent_server()
+        async def apply_ai_runtime() -> None:
+            if _is_native_gateway_provider():
+                await stop_ai_agent_server()
+                if requested_ai_port is not None:
+                    from core_server.services import set_ai_agent_runtime_port
+                    set_ai_agent_runtime_port(requested_ai_port)
+                if str(os.getenv("AI_PROVIDER") or "").strip().lower() == "ollama_gateway":
+                    await asyncio.to_thread(_ensure_local_ollama_runtime_ready)
+            elif bool((STATE.config or {}).get("ai_agent", {}).get("enabled", True)):
+                restarted = (await restart_ai_agent_server(port=requested_ai_port)
+                             if requested_ai_port is not None else await restart_ai_agent_server())
+                if restarted is False:
+                    raise RuntimeError("Settings were saved, but AutoYou AI could not restart. Check its port and server log.")
+            else:
+                await stop_ai_agent_server()
 
-            if requested_ai_port is not None:
-                from core_server.services import set_ai_agent_runtime_port
-                set_ai_agent_runtime_port(requested_ai_port)
+                if requested_ai_port is not None:
+                    from core_server.services import set_ai_agent_runtime_port
+                    set_ai_agent_runtime_port(requested_ai_port)
+
+        if defer_ai_restart_seconds:
+            # The admin agent runs inside the AI process: restarting it before
+            # the agent has replied would cut off its own answer.
+            async def deferred() -> None:
+                await asyncio.sleep(defer_ai_restart_seconds)
+                try:
+                    await apply_ai_runtime()
+                except Exception as exc:
+                    LOGGER.error("Deferred AutoYou AI restart after a settings change failed: %s", exc)
+
+            task = asyncio.create_task(deferred())
+            _DEFERRED_AI_RESTART_TASKS.add(task)
+            task.add_done_callback(_DEFERRED_AI_RESTART_TASKS.discard)
+        else:
+            await apply_ai_runtime()
 
     return await _build_admin_ui_bootstrap_payload()
 
@@ -13484,6 +13508,58 @@ def _safe_agent_builder_listing_payload() -> Dict[str, Any]:
         return _empty_agent_builder_listing_payload(message or "Agent listing unavailable in this runtime.")
     return payload
 
+_SPEECH_SECRET_PATHS = (("tts", "openai", "api_key"), ("tts", "azure", "speech_key"))
+
+
+def _merge_speech_config_update(existing: Any, update: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply a speech settings change on top of the saved speech settings.
+
+    Only the fields sent change, so a partial update (one language, one model)
+    keeps the voice, provider and everything else. A missing, blank or masked
+    API key keeps the saved key: the admin page never shows saved keys and
+    sends one only when the owner types a new one.
+    """
+    merged = normalize_speech_config(existing)
+    saved = copy.deepcopy(merged)
+
+    def overlay(target: Dict[str, Any], source: Dict[str, Any]) -> None:
+        for key, value in source.items():
+            if isinstance(value, dict) and isinstance(target.get(key), dict):
+                overlay(target[key], value)
+            else:
+                target[key] = copy.deepcopy(value)
+
+    overlay(merged, update)
+    for path in _SPEECH_SECRET_PATHS:
+        sent: Any = update
+        for key in path:
+            sent = sent.get(key) if isinstance(sent, dict) else None
+        if sent is None or str(sent).strip() in {"", MASKED_SECRET_PLACEHOLDER}:
+            target = merged
+            for key in path[:-1]:
+                target = target.setdefault(key, {})
+            kept: Any = saved
+            for key in path:
+                kept = kept.get(key, "") if isinstance(kept, dict) else ""
+            target[path[-1]] = kept
+    return normalize_speech_config(merged)
+
+
+def _redact_speech_secrets(cfg: Dict[str, Any]) -> None:
+    """Blank speech provider keys in the browser-only copy of the config.
+
+    ``<key>_configured`` says whether a key is saved without revealing it.
+    """
+    tts = (cfg.get("speech") or {}).get("tts")
+    if not isinstance(tts, dict):
+        return
+    for section, key in (("openai", "api_key"), ("azure", "speech_key")):
+        if isinstance(tts.get(section), dict):
+            saved = str(tts[section].get(key) or "").strip()
+            tts[section][f"{key}_configured"] = bool(saved) and saved != MASKED_SECRET_PLACEHOLDER
+            tts[section][key] = ""
+
+
 def _redact_admin_ai_provider_secrets(cfg: Dict[str, Any]) -> None:
     """Blank provider secrets in the browser-only copy of the config."""
     ollama_cfg = cfg.setdefault("ollama", {})
@@ -13539,6 +13615,7 @@ async def _build_admin_ui_bootstrap_payload() -> Dict[str, Any]:
     mcp_cfg = cfg.setdefault("mcp", {})
     mcp_cfg["api_token"] = ""
     _redact_admin_ai_provider_secrets(cfg)
+    _redact_speech_secrets(cfg)
 
     # Resolve the independent status probes concurrently and push the heavy,
     # blocking agent-listing scan onto a worker thread so post-login bootstrap
@@ -14267,12 +14344,7 @@ def _apply_admin_ui_config_patch(
 
     speech_payload = payload.get("speech")
     if isinstance(speech_payload, dict):
-        normalized_speech = normalize_speech_config(speech_payload)
-        voice_training_payload = speech_payload.get("voice_training")
-        if not (isinstance(voice_training_payload, dict) and "capture_enabled" in voice_training_payload):
-            existing_speech = normalize_speech_config(cfg.get("speech"))
-            normalized_speech["voice_training"]["capture_enabled"] = existing_speech["voice_training"]["capture_enabled"]
-        cfg["speech"] = normalized_speech
+        cfg["speech"] = _merge_speech_config_update(cfg.get("speech"), speech_payload)
         touched_sections.add("speech")
 
     security_payload = payload.get("security")

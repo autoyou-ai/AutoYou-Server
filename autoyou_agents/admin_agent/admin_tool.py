@@ -507,6 +507,40 @@ def _resolve_admin_api_token(
         return _get_internal_ai_agent_api_token()
     return None
 
+ADMIN_SESSION_REQUIRED_MESSAGE = (
+    "This needs an admin session. Ask the owner for the current 6-digit code from their "
+    "AutoYou authenticator, call verify_admin_totp(code), then try again."
+)
+
+
+def _admin_api(
+    method: str,
+    path: str,
+    payload: Optional[Dict] = None,
+    *,
+    tool_context: Optional[Any] = None,
+    port: Optional[int] = None,
+    host: Optional[str] = None,
+    timeout: int = 15,
+    allow_internal_fallback: bool = False,
+) -> Dict[str, Any]:
+    """Call the Admin API with the admin session when there is one.
+
+    The Admin API answers 401 to every unauthenticated request, reads included,
+    so a tool that sent no token always failed on a real server. A 401 comes
+    back as ``needs_admin_session`` so the agent asks for the TOTP code.
+    """
+    token = _resolve_admin_api_token(tool_context, allow_internal_fallback=allow_internal_fallback)
+    result = _http(method, path, payload, port, host, timeout=timeout, token=token)
+    if int(result.get("code") or 0) == 401:
+        return {
+            "status": "error",
+            "code": 401,
+            "needs_admin_session": True,
+            "message": ADMIN_SESSION_REQUIRED_MESSAGE,
+        }
+    return result
+
 def _get_saved_reply_target(state: Any) -> Optional[Dict[str, Any]]:
     return normalize_reply_target(
         state_get_first(
@@ -800,7 +834,7 @@ def send_saved_reply_target_message(
 # Service restart tools
 # ─────────────────────────────────────────────────────────────────────────────
 
-def restart_whatsapp(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def restart_whatsapp(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Restart the WhatsApp service via the Admin Web API.
 
     Calls ``POST /api/whatsapp/restart``. Falls back GET on 405 and retries
@@ -813,12 +847,13 @@ def restart_whatsapp(port: Optional[int] = None, host: Optional[str] = None) -> 
     Returns:
         dict with status, code, message, data, url.
     """
-    result = _http("POST", "/api/whatsapp/restart", port=port, host=host)
+    result = _admin_api("POST", "/api/whatsapp/restart", tool_context=tool_context, port=port, host=host,
+                        allow_internal_fallback=True)
     if result.get("status") == "success":
         result["message"] = "WhatsApp service restart requested."
     return result
 
-def restart_signal(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def restart_signal(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Restart the Signal service via the Admin Web API.
 
     Args:
@@ -828,7 +863,8 @@ def restart_signal(port: Optional[int] = None, host: Optional[str] = None) -> Di
     Returns:
         dict with status, code, message, data, url.
     """
-    result = _http("POST", "/api/signal/restart", port=port, host=host)
+    result = _admin_api("POST", "/api/signal/restart", tool_context=tool_context, port=port, host=host,
+                        allow_internal_fallback=True)
     if result.get("status") == "success":
         result["message"] = "Signal service restart requested."
     return result
@@ -876,15 +912,15 @@ def restart_ai_agent_server(tool_context: Optional[Any] = None, port: Optional[i
 # Internet search
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_internet_search_enabled(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def get_internet_search_enabled(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Read whether internet/web search is currently enabled for the AI agent.
 
     Returns:
         dict with ``enabled`` (bool) and status.
     """
-    return _http("GET", "/api/ai/internet/search_enabled", port=port, host=host)
+    return _admin_api("GET", "/api/ai/internet/search_enabled", tool_context=tool_context, port=port, host=host)
 
-def set_internet_search_enabled(enabled: bool, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def set_internet_search_enabled(enabled: bool, tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Enable or disable internet/web search for the AI agent.
 
     Args:
@@ -895,7 +931,7 @@ def set_internet_search_enabled(enabled: bool, port: Optional[int] = None, host:
     Returns:
         dict with status.
     """
-    return _http("POST", "/api/ai/internet/search_enabled", {"enabled": bool(enabled)}, port=port, host=host)
+    return _admin_api("POST", "/api/ai/internet/search_enabled", {"enabled": bool(enabled)}, tool_context=tool_context, port=port, host=host)
 
 def get_audio_playback_enabled(
     tool_context: Optional[Any] = None,
@@ -937,7 +973,7 @@ def set_audio_playback_enabled(
 # Model library & selection
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_model_library(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def get_model_library(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """List locally installed models and the available model catalog.
 
     Returns both ``local`` (installed) and ``catalog`` (downloadable) model lists.
@@ -949,15 +985,17 @@ def get_model_library(port: Optional[int] = None, host: Optional[str] = None) ->
     Returns:
         dict with ``local`` list and ``catalog`` list.
     """
-    local = _http("GET", "/api/model-library/local", port=port, host=host)
-    catalog = _http("GET", "/api/model-library/catalog", port=port, host=host)
+    local = _admin_api("GET", "/api/model-library/local", tool_context=tool_context, port=port, host=host)
+    if local.get("needs_admin_session"):
+        return local
+    catalog = _admin_api("GET", "/api/model-library/catalog", tool_context=tool_context, port=port, host=host)
     return {
         "status": "success",
         "local_models": local.get("data", {}),
         "catalog": catalog.get("data", {}),
     }
 
-def get_model_details(model_id: str, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def get_model_details(model_id: str, tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Get detailed information about a specific model.
 
     Args:
@@ -970,7 +1008,8 @@ def get_model_details(model_id: str, port: Optional[int] = None, host: Optional[
     """
     from urllib.parse import quote
 
-    return _http("GET", f"/api/model-library/details?id={quote(str(model_id), safe='')}", port=port, host=host)
+    return _admin_api("GET", f"/api/model-library/details?id={quote(str(model_id), safe='')}",
+                      tool_context=tool_context, port=port, host=host)
 
 def select_model(
     model_id: str,
@@ -1054,6 +1093,7 @@ def download_model(
 
 def get_model_download_status(
     job_id: Optional[str] = None,
+    tool_context: Optional[Any] = None,
     port: Optional[int] = None,
     host: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -1068,8 +1108,11 @@ def get_model_download_status(
         dict with download status and progress.
     """
     if job_id:
-        return _http("GET", f"/api/model-library/downloads/{job_id}", port=port, host=host)
-    return _http("GET", "/api/model-library/downloads", port=port, host=host)
+        from urllib.parse import quote
+
+        return _admin_api("GET", f"/api/model-library/downloads/{quote(str(job_id), safe='')}",
+                          tool_context=tool_context, port=port, host=host)
+    return _admin_api("GET", "/api/model-library/downloads", tool_context=tool_context, port=port, host=host)
 
 def delete_model(
     model_id: str,
@@ -1107,13 +1150,13 @@ def delete_model(
         result["message"] = data.get("error") or f"Failed to delete model '{model_id}'."
     return result
 
-def get_model_behavior(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def get_model_behavior(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Get the current AI model behavior mode and LiteLLM parameters.
 
     Returns:
         dict with ``mode`` (accurate/creative/human/none) and resolved parameters.
     """
-    return _http("GET", "/api/model-behavior", port=port, host=host)
+    return _admin_api("GET", "/api/model-behavior", tool_context=tool_context, port=port, host=host)
 
 def set_model_behavior(
     mode: str,
@@ -1155,7 +1198,7 @@ def set_model_behavior(
 # Speech / STT / TTS
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_speech_model_status(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def get_speech_model_status(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Get the current speech (STT/TTS) model status and configuration.
 
     Returns information about which Whisper STT model is active, TTS voice,
@@ -1164,7 +1207,7 @@ def get_speech_model_status(port: Optional[int] = None, host: Optional[str] = No
     Returns:
         dict with STT/TTS configuration and status.
     """
-    return _http("GET", "/api/speech-models/status", port=port, host=host)
+    return _admin_api("GET", "/api/speech-models/status", tool_context=tool_context, port=port, host=host)
 
 def download_speech_model(
     model_name: str,
@@ -1238,13 +1281,13 @@ def delete_speech_model(
         result["message"] = data.get("error") or f"Failed to delete STT model '{model_name}'."
     return result
 
-def get_speech_model_download_status(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def get_speech_model_download_status(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Check the status of active speech model downloads.
 
     Returns:
         dict with download jobs and their progress.
     """
-    return _http("GET", "/api/speech-models/downloads", port=port, host=host)
+    return _admin_api("GET", "/api/speech-models/downloads", tool_context=tool_context, port=port, host=host)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Agent install / uninstall
@@ -1343,39 +1386,39 @@ def uninstall_agent(
 # Service status tools
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_ai_agent_status(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def get_ai_agent_status(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Get the current status of the AI agent server.
 
     Returns:
         dict with running state, port, and process info.
     """
-    return _http("GET", "/api/ai-agent-server/status", port=port, host=host)
+    return _admin_api("GET", "/api/ai-agent-server/status", tool_context=tool_context, port=port, host=host)
 
-def get_signal_status(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def get_signal_status(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Get Signal messaging service status and integration state.
 
     Returns:
         dict with Signal paired state, device name, and service health.
     """
-    return _http("GET", "/api/signal/detailed-status", port=port, host=host)
+    return _admin_api("GET", "/api/signal/detailed-status", tool_context=tool_context, port=port, host=host)
 
-def get_whatsapp_status(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def get_whatsapp_status(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Get WhatsApp messaging service status.
 
     Returns:
         dict with WhatsApp connection state and QR status.
     """
-    return _http("GET", "/api/whatsapp/status", port=port, host=host)
+    return _admin_api("GET", "/api/whatsapp/status", tool_context=tool_context, port=port, host=host)
 
-def get_tunnelmole_status(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def get_tunnelmole_status(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Get Tunnelmole (public tunnel) status and current public URL.
 
     Returns:
         dict with tunnel state and public URL if active.
     """
-    return _http("GET", "/api/tunnelmole/status", port=port, host=host)
+    return _admin_api("GET", "/api/tunnelmole/status", tool_context=tool_context, port=port, host=host)
 
-def get_server_overview(port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+def get_server_overview(tool_context: Optional[Any] = None, port: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
     """Get a comprehensive overview of server status.
 
     Combines AI agent status, speech model status, model behavior, and
@@ -1384,11 +1427,16 @@ def get_server_overview(port: Optional[int] = None, host: Optional[str] = None) 
     Returns:
         dict with combined server state overview.
     """
-    ai_status = _http("GET", "/api/ai-agent-server/status", port=port, host=host)
-    speech = _http("GET", "/api/speech-models/status", port=port, host=host)
-    behavior = _http("GET", "/api/model-behavior", port=port, host=host)
-    internet = _http("GET", "/api/ai/internet/search_enabled", port=port, host=host)
-    audio_playback = _http("GET", "/api/webrtc/playback/enabled", port=port, host=host)
+    def read(path: str) -> Dict[str, Any]:
+        return _admin_api("GET", path, tool_context=tool_context, port=port, host=host)
+
+    ai_status = read("/api/ai-agent-server/status")
+    if ai_status.get("needs_admin_session"):
+        return ai_status
+    speech = read("/api/speech-models/status")
+    behavior = read("/api/model-behavior")
+    internet = read("/api/ai/internet/search_enabled")
+    audio_playback = read("/api/webrtc/playback/enabled")
     return {
         "status": "success",
         "ai_agent": ai_status.get("data", {}),
