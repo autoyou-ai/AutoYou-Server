@@ -1220,8 +1220,15 @@ def register_routes(
         if permission_error:
             return permission_error
 
+        update_options: Dict[str, Any] = {}
+        raw_defer = str(request.query_params.get("defer_ai_restart") or "").strip()
+        if raw_defer:
+            if not raw_defer.isdigit():
+                return JSONResponse(status_code=400, content={"success": False, "error": "defer_ai_restart must be a number of seconds"})
+            # The admin agent runs inside AutoYou AI: let it reply before AI restarts.
+            update_options["defer_ai_restart_seconds"] = int(raw_defer)
         try:
-            bootstrap = await server._apply_admin_ui_config_update(payload)
+            bootstrap = await server._apply_admin_ui_config_update(payload, **update_options)
             return server._json_response_no_store(server._with_admin_request_metadata(bootstrap, request))
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"success": False, "error": str(exc)})

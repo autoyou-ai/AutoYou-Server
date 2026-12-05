@@ -105,6 +105,23 @@ from .admin_tool import (  # noqa: F401 (re-exported for sibling agents/tests)
     _ADMIN_TOOL_RESULT_MESSAGE_STATE_KEY,
 )
 
+from .settings_tools import (  # noqa: F401 (re-exported for tests)
+    get_cloud_pair_status,
+    reconnect_cloud_pair,
+    activate_cloud_pair_server,
+    list_cloud_pair_devices,
+    approve_cloud_pair_device,
+    forget_cloud_pair_device,
+    get_speech_settings,
+    set_speech_languages,
+    set_speech_recognition_model,
+    set_speech_output,
+    get_recent_voice_turns,
+    diagnose_speech_language,
+    get_ai_provider_settings,
+    set_ai_provider,
+)
+
 __debug_provenance_a__ = "AUTOYOU-PROVENANCE-A-schedule-55b15d4885bb3ace2f9cf66f"
 
 
@@ -256,6 +273,21 @@ def create_admin_agent(model_config: Any) -> Agent:
         get_tunnelmole_status,
         get_internet_search_enabled,
         get_audio_playback_enabled,
+        # AI provider, speech, voice diagnostics and Cloud Pair (session)
+        get_ai_provider_settings,
+        set_ai_provider,
+        get_speech_settings,
+        set_speech_languages,
+        set_speech_recognition_model,
+        set_speech_output,
+        get_recent_voice_turns,
+        diagnose_speech_language,
+        get_cloud_pair_status,
+        reconnect_cloud_pair,
+        activate_cloud_pair_server,
+        list_cloud_pair_devices,
+        approve_cloud_pair_device,
+        forget_cloud_pair_device,
         # Generic API caller
         admin_web_api_call,
         # Read-write (no session)
