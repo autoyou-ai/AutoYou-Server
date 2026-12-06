@@ -615,10 +615,17 @@ STDLIB_ROOT="$("$PYTHON_CMD" -c "import sysconfig; print(sysconfig.get_path('std
 if [[ -d "$STDLIB_ROOT" ]]; then
     rm -rf "${FINAL_BACKEND_ROOT}/runtime_stdlib"
     mkdir -p "${FINAL_BACKEND_ROOT}/runtime_stdlib"
-    cp -a "${STDLIB_ROOT}/." "${FINAL_BACKEND_ROOT}/runtime_stdlib/"
-    find "${FINAL_BACKEND_ROOT}/runtime_stdlib" \
-        \( -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' -o -name 'test' -o -name 'tests' \) \
-        -prune -exec rm -rf {} +
+    tar \
+        --exclude='site-packages' \
+        --exclude='dist-packages' \
+        --exclude='__pycache__' \
+        --exclude='*.pyc' \
+        --exclude='*.pyo' \
+        --exclude='test' \
+        --exclude='tests' \
+        -C "$STDLIB_ROOT" \
+        -cf - . \
+        | tar -C "${FINAL_BACKEND_ROOT}/runtime_stdlib" -xf -
 fi
 
 SITE_PACKAGES_ROOT="$("$PYTHON_CMD" -c "import sysconfig; print(sysconfig.get_path('purelib'))")"
@@ -877,7 +884,9 @@ if [[ "$SKIP_VERIFY" != true ]]; then
             --verify-runtime-import autoyou_agents.data_collector_agent.website.backend.app \
             --verify-runtime-import autoyou_agents.fine_tuning_agent.website.backend.app \
             --verify-runtime-import autoyou_agents.data_collector_agent.agent \
-            --verify-runtime-import autoyou_agents.fine_tuning_agent.agent
+            --verify-runtime-import autoyou_agents.fine_tuning_agent.agent \
+            --verify-runtime-import autoyou_agents.admin_agent.agent \
+            --verify-runtime-import autoyou_agents.admin_agent.settings_tools
     )
 
     if include_tuning_enabled; then

@@ -30,3 +30,29 @@ def test_docker_full_profile_includes_emotivoice_and_persists_its_models():
     assert "vendor/emotivoice/LICENSE" in dockerfile
     assert "vendor/emotivoice/frontend.py" in dockerfile
     assert "autoyou-data:/home/autoyou/.local/share/AutoYou" in compose["services"]["autoyou"]["volumes"]
+
+
+def test_dockerignore_excludes_live_operator_runtime_directories():
+    lines = {
+        line.strip()
+        for line in (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    required_exclusions = {
+        ".adk/",
+        "admin_profile/",
+        "assistant_mode/",
+        "assistant_devices/",
+        "autoyou_notes_agent/",
+        "media_agent_data/",
+        "voice_clone_runtime/",
+        "prompts_agent/",
+        "win_security_agent/",
+        "telegram/",
+        "ollama_context_registry.json",
+        "servers/wsl/build/",
+        "servers/wsl/artifacts/",
+        "autoyou_agents/private/",
+    }
+    missing = sorted(required_exclusions - lines)
+    assert not missing, f".dockerignore is missing live-runtime exclusions: {missing}"

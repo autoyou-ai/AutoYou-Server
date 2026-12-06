@@ -15,7 +15,7 @@ def _write_text(path: Path, content: str = "pass\n") -> None:
     path.write_text(content, encoding="utf-8")
 
 
-@pytest.mark.parametrize("platform_name, jobs, worker_count", [("darwin", 4, 2), ("win32", 32, 8)])
+@pytest.mark.parametrize("platform_name, jobs, worker_count", [("darwin", 4, 2), ("win32", 32, 8), ("linux", 16, 8)])
 def test_desktop_builds_independent_runtime_modules_concurrently(tmp_path, monkeypatch, platform_name, jobs, worker_count):
     paths = tuple(Path(f"pkg/module_{index}.py") for index in range(worker_count))
     plan = runtime_builder.RuntimeModulePlan(
