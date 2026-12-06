@@ -830,7 +830,7 @@ def build_packaged_runtime_modules(
 
     if sys.platform == "darwin":
         workers = max(1, min(job_count // 2, 5))
-    elif sys.platform == "win32":
+    elif sys.platform in {"win32", "linux"}:
         # Each worker has its own build directory. Split the requested compiler
         # jobs across independent modules instead of compiling them serially.
         workers = max(1, min(job_count // 2, 8))

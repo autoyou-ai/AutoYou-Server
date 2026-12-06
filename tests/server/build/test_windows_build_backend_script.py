@@ -68,3 +68,15 @@ def test_windows_backend_build_reconciles_reused_dependency_drift_before_pip_che
     assert text.index("Invoke-CheckedCommand -FilePath $pythonExe -Arguments $reconcileArguments") < text.index(
         "Assert-PipDependencyConsistency -PythonExe $pythonExe"
     )
+
+
+def test_windows_backend_build_waits_for_gui_import_smoke_and_skips_stdlib_site_packages():
+    text = BUILD_SCRIPT.read_text(encoding="utf-8")
+
+    assert "autoyou_agents.admin_agent.settings_tools" in text
+    assert (
+        'Invoke-CheckedCommand -FilePath $BackendExe -Arguments $verifyArguments -Environment @{\n'
+        '            "PYTHONDONTWRITEBYTECODE" = "1"\n'
+        '        } -CaptureOutput | Out-Null'
+    ) in text.replace("\r\n", "\n")
+    assert 'Copy-DirectoryContents -Source $stdlibRoot -Destination $runtimeStdlibRoot -ExcludeDirectories @("site-packages"' in text

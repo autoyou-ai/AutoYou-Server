@@ -1446,7 +1446,9 @@ function Assert-PackagedBackendServerImports {
         "--verify-runtime-import", "autoyou_agents.data_collector_agent.agent",
         "--verify-runtime-import", "autoyou_agents.fine_tuning_agent.agent",
         "--verify-runtime-import", "autoyou_agents.prompts_agent.website.backend.app",
-        "--verify-runtime-import", "autoyou_agents.prompts_agent.agent"
+        "--verify-runtime-import", "autoyou_agents.prompts_agent.agent",
+        "--verify-runtime-import", "autoyou_agents.admin_agent.agent",
+        "--verify-runtime-import", "autoyou_agents.admin_agent.settings_tools"
     )
     if ($Requirements -ne "base") {
         $verifyArguments += @(
@@ -1479,8 +1481,20 @@ function Assert-PackagedBackendServerImports {
             "--verify-runtime-import", "yacs"
         )
     }
-    Invoke-CheckedCommand -FilePath $BackendExe -Arguments $verifyArguments -Environment @{
-        "PYTHONDONTWRITEBYTECODE" = "1"
+    # AutoYou.exe is built with --windows-console-mode=disable (GUI subsystem).
+    # Without -CaptureOutput PowerShell launches GUI binaries asynchronously and
+    # does not wait for completion or observe a non-zero exit code.
+    try {
+        Invoke-CheckedCommand -FilePath $BackendExe -Arguments $verifyArguments -Environment @{
+            "PYTHONDONTWRITEBYTECODE" = "1"
+        } -CaptureOutput | Out-Null
+    }
+    catch {
+        $capturedOutput = Get-CapturedCommandOutput -ErrorRecord $_
+        if ($capturedOutput) {
+            Write-Host "Packaged backend import verification output:`n$capturedOutput"
+        }
+        throw
     }
     Write-Host "Packaged backend server imports verified"
 }
@@ -1488,7 +1502,8 @@ function Assert-PackagedBackendServerImports {
 function Copy-DirectoryContents {
     param(
         [string]$Source,
-        [string]$Destination
+        [string]$Destination,
+        [string[]]$ExcludeDirectories = @()
     )
 
     if (-not (Test-Path $Source)) {
@@ -1496,7 +1511,20 @@ function Copy-DirectoryContents {
     }
 
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
-    Copy-Item (Join-Path $Source "*") $Destination -Recurse -Force
+    if (-not $ExcludeDirectories -or $ExcludeDirectories.Count -eq 0) {
+        Copy-Item (Join-Path $Source "*") $Destination -Recurse -Force
+        return
+    }
+    $excluded = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($dirName in $ExcludeDirectories) {
+        if (-not [string]::IsNullOrWhiteSpace($dirName)) { [void]$excluded.Add($dirName) }
+    }
+    foreach ($entry in (Get-ChildItem -LiteralPath $Source -Force)) {
+        if ($entry.PSIsContainer -and $excluded.Contains($entry.Name)) {
+            continue
+        }
+        Copy-Item -LiteralPath $entry.FullName -Destination $Destination -Recurse -Force
+    }
 }
 
 function Remove-PatternsIfPresent {
@@ -1971,7 +1999,7 @@ foreach ($entry in $intentRouterManifest.files.PSObject.Properties) {
     }
 }
 
-Copy-DirectoryContents -Source $stdlibRoot -Destination $runtimeStdlibRoot
+Copy-DirectoryContents -Source $stdlibRoot -Destination $runtimeStdlibRoot -ExcludeDirectories @("site-packages", "test", "idlelib", "turtledemo", "ensurepip", "__pycache__")
 Copy-DirectoryContents -Source $pythonDllsRoot -Destination (Join-Path $runtimeStdlibRoot "DLLs")
 Copy-DirectoryContents -Source $sitePackagesRoot -Destination $runtimeSitePackagesRoot
 $activeRuntimeRequirementsFiles = @($backendRuntimeRequirementsFile)

@@ -72,6 +72,30 @@ config/donations.json
 tls/*.key
 
 # Registries, Databases & Live Runtime State
+.adk/
+admin_profile/
+assistant_mode/
+assistant_devices/
+autoyou_notes_agent/
+content_library/
+autoyou_media/
+audio_agent/
+music_agent/
+tv_agent/
+tv_agent_data/
+media_agent_data/
+voice_training/
+voice_training_storage.json
+voice_clone_runtime/
+prompts_agent/
+win_security_agent/
+telegram/
+game_package_cache/
+game_projects/
+coding_workspace_rag/
+ollama_context_registry.json
+ollama_context_registry.json.tmp
+*.gpu.lock
 agent_install_registry.json
 agent_frontends_registry.json
 agent_desktop_apps_registry.json
@@ -99,6 +123,10 @@ autoyou_agents/codex_desktop_agent/desktop_assets/*
 !autoyou_agents/codex_desktop_agent/desktop_assets/setup_prompt.md
 autoyou_agents/fine_tuning_agent/fine_tuning_agent/
 autoyou_agents/data_collector_agent/data_collector_agent/
+autoyou_agents/persona_agent/persona_agent/
+autoyou_agents/location_agent/location_agent/
+autoyou_agents/voice_training_agent/voice_training_agent/
+autoyou_agents/media_generation_agent/media_generation_agent/
 autoyou_agents/profile_agent/profile_agent/*.md
 autoyou_agents/media_generation_agent/config/video.json
 autoyou_agents/music_agent/library_settings.json
@@ -106,6 +134,13 @@ autoyou_agents/notes_agent/*.db
 autoyou_agents/notes_agent/*.sqlite
 autoyou_agents/notes_agent/*.sqlite3
 autoyou_agents/notes_agent/media/
+autoyou_agents/prompts_agent/prompts.db
+autoyou_agents/prompts_agent/prompts.db*
+autoyou_agents/prompts_agent/data/
+shared/voice_training/
+shared/content_library/
+shared/music_agent/library_settings.json
+shared/earnings_agent/pending_ad_credits.json
 
 # Third-Party Bridges & Browser Profiles
 signal_data/
@@ -156,6 +191,12 @@ servers/macos/build/
 servers/macos/apple/.build/
 servers/macos/intel/build/
 servers/macos/intel/dist/
+servers/wsl/build/
+servers/wsl/artifacts/
+graphify-out/
+**/graphify-out/
+.gemini/
+.source-revision
 
 # Tests & Documentation Drafts
 tests/

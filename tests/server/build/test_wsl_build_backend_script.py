@@ -67,6 +67,9 @@ def test_wsl_build_backend_uses_packaged_runtime_builder_and_hardening():
     assert "--allow-source-dir runtime_stdlib" in text
     assert "--allow-source-dir runtime_site_packages" in text
     assert "--verify-server-imports" in text
+    assert "--verify-runtime-import autoyou_agents.admin_agent.agent" in text
+    assert "--verify-runtime-import autoyou_agents.admin_agent.settings_tools" in text
+    assert "--exclude='site-packages'" in text
     assert "--nofollow-imports" in text
     assert '${EXTRA_SOURCES_ARGS[@]+"${EXTRA_SOURCES_ARGS[@]}"}' in text
     assert "--include-sibling-agents" not in text
