@@ -328,6 +328,43 @@ def test_recent_voice_turns_pair_what_was_heard_with_the_reply(monkeypatch, tmp_
         ("El tren ll", "es", "Perfecto."), ("What is th", "en", "It is sunny.")]
 
 
+def test_recent_voice_turns_flag_text_that_mixes_writing_systems(monkeypatch, tmp_path):
+    db = tmp_path / "sessions.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("CREATE TABLE events (session_id TEXT, timestamp REAL, event_data TEXT)")
+        connection.executemany("INSERT INTO events VALUES (?, ?, ?)", [
+            # Tamil with an Arabic letter in it: recognition went wrong.
+            ("s1", 100.0, _event("user", "[voice transcript] அگர முதல்")),
+            # Tamil with an English word in it: ordinary code-switching.
+            ("s1", 102.0, _event("user", "[voice transcript] இது WhatsApp இல்லை")),
+            # Japanese mixes kanji and kana by design.
+            ("s1", 104.0, _event("user", "[voice transcript] 今日はテスト")),
+        ])
+    monkeypatch.setenv("AUTOYOU_SESSION_DB_PATH", str(db))
+    monkeypatch.setattr(tools, "detect_language", lambda text: "")
+    result = tools.get_recent_voice_turns(limit=5, tool_context=_Ctx())
+    japanese, code_switched, misheard = result["turns"]
+    assert misheard["writing_systems"] == ["ARABIC", "TAMIL"]
+    assert misheard["likely_misheard"] is True
+    assert code_switched["writing_systems"] == ["LATIN", "TAMIL"]
+    assert "likely_misheard" not in code_switched
+    assert japanese["writing_systems"] == ["CJK"]
+    assert "likely_misheard" not in japanese
+    assert "do not call them working" in result["note"]
+
+
+def test_recent_voice_turns_add_no_note_when_nothing_looks_misheard(monkeypatch, tmp_path):
+    db = tmp_path / "sessions.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("CREATE TABLE events (session_id TEXT, timestamp REAL, event_data TEXT)")
+        connection.execute("INSERT INTO events VALUES (?, ?, ?)",
+                           ("s1", 100.0, _event("user", "[voice transcript] Good morning")))
+    monkeypatch.setenv("AUTOYOU_SESSION_DB_PATH", str(db))
+    monkeypatch.setattr(tools, "detect_language", lambda text: "")
+    result = tools.get_recent_voice_turns(tool_context=_Ctx())
+    assert "note" not in result
+
+
 def test_recent_voice_turns_without_a_store(monkeypatch, tmp_path):
     monkeypatch.setenv("AUTOYOU_SESSION_DB_PATH", str(tmp_path / "missing.db"))
     assert tools.get_recent_voice_turns(tool_context=_Ctx())["turns"] == []
