@@ -234,6 +234,8 @@ graphify-out/
 
 # Per-machine media inference ownership locks
 *.gpu.lock
+# Runtime lock the diary agent leaves next to its diary file.
+autoyou_agents/diary_agent/diary_agent/*.lock
 DO_NOT_UPLOAD/
 game_package_cache/
 /game_projects/
