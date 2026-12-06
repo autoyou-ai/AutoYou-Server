@@ -10055,6 +10055,11 @@ class WebRTCManager:
             *REMOTE_BROWSER_IDENTITY_HEADERS,
         }
         browser_metadata = {"upgrade-insecure-requests"}
+        has_range_header = any(
+            str(raw_key).lower() == "range" and raw_value is not None and str(raw_value).strip()
+            for raw_key, raw_value in (headers or {}).items()
+        )
+        explicit_identity_encoding = False
 
         for raw_key, raw_value in (headers or {}).items():
             if raw_value is None:
@@ -10063,6 +10068,14 @@ class WebRTCManager:
             value = str(raw_value)
             lower_key = key.lower()
 
+            if lower_key == "accept-encoding":
+                # Do not forward client Accept-Encoding tokens such as `br` (Brotli)
+                # when httpx lacks a corresponding decoder; otherwise upstream CDNs
+                # (YouTube, example.com, GitHub Pages, Cloudflare) return compressed
+                # binary bytes that get corrupted into UTF-8 replacement gibberish.
+                if value.strip().lower() == "identity":
+                    explicit_identity_encoding = True
+                continue
             if lower_key in hop_by_hop or lower_key in internal or lower_key in browser_metadata:
                 continue
             if lower_key.startswith("sec-fetch-") or lower_key.startswith("sec-ch-"):
@@ -10071,6 +10084,9 @@ class WebRTCManager:
                 continue
 
             sanitized[key] = value
+
+        if explicit_identity_encoding or has_range_header:
+            sanitized["Accept-Encoding"] = "identity"
 
         # A local target sees every forwarded request arrive from 127.0.0.1, so
         # this is how it tells a paired device from this computer.
@@ -10754,12 +10770,29 @@ class WebRTCManager:
                     if isinstance(exc_type, type) and issubclass(exc_type, BaseException)
                 )
                 can_retry_stale = method.upper() in {"GET", "HEAD"} and bool(stale_exc_types)
+                supported_decoders = set(
+                    getattr(getattr(_runtime.httpx, "_decoders", None), "SUPPORTED_DECODERS", {}) or {"identity", "gzip", "deflate"}
+                )
                 stream_cm = None
                 resp_obj = None
+                active_kwargs = dict(request_kwargs)
                 for attempt in range(2):
-                    candidate_cm = self._http_client.stream(method, **request_kwargs)
+                    candidate_cm = self._http_client.stream(method, **active_kwargs)
                     try:
                         resp_obj = await candidate_cm.__aenter__()
+                        raw_ce = str(resp_obj.headers.get("content-encoding") or "").strip().lower()
+                        ce_tokens = [tok.strip() for tok in raw_ce.split(",") if tok.strip()]
+                        if (
+                            attempt == 0
+                            and method.upper() in {"GET", "HEAD"}
+                            and ce_tokens
+                            and any(tok not in supported_decoders for tok in ce_tokens)
+                        ):
+                            await candidate_cm.__aexit__(None, None, None)
+                            retry_headers = dict(active_kwargs.get("headers") or {})
+                            retry_headers["Accept-Encoding"] = "identity"
+                            active_kwargs["headers"] = retry_headers
+                            continue
                         stream_cm = candidate_cm
                         break
                     except BaseException as open_err:
@@ -10990,7 +11023,7 @@ class WebRTCManager:
                     stream_open_raw_headers = [
                         (key, value)
                         for key, value in raw_headers
-                        if str(key).lower() not in stream_transport_headers
+                        if str(key).lower() not in stream_open_excluded_headers
                     ]
 
                     # Decide content-type handling (text vs. binary)

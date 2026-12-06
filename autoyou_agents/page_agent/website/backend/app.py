@@ -2753,6 +2753,56 @@ class PageFeedService:
             except Exception as e:
                 raise HTTPException(status_code=500, detail=str(e))
 
+        @app.get("/api/youtube-embed/{video_id}")
+        async def api_youtube_embed(video_id: str, request: Request) -> HTMLResponse:
+            """Serve a hostname-origin YouTube embed wrapper so loopback/IP origins do not trigger YouTube Error 153 / unavailable."""
+            clean_vid = re.sub(r"[^A-Za-z0-9_-]", "", str(video_id or "").strip())
+            if not (6 <= len(clean_vid) <= 20):
+                raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+            allowed_keys = {"autoplay", "mute", "controls", "playsinline", "rel", "loop", "enablejsapi", "start"}
+            safe_params: List[Tuple[str, str]] = []
+            for key in ("rel", "playsinline", "autoplay", "mute", "controls", "loop", "enablejsapi", "start"):
+                raw_val = request.query_params.get(key)
+                if raw_val is not None and key in allowed_keys and re.fullmatch(r"\d{1,6}", str(raw_val)):
+                    safe_params.append((key, str(raw_val)))
+            if not any(k == "playsinline" for k, _ in safe_params):
+                safe_params.append(("playsinline", "1"))
+            if not any(k == "rel" for k, _ in safe_params):
+                safe_params.append(("rel", "0"))
+            if any(k == "loop" and v == "1" for k, v in safe_params):
+                safe_params.append(("playlist", clean_vid))
+            query_str = "&".join(f"{k}={v}" for k, v in safe_params)
+            html_doc = (
+                "<!doctype html><html><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<meta name=\"referrer\" content=\"strict-origin-when-cross-origin\">"
+                "<style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;background:#000;overflow:hidden}</style>"
+                "</head><body>"
+                f"<iframe id=\"yt\" src=\"https://www.youtube-nocookie.com/embed/{clean_vid}?{query_str}\" "
+                "allow=\"autoplay; encrypted-media; picture-in-picture; fullscreen; clipboard-write\" "
+                "referrerpolicy=\"strict-origin-when-cross-origin\" allowfullscreen></iframe>"
+                "<script>"
+                "(function(){var f=document.getElementById('yt');"
+                "try{var u=new URL(f.src);if(location.hostname&&!/^(\\d+\\.){3}\\d+$/.test(location.hostname)&&location.hostname.indexOf(':')<0){"
+                "u.searchParams.set('origin',location.origin);f.src=u.toString();}}catch(_){}"
+                "window.addEventListener('message',function(e){"
+                "if(f&&f.contentWindow&&typeof e.data==='string'&&e.data.indexOf('\"event\":\"command\"')>=0){"
+                "try{f.contentWindow.postMessage(e.data,'https://www.youtube-nocookie.com');}catch(_){}}"
+                "});})();"
+                "</script></body></html>"
+            )
+            return HTMLResponse(
+                content=html_doc,
+                headers={
+                    "Cache-Control": "private, max-age=300",
+                    "Content-Security-Policy": (
+                        "default-src 'none'; "
+                        "frame-src https://www.youtube-nocookie.com https://www.youtube.com; "
+                        "script-src 'unsafe-inline'; style-src 'unsafe-inline'"
+                    ),
+                },
+            )
+
         @app.get("/api/media/resolve")
         async def api_media_resolve(request: Request) -> JSONResponse:
             """Resolve a media share URL to a direct media URL.

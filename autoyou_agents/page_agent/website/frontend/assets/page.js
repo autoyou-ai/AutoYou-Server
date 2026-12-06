@@ -268,6 +268,32 @@
     return parts.length >= 2 && ["embed", "shorts", "live", "v", "e", "watch"].includes(parts[0]) ? cleanId(parts[1]) : "";
   }
 
+  function isIpLiteralHost(hostname) {
+    const clean = String(hostname || "").trim().replace(/^\[|\]$/g, "");
+    return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean) || clean.includes(":");
+  }
+
+  function youtubeEmbedUrl(videoId, extraParams) {
+    const id = cleanId(videoId);
+    if (!id) return "";
+    const params = new URLSearchParams(extraParams || {});
+    const bridgeBase = typeof window.__autoyouYoutubeEmbedBase === "string"
+      ? window.__autoyouYoutubeEmbedBase.trim().replace(/\/+$/, "")
+      : "";
+    if (bridgeBase) {
+      return `${bridgeBase}/${encodeURIComponent(id)}?${params}`;
+    }
+    if (window.location.hostname === "127.0.0.1" && /^https?:$/.test(window.location.protocol)) {
+      const port = window.location.port ? `:${window.location.port}` : "";
+      const basePath = window.location.pathname.replace(/\/[^/]*$/, "");
+      return `${window.location.protocol}//localhost${port}${basePath}/api/youtube-embed/${encodeURIComponent(id)}?${params}`;
+    }
+    if (/^https?:$/.test(window.location.protocol) && !isIpLiteralHost(window.location.hostname)) {
+      params.set("origin", window.location.origin);
+    }
+    return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(id)}?${params}`;
+  }
+
   function twitterId(value) {
     const url = parseUrl(value);
     if (!url) return "";
@@ -1011,9 +1037,7 @@
     const open = safeUrl(view.open_url);
     const title = view.title || item.title || "Saved item";
     if (type === "youtube" && youtubeId(item.url)) {
-      const params = new URLSearchParams({ rel: "0", playsinline: "1" });
-      if (/^https?:$/.test(window.location.protocol)) params.set("origin", window.location.origin);
-      const embedSrc = `https://www.youtube-nocookie.com/embed/${youtubeId(item.url)}?${params}`;
+      const embedSrc = youtubeEmbedUrl(youtubeId(item.url), { rel: "0", playsinline: "1" });
       const poster = safeUrl(view.thumb);
       return `<div class="media-stage" data-youtube-stage="${escapeHtml(item.url || "")}" data-youtube-embed="${escapeHtml(embedSrc)}" data-youtube-title="${escapeHtml(title)}" data-youtube-poster="${escapeHtml(poster)}"><div class="media-frame ratio-video">`
         + `<iframe src="${escapeHtml(embedSrc)}" title="${escapeHtml(title)}" loading="lazy" allowfullscreen `
@@ -2209,8 +2233,15 @@
     if (kind === "youtube") {
       const id = youtubeId(item.url);
       const poster = safeUrl(view.thumb);
-      const player = `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&mute=${reel.muted ? 1 : 0}`
-        + `&playsinline=1&rel=0&loop=1&playlist=${id}&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`;
+      const player = youtubeEmbedUrl(id, {
+        autoplay: "1",
+        mute: reel.muted ? "1" : "0",
+        playsinline: "1",
+        rel: "0",
+        loop: "1",
+        playlist: id,
+        enablejsapi: "1",
+      });
       const inner = live
         ? reelFrame(player, title, true)
         : (poster ? `<img class="reel-poster" src="${escapeHtml(poster)}" alt="" decoding="async" referrerpolicy="no-referrer">` : "");
@@ -2583,7 +2614,11 @@
     }
     try {
       if (slide.dataset.kind === "youtube") {
-        frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: command, args: [] }), "https://www.youtube-nocookie.com");
+        let targetOrigin = "https://www.youtube-nocookie.com";
+        try {
+          targetOrigin = new URL(frame.src, window.location.href).origin;
+        } catch (_) {}
+        frame.contentWindow.postMessage(JSON.stringify({ event: "command", func: command, args: [] }), targetOrigin);
       } else if (slide.dataset.kind === "tiktok") {
         const type = { pauseVideo: "pause", playVideo: "play", mute: "mute", unMute: "unMute" }[command];
         frame.contentWindow.postMessage({ "x-tiktok-player": true, type }, "https://www.tiktok.com");
