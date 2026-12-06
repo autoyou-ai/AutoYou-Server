@@ -1388,11 +1388,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "filelock>=4.2.12,<5"
+          "value": "filelock>=4.3.0,<5"
         },
         {
           "name": "specifier",
-          "value": ">=4.2.12,<5"
+          "value": ">=4.3.0,<5"
         },
         {
           "name": "autoyou:ecosystem",
@@ -4110,7 +4110,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-12-03T09:50:44+00:00",
+    "timestamp": "2026-12-06T20:13:07+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -4119,7 +4119,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:65507c63-97f9-4411-ba8e-cca6dcfbaeb5",
+  "serialNumber": "urn:uuid:d400053c-3e1b-4a4c-ab48-6bc72b71eeec",
   "specVersion": "1.5",
   "version": 1
 }
