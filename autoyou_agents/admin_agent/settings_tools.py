@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sqlite3
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -675,6 +676,28 @@ def _iso(timestamp: Any) -> str:
         return str(timestamp or "")
 
 
+# Writing systems that one language legitimately mixes are folded together.
+_SCRIPT_FAMILY = {"HIRAGANA": "CJK", "KATAKANA": "CJK"}
+
+
+def _writing_systems(text: str) -> List[str]:
+    scripts = set()
+    for char in str(text or ""):
+        if char.isalpha():
+            name = unicodedata.name(char, "")
+            if name:
+                word = name.split(" ", 1)[0]
+                scripts.add(_SCRIPT_FAMILY.get(word, word))
+    return sorted(scripts)
+
+
+def _looks_misheard(scripts: List[str]) -> bool:
+    """Two non-Latin writing systems in one short utterance (Tamil with Arabic
+    letters) is a recognition error; Latin words inside another script are
+    ordinary code-switching."""
+    return len([script for script in scripts if script != "LATIN"]) > 1
+
+
 def get_recent_voice_turns(limit: int = 10, tool_context: Optional[Any] = None) -> Dict[str, Any]:
     """The latest things said to AutoYou by voice (calls, voice notes), and the replies.
 
@@ -723,12 +746,17 @@ def get_recent_voice_turns(limit: int = 10, tool_context: Optional[Any] = None) 
                     if later_text:
                         reply = later_text
                         break
-                turns.append({
+                scripts = _writing_systems(heard)
+                turn = {
                     "time_utc": _iso(timestamp),
                     "heard": heard[:400],
                     "text_language": detect_language(heard) or "unknown",
+                    "writing_systems": scripts,
                     "reply": reply[:300],
-                })
+                }
+                if _looks_misheard(scripts):
+                    turn["likely_misheard"] = True
+                turns.append(turn)
                 if len(turns) >= limit:
                     break
         finally:
@@ -736,7 +764,14 @@ def get_recent_voice_turns(limit: int = 10, tool_context: Optional[Any] = None) 
     except sqlite3.Error as exc:
         logger.warning("Could not read voice turns: %s", exc)
         return {"status": "error", "message": "The conversation store could not be read on this server."}
-    return {"status": "success", "turns": turns}
+    result: Dict[str, Any] = {"status": "success", "turns": turns}
+    if any(turn.get("likely_misheard") for turn in turns):
+        result["note"] = (
+            "Turns marked likely_misheard mix writing systems, so recognition guessed wrong there; "
+            "do not call them working. Check the owner's speech languages and suggest a larger "
+            "recognition model, or diagnose_speech_language on a saved clip."
+        )
+    return result
 
 
 def _recording_index() -> Tuple[Optional[Path], List[Dict[str, Any]]]:
