@@ -480,10 +480,12 @@ def _mark_runtime_exit_complete() -> None:
 async def _stop_cloud_sse_listener() -> bool:
     runtime = _runtime()
     task = runtime.STATE.cloud_sse_task
-    runtime.STATE.cloud_sse_task = None
     runtime.STATE.cloud_connected = False
     runtime.STATE.cloud_last_sse_activity_at = 0.0
-    return await runtime._cancel_asyncio_task(task, "AutoYou Cloud SSE listener", timeout=5.0)
+    stopped = await runtime._cancel_asyncio_task(task, "AutoYou Cloud SSE listener", timeout=5.0)
+    if stopped and runtime.STATE.cloud_sse_task is task:
+        runtime.STATE.cloud_sse_task = None
+    return stopped
 
 
 async def _stop_scheduler_service() -> bool:
@@ -1023,12 +1025,18 @@ async def _cloud_sse_listener_loop():
 async def _start_cloud_sse_listener():
     """Start or restart the AutoYou Cloud SSE listener task."""
     runtime = _runtime()
-    if runtime.STATE.cloud_sse_task and not runtime.STATE.cloud_sse_task.done():
-        runtime.STATE.cloud_sse_task.cancel()
+    previous = runtime.STATE.cloud_sse_task
+    if previous and not previous.done():
+        previous.cancel()
         try:
-            await runtime.STATE.cloud_sse_task
+            await previous
         except runtime.asyncio.CancelledError:
             pass
+    # Another lifecycle operation can finish while cancellation yields. Only
+    # the caller that still owns the observed task may replace it; otherwise
+    # overlapping starts can leave an untracked stream competing in the cloud.
+    if runtime.STATE.cloud_sse_task is not previous:
+        return
     cloud_cfg = (runtime.STATE.config or {}).get("cloud", {})
     if cloud_cfg.get("pair_enabled") is False:
         runtime.STATE.cloud_sse_task = None
