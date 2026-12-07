@@ -59,7 +59,7 @@ from pathlib import Path
 import os
 from importlib.metadata import version
 from filelock import FileLock, Timeout
-assert version("filelock") == "4.2.12"
+assert version("filelock") == "4.3.0"
 path = Path(os.environ["AUTOYOU_TEST_ROOT"]) / "synthetic.lock"
 with FileLock(path, timeout=1):
     try:

@@ -93,4 +93,4 @@ Pillow>=13.0.0
 protobuf>=6.33.5,<7
 pyOpenSSL>=26.4.0
 pyasn1>=0.6.5
-filelock>=4.2.12,<5
+filelock>=4.3.0,<5
