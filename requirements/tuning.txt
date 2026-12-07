@@ -5,7 +5,7 @@ torch>=2.15.0
 torchvision
 # Transformers 4.56.x caps huggingface-hub below 1.0; align with the main
 # runtime lock so existing installs do not keep a stale 4.x wheel.
-transformers>=5.23.0,<6
+transformers>=5.26.0,<6
 # Datasets 5.2 permits this fsspec release in the shared runtime and tuning environments.
 datasets>=5.2.0,<6
 fsspec[http]==2026.9.0
