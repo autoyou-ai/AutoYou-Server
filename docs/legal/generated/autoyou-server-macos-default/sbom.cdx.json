@@ -554,11 +554,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "aiortc>=1.16.0,<2.0.0"
+          "value": "aiortc>=1.17.2,<2.0.0"
         },
         {
           "name": "specifier",
-          "value": ">=1.16.0,<2.0.0"
+          "value": ">=1.17.2,<2.0.0"
         },
         {
           "name": "autoyou:ecosystem",
@@ -644,11 +644,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "authlib>=1.9.9,<2"
+          "value": "authlib>=1.9.11,<2"
         },
         {
           "name": "specifier",
-          "value": ">=1.9.9,<2"
+          "value": ">=1.9.11,<2"
         },
         {
           "name": "autoyou:ecosystem",
@@ -674,7 +674,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "auto-browser-client==1.18.1"
+          "value": "auto-browser-client==1.19.0"
         },
         {
           "name": "autoyou:ecosystem",
@@ -685,9 +685,9 @@
           "value": "requirements/internet.txt"
         }
       ],
-      "purl": "pkg:pypi/auto-browser-client@1.18.1",
+      "purl": "pkg:pypi/auto-browser-client@1.19.0",
       "type": "library",
-      "version": "1.18.1"
+      "version": "1.19.0"
     },
     {
       "licenses": [
@@ -701,7 +701,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "auto-browser-langchain==1.18.1"
+          "value": "auto-browser-langchain==1.19.0"
         },
         {
           "name": "autoyou:ecosystem",
@@ -712,9 +712,9 @@
           "value": "requirements/internet.txt"
         }
       ],
-      "purl": "pkg:pypi/auto-browser-langchain@1.18.1",
+      "purl": "pkg:pypi/auto-browser-langchain@1.19.0",
       "type": "library",
-      "version": "1.18.1"
+      "version": "1.19.0"
     },
     {
       "licenses": [
@@ -728,7 +728,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "auto-browser-mcp==1.18.1"
+          "value": "auto-browser-mcp==1.19.0"
         },
         {
           "name": "autoyou:ecosystem",
@@ -739,9 +739,9 @@
           "value": "requirements/internet.txt"
         }
       ],
-      "purl": "pkg:pypi/auto-browser-mcp@1.18.1",
+      "purl": "pkg:pypi/auto-browser-mcp@1.19.0",
       "type": "library",
-      "version": "1.18.1"
+      "version": "1.19.0"
     },
     {
       "licenses": [
@@ -815,11 +815,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "bleak>=3.0.2,<4.0.0"
+          "value": "bleak>=3.1.0,<4.0.0"
         },
         {
           "name": "specifier",
-          "value": ">=3.0.2,<4.0.0"
+          "value": ">=3.1.0,<4.0.0"
         },
         {
           "name": "autoyou:ecosystem",
@@ -875,11 +875,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "certifi>=2026.10.23"
+          "value": "certifi>=2026.11.20"
         },
         {
           "name": "specifier",
-          "value": ">=2026.10.23"
+          "value": ">=2026.11.20"
         },
         {
           "name": "autoyou:ecosystem",
@@ -962,11 +962,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "ctranslate2>=4.9.0"
+          "value": "ctranslate2>=4.9.1"
         },
         {
           "name": "specifier",
-          "value": ">=4.9.0"
+          "value": ">=4.9.1"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1052,7 +1052,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "fastapi==0.165.0"
+          "value": "fastapi==0.165.1"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1063,9 +1063,9 @@
           "value": "requirements/base.txt"
         }
       ],
-      "purl": "pkg:pypi/fastapi@0.165.0",
+      "purl": "pkg:pypi/fastapi@0.165.1",
       "type": "library",
-      "version": "0.165.0"
+      "version": "0.165.1"
     },
     {
       "licenses": [
@@ -1106,11 +1106,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "filelock>=4.2.12,<5"
+          "value": "filelock>=4.3.2,<5"
         },
         {
           "name": "specifier",
-          "value": ">=4.2.12,<5"
+          "value": ">=4.3.2,<5"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1163,7 +1163,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "google-adk==2.15.0"
+          "value": "google-adk==2.16.0"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1174,9 +1174,9 @@
           "value": "requirements/base.txt"
         }
       ],
-      "purl": "pkg:pypi/google-adk@2.15.0",
+      "purl": "pkg:pypi/google-adk@2.16.0",
       "type": "library",
-      "version": "2.15.0"
+      "version": "2.16.0"
     },
     {
       "licenses": [
@@ -1274,7 +1274,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "httpcore2==2.16.2"
+          "value": "httpcore2==2.17.1"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1285,9 +1285,9 @@
           "value": "requirements/base.txt"
         }
       ],
-      "purl": "pkg:pypi/httpcore2@2.16.2",
+      "purl": "pkg:pypi/httpcore2@2.17.1",
       "type": "library",
-      "version": "2.16.2"
+      "version": "2.17.1"
     },
     {
       "licenses": [
@@ -1301,11 +1301,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "httpx[http2]>=0.27.0"
+          "value": "httpx[http2]>=0.29.0"
         },
         {
           "name": "specifier",
-          "value": ">=0.27.0"
+          "value": ">=0.29.0"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1331,7 +1331,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "httpx2==2.16.2"
+          "value": "httpx2==2.17.1"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1342,9 +1342,9 @@
           "value": "requirements/base.txt"
         }
       ],
-      "purl": "pkg:pypi/httpx2@2.16.2",
+      "purl": "pkg:pypi/httpx2@2.17.1",
       "type": "library",
-      "version": "2.16.2"
+      "version": "2.17.1"
     },
     {
       "licenses": [
@@ -1388,11 +1388,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "idna>=3.20,<4"
+          "value": "idna>=3.21,<4"
         },
         {
           "name": "specifier",
-          "value": ">=3.20,<4"
+          "value": ">=3.21,<4"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1418,11 +1418,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "jiter>=0.6.1,<0.14"
+          "value": "jiter>=0.19.0,<0.20"
         },
         {
           "name": "specifier",
-          "value": ">=0.6.1,<0.14"
+          "value": ">=0.19.0,<0.20"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1532,7 +1532,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "litellm==1.110.1"
+          "value": "litellm==1.112.1"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1543,9 +1543,9 @@
           "value": "requirements/base.txt"
         }
       ],
-      "purl": "pkg:pypi/litellm@1.110.1",
+      "purl": "pkg:pypi/litellm@1.112.1",
       "type": "library",
-      "version": "1.110.1"
+      "version": "1.112.1"
     },
     {
       "licenses": [
@@ -1559,11 +1559,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "lxml>=6.1.3"
+          "value": "lxml>=6.2.1"
         },
         {
           "name": "specifier",
-          "value": ">=6.1.3"
+          "value": ">=6.2.1"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1703,11 +1703,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "numpy>=1.26.4,<3"
+          "value": "numpy>=2.5.5,<3"
         },
         {
           "name": "specifier",
-          "value": ">=1.26.4,<3"
+          "value": ">=2.5.5,<3"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1733,7 +1733,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "ollama==0.6.3"
+          "value": "ollama==0.6.5"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1744,9 +1744,9 @@
           "value": "requirements/local-llm.txt"
         }
       ],
-      "purl": "pkg:pypi/ollama@0.6.3",
+      "purl": "pkg:pypi/ollama@0.6.5",
       "type": "library",
-      "version": "0.6.3"
+      "version": "0.6.5"
     },
     {
       "licenses": [
@@ -1820,7 +1820,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "opentelemetry-api==1.45.2"
+          "value": "opentelemetry-api==1.45.3"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1831,9 +1831,9 @@
           "value": "requirements/base.txt"
         }
       ],
-      "purl": "pkg:pypi/opentelemetry-api@1.45.2",
+      "purl": "pkg:pypi/opentelemetry-api@1.45.3",
       "type": "library",
-      "version": "1.45.2"
+      "version": "1.45.3"
     },
     {
       "licenses": [
@@ -1847,7 +1847,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "opentelemetry-exporter-otlp-proto-http==1.45.2"
+          "value": "opentelemetry-exporter-otlp-proto-http==1.45.3"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1858,9 +1858,9 @@
           "value": "requirements/base.txt"
         }
       ],
-      "purl": "pkg:pypi/opentelemetry-exporter-otlp-proto-http@1.45.2",
+      "purl": "pkg:pypi/opentelemetry-exporter-otlp-proto-http@1.45.3",
       "type": "library",
-      "version": "1.45.2"
+      "version": "1.45.3"
     },
     {
       "licenses": [
@@ -1874,7 +1874,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "opentelemetry-sdk==1.45.2"
+          "value": "opentelemetry-sdk==1.45.3"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1885,9 +1885,9 @@
           "value": "requirements/base.txt"
         }
       ],
-      "purl": "pkg:pypi/opentelemetry-sdk@1.45.2",
+      "purl": "pkg:pypi/opentelemetry-sdk@1.45.3",
       "type": "library",
-      "version": "1.45.2"
+      "version": "1.45.3"
     },
     {
       "licenses": [
@@ -1928,11 +1928,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "packaging>=26.3,<27"
+          "value": "packaging>=26.4,<27"
         },
         {
           "name": "specifier",
-          "value": ">=26.3,<27"
+          "value": ">=26.4,<27"
         },
         {
           "name": "autoyou:ecosystem",
@@ -1958,11 +1958,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "playwright>=1.65.2"
+          "value": "playwright>=1.65.3"
         },
         {
           "name": "specifier",
-          "value": ">=1.65.2"
+          "value": ">=1.65.3"
         },
         {
           "name": "autoyou:ecosystem",
@@ -2048,11 +2048,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "pyOpenSSL>=26.4.0"
+          "value": "pyOpenSSL>=26.5.1"
         },
         {
           "name": "specifier",
-          "value": ">=26.4.0"
+          "value": ">=26.5.1"
         },
         {
           "name": "autoyou:ecosystem",
@@ -2195,11 +2195,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "pyotp>=2.12.1"
+          "value": "pyotp>=2.12.4"
         },
         {
           "name": "specifier",
-          "value": ">=2.12.1"
+          "value": ">=2.12.4"
         },
         {
           "name": "autoyou:ecosystem",
@@ -2642,11 +2642,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "soupsieve>=4.1.2"
+          "value": "soupsieve>=4.1.4"
         },
         {
           "name": "specifier",
-          "value": ">=4.1.2"
+          "value": ">=4.1.4"
         },
         {
           "name": "autoyou:ecosystem",
@@ -2786,11 +2786,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "uvicorn[standard]>=0.54.0,<1.0.0"
+          "value": "uvicorn[standard]>=0.55.0,<1.0.0"
         },
         {
           "name": "specifier",
-          "value": ">=0.54.0,<1.0.0"
+          "value": ">=0.55.0,<1.0.0"
         },
         {
           "name": "autoyou:ecosystem",
@@ -3086,11 +3086,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "yt-dlp>=2026.10.26"
+          "value": "yt-dlp>=2026.11.23"
         },
         {
           "name": "specifier",
-          "value": ">=2026.10.26"
+          "value": ">=2026.11.23"
         },
         {
           "name": "autoyou:ecosystem",
@@ -3189,7 +3189,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-12-03T09:45:54+00:00",
+    "timestamp": "2026-12-07T02:41:26+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -3198,7 +3198,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:14ee5c5d-2022-4ba5-928e-e9a0db5095d8",
+  "serialNumber": "urn:uuid:5b642c16-e3f6-4a36-b430-d5e0e008c751",
   "specVersion": "1.5",
   "version": 1
 }
