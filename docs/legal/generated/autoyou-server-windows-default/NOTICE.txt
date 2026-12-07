@@ -4,7 +4,7 @@ AutoYou Artifact Notice Bundle
 Artifact: AutoYou Server Windows binary-default build (autoyou-server-windows-default)
 Release profile: binary-default
 Dependency profile: binary-default
-Generated: 2026-12-03T09:45:54+00:00
+Generated: 2026-12-07T02:41:26+00:00
 Inventory scope: Repository manifests and manual component declarations.
 This inventory does not establish actual installed or bundled versions.
 
@@ -43,9 +43,9 @@ Third-Party Components
 - aiosqlite [pypi] - MIT - requirements/base.txt
 - anyio [pypi] - MIT - requirements/base.txt
 - authlib [pypi] - BSD-3-Clause - requirements/base.txt
-- auto-browser-client 1.18.1 [pypi] - MIT - requirements/internet.txt
-- auto-browser-langchain 1.18.1 [pypi] - MIT - requirements/internet.txt
-- auto-browser-mcp 1.18.1 [pypi] - MIT - requirements/internet.txt
+- auto-browser-client 1.19.0 [pypi] - MIT - requirements/internet.txt
+- auto-browser-langchain 1.19.0 [pypi] - MIT - requirements/internet.txt
+- auto-browser-mcp 1.19.0 [pypi] - MIT - requirements/internet.txt
 - av [pypi] - BSD-3-Clause - requirements/base.txt
 - beautifulsoup4 [pypi] - MIT - requirements/base.txt
 - bleak [pypi] - MIT - requirements/bluetooth.txt
@@ -56,36 +56,36 @@ Third-Party Components
 - ctranslate2 [pypi] - MIT - requirements/speech-transcription.txt
 - dnspython [pypi] - ISC - requirements/base.txt
 - docker [pypi] - Apache-2.0 - requirements/base.txt
-- fastapi 0.165.0 [pypi] - MIT - requirements/base.txt
+- fastapi 0.165.1 [pypi] - MIT - requirements/base.txt
 - faster-whisper 1.2.1 [pypi] - MIT - requirements/speech-transcription.txt
 - filelock [pypi] - MIT - requirements/base.txt
 - fsspec 2026.9.0 [pypi] - BSD-3-Clause - requirements/local-llm.txt
-- google-adk 2.15.0 [pypi] - Apache-2.0 - requirements/base.txt
+- google-adk 2.16.0 [pypi] - Apache-2.0 - requirements/base.txt
 - google-cloud-aiplatform 1.156.0 [pypi] - Apache-2.0 - requirements/base.txt
 - google-genai 2.34.0 [pypi] - Apache-2.0 - requirements/base.txt
 - h2 [pypi] - MIT - requirements/base.txt
-- httpcore2 2.16.2 [pypi] - BSD-3-Clause - requirements/base.txt
+- httpcore2 2.17.1 [pypi] - BSD-3-Clause - requirements/base.txt
 - httpx [pypi] - BSD-3-Clause - requirements/base.txt
-- httpx2 2.16.2 [pypi] - BSD-3-Clause - requirements/base.txt
+- httpx2 2.17.1 [pypi] - BSD-3-Clause - requirements/base.txt
 - huggingface_hub [pypi] - Apache-2.0 - requirements/local-llm.txt
 - idna [pypi] - BSD-3-Clause - requirements/base.txt
 - jiter [pypi] - MIT - requirements/base.txt
 - keyring [pypi] - MIT - requirements/base.txt
 - lingua-language-detector 2.1.1 [pypi] - Apache-2.0 - requirements/base.txt
 - lingua-language-detector 2.2.0 [pypi] - Apache-2.0 - requirements/base.txt
-- litellm 1.110.1 [pypi] - MIT - requirements/base.txt
+- litellm 1.112.1 [pypi] - MIT - requirements/base.txt
 - lxml [pypi] - BSD-3-Clause - requirements/base.txt
 - mcp 2.3.0 [pypi] - MIT - requirements/base.txt
 - mcp-types 2.3.0 [pypi] - MIT - requirements/base.txt
 - mss [pypi] - MIT - requirements/desktop-automation.txt
 - multidict [pypi] - Apache-2.0 - requirements/base.txt
 - numpy [pypi] - BSD-3-Clause - requirements/base.txt
-- ollama 0.6.3 [pypi] - MIT - requirements/local-llm.txt
+- ollama 0.6.5 [pypi] - MIT - requirements/local-llm.txt
 - onnxruntime [pypi] - MIT - requirements/local-llm.txt
 - opencv-python [pypi] - Apache-2.0 - requirements/binary-default.txt
-- opentelemetry-api 1.45.2 [pypi] - Apache-2.0 - requirements/base.txt
-- opentelemetry-exporter-otlp-proto-http 1.45.2 [pypi] - Apache-2.0 - requirements/base.txt
-- opentelemetry-sdk 1.45.2 [pypi] - Apache-2.0 - requirements/base.txt
+- opentelemetry-api 1.45.3 [pypi] - Apache-2.0 - requirements/base.txt
+- opentelemetry-exporter-otlp-proto-http 1.45.3 [pypi] - Apache-2.0 - requirements/base.txt
+- opentelemetry-sdk 1.45.3 [pypi] - Apache-2.0 - requirements/base.txt
 - opentelemetry-semantic-conventions 0.66b2 [pypi] - Apache-2.0 - requirements/base.txt
 - packaging [pypi] - Apache-2.0 OR BSD-2-Clause - requirements/base.txt
 - playwright [pypi] - Apache-2.0 - requirements/internet.txt
