@@ -424,6 +424,17 @@ def register_routes(
         if snapshot.get("is_active") is False:
           return JSONResponse(await server._activate_current_cloud_server_registration())
 
+        # An explicit reconnect also retries service discovery after a rejected
+        # token or an empty cached relay response. Normal SSE reconnects keep
+        # their caches, so a rejected credential cannot cause a retry loop.
+        previous_entitlements = server.STATE.cloud_entitlements
+        server.STATE.cloud_entitlements = None
+        if previous_entitlements is not None:
+          try:
+            await previous_entitlements.close()
+          except Exception:
+            server.LOGGER.debug("AutoYou Cloud: prior entitlement transport could not be closed.")
+
         server.STATE.cloud_token_rejected = False
         server.STATE.update_feed_token_rejected = False
         server.asyncio.create_task(server._start_cloud_sse_listener())
