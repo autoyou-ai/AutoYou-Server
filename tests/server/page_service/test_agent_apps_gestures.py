@@ -187,7 +187,10 @@ def test_a_tap_opens_and_a_vertical_swipe_scrolls(phone):
         phone.touch("touchMove", (195, 300 - step * 24))
         phone.page.wait_for_timeout(16)
     phone.touch("touchEnd")
-    phone.page.wait_for_timeout(500)
+    # Momentum scrolling settles later on a loaded machine; poll, bounded.
+    deadline = time.monotonic() + 3
+    while phone.page.evaluate("window.scrollY") <= before + 30 and time.monotonic() < deadline:
+        phone.page.wait_for_timeout(50)
     assert phone.page.evaluate("window.scrollY") > before + 30
     assert phone.page.url == phone.url
     assert not phone.page.evaluate("document.documentElement.classList.contains('is-dragging')")
