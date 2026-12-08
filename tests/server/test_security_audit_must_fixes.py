@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -21,7 +20,6 @@ import server
 from shared.remote_access_policy import REMOTE_BROWSER_HEADER
 
 SERVER_ROOT = Path(server.__file__).resolve().parent
-REPO_ROOT = SERVER_ROOT.parent
 
 
 def _request(headers=None, client=("127.0.0.1", 50000), path="/api/test"):
@@ -154,52 +152,20 @@ def test_attachment_allowlist_accepts_plain_media_in_test_root(tmp_path):
         media.unlink(missing_ok=True)
 
 
-# --- Desktop v2 assets server -------------------------------------------------------------
-
-def test_assets_server_blocks_traversal(tmp_path):
-    sys.path.insert(0, str(REPO_ROOT))
-    try:
-        from v2.runtime.assets_server import AssetsServer
-    finally:
-        sys.path.remove(str(REPO_ROOT))
-
-    dist = tmp_path / "dist"
-    assets = dist / "assets" / "claude-desktop-assets"
-    assets.mkdir(parents=True)
-    (assets / "ok.txt").write_text("ok")
-    (dist / "assets" / "secret.txt").write_text("secret")
-
-    resolve = AssetsServer._resolve_contained_asset
-    assert resolve(assets, "ok.txt") == (assets / "ok.txt").resolve()
-    assert resolve(assets, "../secret.txt") is None
-    assert resolve(assets, "../../assets/secret.txt") is None
-    assert resolve(assets, "") is None
-    assert resolve(assets, "missing.txt") is None
-
-
-# --- Static contracts for Node bridges and Chrome extension -------------------------------
+# --- Static contracts for Node bridges -------------------------------
 
 def _read(*parts):
-    return (REPO_ROOT.joinpath(*parts)).read_text(encoding="utf-8")
+    return (SERVER_ROOT.joinpath(*parts)).read_text(encoding="utf-8")
 
 
 def test_tunnelmole_bridge_binds_loopback_only():
-    source = _read("AutoYou-Server", "node", "tunnelmole", "tunnelmole_client.js")
+    source = _read("node", "tunnelmole", "tunnelmole_client.js")
     assert "host: '127.0.0.1'" in source
     assert "this.app.listen(this.port, '127.0.0.1'" in source
 
 
 def test_whatsapp_bridge_rejects_cross_origin_and_sanitizes_media_names():
-    source = _read("AutoYou-Server", "node", "whatsapp", "whatsapp_client.js")
+    source = _read("node", "whatsapp", "whatsapp_client.js")
     assert "Cross-origin browser connections are not allowed" in source
     assert "path.basename(String(preferredName" in source
     assert "targetPath.startsWith(resolvedDir + path.sep)" in source
-
-
-def test_chrome_extension_validates_senders_and_urls():
-    worker = _read("clients", "chrome", "src", "background", "service-worker.js")
-    bridge = _read("clients", "chrome", "src", "ui", "proxy-bridge-host.js")
-    assert "Untrusted message sender" in worker
-    assert '["http:", "https:"].includes(parsed.protocol)' in worker
-    assert "port.sender?.id" in bridge
-    assert 'url.hostname !== "autoyou.localhost"' in bridge

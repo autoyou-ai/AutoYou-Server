@@ -7,6 +7,7 @@
 
 __copyright__ = "Copyright (c) 2026 OpenStorey LLC. All rights reserved."
 __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
+from pathlib import Path
 import base64
 import json
 
@@ -14,6 +15,25 @@ import pytest
 
 import rest_api
 from shared.openclaw_gateway import attachment_to_path, rewrite_context_attachments_to_paths, safe_filename
+
+
+@pytest.fixture
+def owned_media():
+    """A folder inside AutoYou's own temp media directory.
+
+    Partner and REST media paths send only files AutoYou owns
+    (``shared.openclaw_gateway.is_allowed_attachment_path``), never an
+    arbitrary folder such as pytest's tmp_path.
+    """
+    import shutil
+    import uuid
+
+    from shared.openclaw_gateway import _get_temp_media_dir
+
+    folder = Path(_get_temp_media_dir()) / f"test-{uuid.uuid4().hex}"
+    folder.mkdir(parents=True)
+    yield folder
+    shutil.rmtree(folder, ignore_errors=True)
 
 __debug_provenance_s__ = "AUTOYOU-PROVENANCE-S-btc-ef4ed7a49e82e8d72e918850"
 
@@ -226,8 +246,8 @@ async def test_process_chat_message_short_circuits_explicit_attachment_ingest(mo
     assert ingest_calls["session_id"] == "session-123"
 
 
-def test_attachment_to_path_infers_audio_mimetype_from_existing_mp3_path(tmp_path):
-    track_path = tmp_path / "Aura.mp3"
+def test_attachment_to_path_infers_audio_mimetype_from_existing_mp3_path(owned_media, tmp_path):
+    track_path = owned_media / "Aura.mp3"
     track_path.write_bytes(b"audio-bytes")
 
     converted = attachment_to_path(
@@ -250,8 +270,8 @@ def test_safe_filename_handles_windows_style_absolute_paths():
     assert safe_filename(r"C:\Users\synthetic\Local\voice:note.m4a", "audio/x-m4a") == "voice_note.m4a"
 
 
-def test_attachment_to_path_uses_existing_path_basename_when_filename_missing(tmp_path):
-    track_path = tmp_path / "voice note.m4a"
+def test_attachment_to_path_uses_existing_path_basename_when_filename_missing(owned_media, tmp_path):
+    track_path = owned_media / "voice note.m4a"
     track_path.write_bytes(b"audio-bytes")
 
     converted = attachment_to_path(
@@ -397,8 +417,8 @@ async def test_process_chat_message_voice_note_uses_agent_path_and_sanitizes_met
 
 
 @pytest.mark.asyncio
-async def test_process_chat_message_media_only_does_not_return_mirror_attachment(tmp_path, monkeypatch):
-    image_path = tmp_path / "synthetic-image.png"
+async def test_process_chat_message_media_only_does_not_return_mirror_attachment(owned_media, tmp_path, monkeypatch):
+    image_path = owned_media / "synthetic-image.png"
     image_bytes = b"\x89PNG\r\n\x1a\nsynthetic-image"
     image_path.write_bytes(image_bytes)
     calls = {}

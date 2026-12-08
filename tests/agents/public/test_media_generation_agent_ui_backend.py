@@ -32,6 +32,35 @@ from autoyou_agents.media_generation_agent import agent as media_agent
 from autoyou_agents.media_generation_agent import media_generation_tool
 from autoyou_agents.media_generation_agent.website.backend import app as media_ui_backend
 
+
+
+@pytest.fixture
+def owned_media():
+    """A folder inside AutoYou's own temp media directory (removed afterwards)."""
+    import shutil
+    import uuid
+
+    from shared.openclaw_gateway import _get_temp_media_dir
+
+    folder = Path(_get_temp_media_dir()) / f"test-{uuid.uuid4().hex}"
+    folder.mkdir(parents=True)
+    yield folder
+    shutil.rmtree(folder, ignore_errors=True)
+
+@pytest.fixture
+def otp_required(monkeypatch):
+    """Turn on "require the authenticator code on all agent websites".
+
+    Since 2026-11-27 every agent website is open by default and this one
+    switch gates them all, so refusal checks run with it on.
+    """
+    import server
+
+    cfg = server._default_config()
+    cfg.setdefault("agent_websites", {})["require_otp"] = True
+    monkeypatch.setattr(server.STATE, "config", cfg)
+    return cfg
+
 __debug_provenance_n__ = "AUTOYOU-PROVENANCE-N-license-7021b57984f45ecd0678d435"
 
 
@@ -55,7 +84,7 @@ def _llm_request(text: str) -> SimpleNamespace:
     )
 
 
-def test_media_generation_ui_backend_auth_status_unauthenticated_by_default() -> None:
+def test_media_generation_ui_backend_auth_status_unauthenticated_by_default(otp_required) -> None:
     client = TestClient(media_ui_backend.app)
     response = client.get("/api/auth/status")
     assert response.status_code == 200
@@ -64,7 +93,7 @@ def test_media_generation_ui_backend_auth_status_unauthenticated_by_default() ->
     assert payload["authenticated"] is False
 
 
-def test_media_generation_ui_backend_protected_history_returns_401() -> None:
+def test_media_generation_ui_backend_protected_history_returns_401(otp_required) -> None:
     client = TestClient(media_ui_backend.app)
     response = client.get("/api/history")
     assert response.status_code == 401
@@ -72,13 +101,13 @@ def test_media_generation_ui_backend_protected_history_returns_401() -> None:
     assert response.json()["error"] == "Not authenticated"
 
 
-def test_media_generation_ui_backend_protected_config_returns_401() -> None:
+def test_media_generation_ui_backend_protected_config_returns_401(otp_required) -> None:
     client = TestClient(media_ui_backend.app)
     response = client.get("/api/config")
     assert response.status_code == 401
 
 
-def test_media_generation_ui_backend_protected_generate_returns_401() -> None:
+def test_media_generation_ui_backend_protected_generate_returns_401(otp_required) -> None:
     client = TestClient(media_ui_backend.app)
     response = client.post("/api/generate", json={"prompt": "A scenic view"})
     assert response.status_code == 401
@@ -257,8 +286,10 @@ def test_media_generation_external_python_env_strips_packaged_runtime(monkeypatc
         assert key not in env
 
 
-def test_media_generation_chat_tool_detaches_and_notifies_with_image(monkeypatch, tmp_path) -> None:
-    generated = tmp_path / "synthetic-space-baby.png"
+def test_media_generation_chat_tool_detaches_and_notifies_with_image(monkeypatch, tmp_path, owned_media) -> None:
+    # Only media AutoYou owns is sent inline (shared.openclaw_gateway allowlist),
+    # so the generated file lives in the test root's temp media folder.
+    generated = owned_media / "synthetic-space-baby.png"
     generated.write_bytes(b"\x89PNG\r\n\x1a\nsynthetic image bytes")
     deliveries = []
 
@@ -718,7 +749,7 @@ def test_overlay_keeps_existing_configured_paths(tmp_path) -> None:
     assert media_generation_tool._overlay_discovered_wan2gp_paths(dict(config_in)) == config_in
 
 
-def test_wan2gp_environment_endpoints_require_auth() -> None:
+def test_wan2gp_environment_endpoints_require_auth(otp_required) -> None:
     client = TestClient(media_ui_backend.app)
     assert client.get("/api/wan2gp/environment").status_code == 401
     assert client.post("/api/wan2gp/detect").status_code == 401

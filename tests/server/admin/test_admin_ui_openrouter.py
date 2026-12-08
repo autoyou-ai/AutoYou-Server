@@ -29,8 +29,9 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const assert = require("node:assert/strict");
 const context = {
+  URL, URLSearchParams,
     document: {getElementById: () => null, addEventListener: () => {}},
-    window: {addEventListener: () => {}},
+    window: {addEventListener: () => {}, location: {pathname: "/", search: "", hash: "", origin: "http://127.0.0.1"}},
 };
 vm.createContext(context);
 const source = fs.readFileSync(process.argv[1], "utf8").replace("    boot();", `

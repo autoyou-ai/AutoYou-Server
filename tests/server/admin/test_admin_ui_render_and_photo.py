@@ -24,6 +24,7 @@ def test_profile_photo_cache_rejects_stale_identity_and_invalid_payloads():
 const fs = require("node:fs"), vm = require("node:vm"), assert = require("node:assert/strict");
 let calls = 0, status = 200, payload, deferred;
 const sandbox = {
+  URL, URLSearchParams,
     document: {getElementById: () => null, querySelector: () => null, addEventListener() {}},
     window: {location: {pathname: "/", hash: ""}, addEventListener() {}}, console,
     fetch: async () => {calls++; if (deferred) return deferred;

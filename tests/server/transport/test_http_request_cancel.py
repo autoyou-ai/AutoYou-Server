@@ -286,6 +286,95 @@ async def test_binary_audio_stream_uses_incremental_datachannel_frames(monkeypat
     )
 
 
+@pytest.mark.asyncio
+async def test_decoded_stream_drops_upstream_length_and_encoding(monkeypatch):
+    # The body goes to the device already decoded, so the compressed length
+    # and the encoding name would both describe bytes the device never gets.
+    monkeypatch.setattr(server.STATE, "config", server._default_config(), raising=False)
+    webrtc = server.WebRTCManager()
+    datachannel_manager = _CapturingDataChannelManager()
+    webrtc.datachannel_managers["session-gzip"] = datachannel_manager
+    webrtc._http_client = _FakeHTTPClient(
+        _FakeStreamResponse(
+            body=b"audio" * 800,
+            status_code=200,
+            headers={
+                "Content-Type": "audio/mpeg",
+                "Content-Encoding": "gzip",
+                "Content-Length": "61",
+            },
+        )
+    )
+
+    request_message = DataChannelMessage(
+        header=MessageHeader(
+            message_id="gzip-message",
+            message_type=MessageType.HTTP_REQUEST,
+            timestamp=0.0,
+            session_id="session-gzip",
+            user_id="tester",
+        ),
+        payload={
+            "request_id": "gzip-request",
+            "method": "GET",
+            "url": "/agent/music_agent/api/stream/synthetic-track",
+            "headers": {"Accept": "*/*"},
+            "body": "",
+        },
+    )
+
+    await webrtc._handle_http_request(request_message)
+
+    assert datachannel_manager.sent_messages[0].header.message_type == MessageType.HTTP_STREAM_OPEN
+    open_headers = datachannel_manager.sent_messages[0].payload["raw_headers"]
+    names = {name.lower() for name, _ in open_headers}
+    assert "content-length" not in names
+    assert "content-encoding" not in names
+    assert ("Content-Type", "audio/mpeg") in open_headers
+
+
+@pytest.mark.asyncio
+async def test_streamed_text_drops_upstream_length(monkeypatch):
+    # Text is re-encoded on the way (and agent HTML gets the proxy shim), so
+    # the upstream length would not match what the device receives.
+    monkeypatch.setenv("AUTOYOU_BUFFERED_HTTP_RESPONSE_MAX_BYTES", "0")
+    monkeypatch.setattr(server.STATE, "config", server._default_config(), raising=False)
+    webrtc = server.WebRTCManager()
+    datachannel_manager = _CapturingDataChannelManager()
+    webrtc.datachannel_managers["session-text"] = datachannel_manager
+    body = b"synthetic line\n" * 300
+    webrtc._http_client = _FakeHTTPClient(
+        _FakeStreamResponse(
+            body=body,
+            status_code=200,
+            headers={"Content-Type": "text/plain; charset=utf-8", "Content-Length": str(len(body))},
+        )
+    )
+
+    request_message = DataChannelMessage(
+        header=MessageHeader(
+            message_id="text-message",
+            message_type=MessageType.HTTP_REQUEST,
+            timestamp=0.0,
+            session_id="session-text",
+            user_id="tester",
+        ),
+        payload={
+            "request_id": "text-request",
+            "method": "GET",
+            "url": "/agent/notes_agent/api/export.txt",
+            "headers": {"Accept": "*/*"},
+            "body": "",
+        },
+    )
+
+    await webrtc._handle_http_request(request_message)
+
+    assert datachannel_manager.sent_messages[0].header.message_type == MessageType.HTTP_STREAM_OPEN
+    open_headers = datachannel_manager.sent_messages[0].payload["raw_headers"]
+    assert "content-length" not in {name.lower() for name, _ in open_headers}
+
+
 @pytest.mark.parametrize(("path", "content_type"), [
     ("/agent/page_agent/api/blob/synthetic-photo", "image/jpeg"),
     ("/agent/music_agent/api/stream/synthetic-track", "audio/mpeg"),

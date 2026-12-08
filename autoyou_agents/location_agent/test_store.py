@@ -51,7 +51,13 @@ def test_sharing_status_tracks_live_opt_in_without_storing_session_id(tmp_path):
 
 def test_connected_device_ingest_does_not_unlock_timeline(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+    import server
 
+    # Since 2026-11-27 agent websites are open by default and the global
+    # "require the authenticator code" switch gates them all; turn it on.
+    cfg = server._default_config()
+    cfg.setdefault("agent_websites", {})["require_otp"] = True
+    monkeypatch.setattr(server.STATE, "config", cfg)
     monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(tmp_path / "runtime"))
     backend = importlib.import_module(".website.backend.app", package=__package__)
     monkeypatch.setattr(backend, "_STORE", LocationStore(tmp_path / "locations.sqlite3"))

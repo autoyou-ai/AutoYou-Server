@@ -34,6 +34,7 @@ const fs = require("node:fs"), vm = require("node:vm"), assert = require("node:a
 const fixture = JSON.parse(fs.readFileSync(0, "utf8"));
 let calls = [], failInstall = false;
 const sandbox = {
+  URL, URLSearchParams,
     document: {getElementById: () => null, addEventListener() {}, querySelector: () => null, documentElement: {setAttribute() {}}},
     window: {location: {pathname: "/", hash: "", origin: "http://127.0.0.1"}, addEventListener() {}, setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame() {}, confirm: () => true},
     navigator: {}, console, URL, TextEncoder, TextDecoder, setTimeout: () => 0, clearTimeout() {},

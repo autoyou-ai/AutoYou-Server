@@ -12,15 +12,23 @@ EVERYDAY_WEBSITES = (
 )
 
 
-def test_prompt_history_website_asks_for_otp_by_default(monkeypatch):
-    # My Prompt holds the owner's AI prompts and replies, with export and hook
-    # tokens, so it is not an everyday website: it asks for the OTP and follows
-    # the global switch unless an admin opens it for this agent.
+def _security_runtime(monkeypatch, *, require_otp):
     cfg = server._default_config()
+    cfg["agent_websites"] = {"require_otp": require_otp}
     monkeypatch.setattr(server.STATE, "config", cfg)
     monkeypatch.setattr(security, "_runtime_server", lambda: server)
     monkeypatch.setattr(security, "_totp_capabilities", lambda: {"totp_configured": True})
     monkeypatch.setattr(server, "agent_has_assigned_2fa_profile", lambda _: False)
+    return cfg
+
+
+def test_prompt_history_website_follows_the_global_switch(monkeypatch):
+    # Since 2026-11-27 every agent website, My Prompt included, is open by
+    # default and the owner's "require the authenticator code on all agent
+    # websites" switch gates them all. An admin choice for this agent wins.
+    cfg = _security_runtime(monkeypatch, require_otp=False)
+    assert security._get_agent_security_settings("prompts_agent")["auth_mode"] == "open"
+    cfg["agent_websites"]["require_otp"] = True
     settings = security._get_agent_security_settings("prompts_agent")
     assert settings["auth_mode"] == "totp"
     assert settings["bypass_global_otp"] is False
@@ -29,21 +37,25 @@ def test_prompt_history_website_asks_for_otp_by_default(monkeypatch):
 
 
 @pytest.mark.parametrize("agent_name", EVERYDAY_WEBSITES)
-def test_everyday_websites_open_by_default_and_honor_explicit_otp(agent_name, monkeypatch):
-    cfg = server._default_config()
-    cfg["agent_websites"] = {"require_otp": True}
-    monkeypatch.setattr(server.STATE, "config", cfg)
-    monkeypatch.setattr(security, "_runtime_server", lambda: server)
-    monkeypatch.setattr(security, "_totp_capabilities", lambda: {"totp_configured": True})
-    monkeypatch.setattr(server, "agent_has_assigned_2fa_profile", lambda _: False)
+def test_everyday_websites_follow_the_global_switch_and_admin_choices(agent_name, monkeypatch):
+    cfg = _security_runtime(monkeypatch, require_otp=False)
     assert security._get_agent_security_settings(agent_name)["auth_mode"] == "open"
-    cfg.setdefault("agent_ui_security", {})[agent_name] = {"auth_mode": "totp"}
+
+    # The global switch now gates everyday websites too (no per-agent bypass).
+    cfg["agent_websites"]["require_otp"] = True
+    assert security._get_agent_security_settings(agent_name)["auth_mode"] == "totp"
+
+    # An explicit admin choice for this agent wins in either direction.
+    cfg.setdefault("agent_ui_security", {})[agent_name] = {"auth_mode": "open"}
+    assert security._get_agent_security_settings(agent_name)["auth_mode"] == "open"
+    cfg["agent_ui_security"][agent_name] = {"auth_mode": "totp"}
+    cfg["agent_websites"]["require_otp"] = False
     assert security._get_agent_security_settings(agent_name)["auth_mode"] == "totp"
     del cfg["agent_ui_security"][agent_name]
     assert security._get_agent_security_settings(agent_name)["auth_mode"] == "open"
+
+    # An assigned 2FA profile asks for its code unless the admin opened the site.
     monkeypatch.setattr(server, "agent_has_assigned_2fa_profile", lambda _: True)
-    assert security._get_agent_security_settings(agent_name)["auth_mode"] == "open"
-    cfg["agent_ui_security"][agent_name] = {"auth_mode": "totp"}
     assigned = security._get_agent_security_settings(agent_name)
     assert assigned["auth_mode"] == "totp" and assigned["per_agent_profile"] is True
     cfg["agent_ui_security"][agent_name] = {"auth_mode": "open"}

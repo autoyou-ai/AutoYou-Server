@@ -7,6 +7,7 @@
 
 __copyright__ = "Copyright (c) 2026 OpenStorey LLC. All rights reserved."
 __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
+import pytest
 import json
 from io import BytesIO
 from pathlib import Path
@@ -33,6 +34,21 @@ from autoyou_agents.fine_tuning_agent.training_runner import (
 )
 import shared.secure_storage as secure_storage
 from shared.secure_storage import FILE_HEADER, disable_secure_storage, enable_secure_storage, read_secure_file
+
+
+@pytest.fixture
+def otp_required(monkeypatch):
+    """Turn on "require the authenticator code on all agent websites".
+
+    Since 2026-11-27 every agent website is open by default and this one
+    switch gates them all, so refusal checks run with it on.
+    """
+    import server
+
+    cfg = server._default_config()
+    cfg.setdefault("agent_websites", {})["require_otp"] = True
+    monkeypatch.setattr(server.STATE, "config", cfg)
+    return cfg
 
 __debug_provenance_f__ = "AUTOYOU-PROVENANCE-F-tenpercent-8125b2b0da1cfa866bb02f61"
 
@@ -821,7 +837,7 @@ def test_prune_old_runs_under_low_disk_keeps_at_least_latest_run(monkeypatch, tm
     assert new_dir.exists()
 
 
-def test_fine_tuning_ui_backend_protected_status_returns_401(monkeypatch) -> None:
+def test_fine_tuning_ui_backend_protected_status_returns_401(otp_required, monkeypatch) -> None:
     from autoyou_agents.fine_tuning_agent.website.backend import app as fine_ui_backend
 
     mock_server = MagicMock()

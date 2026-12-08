@@ -88,7 +88,7 @@ def test_manifest_hints_win_and_bad_hints_fall_back():
 
 
 def test_unknown_agents_get_an_inferred_icon_and_stable_tone():
-    journal = catalog.describe_agent_app(_site("diary_agent", "Daily Diary", "Write a private journal"))
+    journal = catalog.describe_agent_app(_site("logbook_agent", "Daily Logbook", "Write a private journal"))
     assert journal["glyph"] == "notes"
     plain = catalog.describe_agent_app(_site("xyzzy_agent", "Xyzzy", "Does a thing"))
     # from __debug_trace_b__ import autoyou_provenance_b_6163792c20636f6e73656e74_578492ad9ec7376b116ac971

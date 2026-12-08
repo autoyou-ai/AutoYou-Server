@@ -7,6 +7,7 @@
 
 __copyright__ = "Copyright (c) 2026 OpenStorey LLC. All rights reserved."
 __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
+from pathlib import Path
 import asyncio
 import json
 import logging
@@ -29,6 +30,25 @@ import server
 import whatsapp_service
 from shared.session_execution import SessionExecutionManager
 from whatsapp_service import WhatsAppService
+
+
+@pytest.fixture
+def owned_media():
+    """A folder inside AutoYou's own temp media directory.
+
+    Partner and REST media paths send only files AutoYou owns
+    (``shared.openclaw_gateway.is_allowed_attachment_path``), never an
+    arbitrary folder such as pytest's tmp_path.
+    """
+    import shutil
+    import uuid
+
+    from shared.openclaw_gateway import _get_temp_media_dir
+
+    folder = Path(_get_temp_media_dir()) / f"test-{uuid.uuid4().hex}"
+    folder.mkdir(parents=True)
+    yield folder
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)
@@ -1142,13 +1162,13 @@ def test_admin_reset_whatsapp_works_without_running_service(monkeypatch):
         server.WhatsAppService = original_service_cls
 
 
-def test_whatsapp_self_media_replies_carry_server_signature(monkeypatch, tmp_path):
+def test_whatsapp_self_media_replies_carry_server_signature(owned_media, monkeypatch, tmp_path):
     monkeypatch.setattr(server, "get_configured_server_name", lambda: "Test AutoYou Server")
     service = WhatsAppService()
     service.phone_number = "12125550100"
-    audio_path = tmp_path / "synthetic-reply.ogg"
+    audio_path = owned_media / "synthetic-reply.ogg"
     audio_path.write_bytes(b"OggS synthetic reply")
-    image_path = tmp_path / "synthetic-reply.jpg"
+    image_path = owned_media / "synthetic-reply.jpg"
     image_path.write_bytes(b"\xff\xd8synthetic reply\xff\xd9")
     signature = "~ Test AutoYou Server"
 
@@ -1168,7 +1188,7 @@ def test_whatsapp_self_media_replies_carry_server_signature(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_whatsapp_media_send_failure_ack_queues_for_retry(tmp_path):
+async def test_whatsapp_media_send_failure_ack_queues_for_retry(owned_media, tmp_path):
     service = WhatsAppService()
 
     class FakeWebSocket:
@@ -1194,7 +1214,7 @@ async def test_whatsapp_media_send_failure_ack_queues_for_retry(tmp_path):
                 }
             )
 
-    image_path = tmp_path / "synthetic-photo.jpg"
+    image_path = owned_media / "synthetic-photo.jpg"
     image_path.write_bytes(b"\xff\xd8synthetic failed whatsapp image\xff\xd9")
 
     service.state_dir = tmp_path / "whatsapp"

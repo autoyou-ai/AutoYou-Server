@@ -22,3 +22,7 @@ openh264-BSD-2-Clause.txt text eol=lf
 # byte for byte with the copy bundled in the iOS and Android apps. With core.autocrlf=true a CRLF checkout builds a
 # different package revision than every LF platform, so the bundled game looks out of date on Windows.
 assets/game/*.html text eol=lf
+# scripts/build_jungle_viper.py builds that file from the Game Studio source and copies the source
+# beside it; pin both to LF too, or a Windows checkout builds an offline file with other bytes.
+autoyou_agents/games_agent/website/frontend/snake.html text eol=lf
+autoyou_agents/games_agent/website/frontend/assets/snake.html text eol=lf

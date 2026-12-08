@@ -315,9 +315,11 @@ def _resolve_workspace_path(
 
 
 def _relative_path(path: Path) -> str:
+    # Forward slashes on every platform: the agent sees the same paths on
+    # Windows as on macOS and Linux, and they resolve back on all three.
     root = _workspace_root()
     try:
-        return str(path.relative_to(root))
+        return path.relative_to(root).as_posix()
     except ValueError:
         return str(path)
 

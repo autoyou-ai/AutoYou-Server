@@ -156,9 +156,9 @@ def test_photo_previews_and_receiver_images_are_bounded_and_keep_originals(tmp_p
         preview = client.get("/" + public["artwork_url"])
         assert preview.status_code == 200
         assert max(Image.open(BytesIO(preview.content)).size) <= 640
-        receiver = client.get("/" + public["stream_url"], headers={"X-AutoYou-TV-Presentation": "1", "Range": "bytes=0-31"})
+        receiver = client.get("/" + public["stream_url"], headers={"X-AutoYou-Media-Presentation": "1", "Range": "bytes=0-31"})
         assert receiver.status_code == 206 and len(receiver.content) == 32
-        full_receiver = client.get("/" + public["stream_url"], headers={"X-AutoYou-TV-Presentation": "1"})
+        full_receiver = client.get("/" + public["stream_url"], headers={"X-AutoYou-Media-Presentation": "1"})
         assert max(Image.open(BytesIO(full_receiver.content)).size) <= 1280
         assert client.get("/" + public["stream_url"]).content == original == path.read_bytes()
         assert client.get("/" + public["download_url"]).content == original
@@ -181,3 +181,15 @@ def test_photo_and_ebook_native_descriptors_remain_title_scoped(tmp_path):
             assert descriptor["ready"] and descriptor["mime_type"] == mime
             assert descriptor["url"] == f"api/stream/{item['id']}"
             assert str(tmp_path) not in str(descriptor)
+
+
+def test_cast_proxy_asks_for_the_presentation_copy_the_media_app_serves():
+    # The cast proxy and the Media app must agree on the header name, or a TV
+    # quietly receives the full-size original instead of the bounded copy.
+    import inspect
+    import shared.tv_cast as tv_cast
+    from autoyou_agents.media_agent.website.backend import app as media_app
+
+    header = "X-AutoYou-Media-Presentation"
+    assert f'headers["{header}"] = "1"' in inspect.getsource(tv_cast)
+    assert f'request.headers.get("{header}") == "1"' in inspect.getsource(media_app)

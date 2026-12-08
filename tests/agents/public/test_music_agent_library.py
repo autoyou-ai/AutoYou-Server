@@ -63,6 +63,11 @@ def test_audio_library_roots_only_include_selected_sources_and_server_paths(monk
     monkeypatch.setattr(music_agent_library, "get_voice_training_dir", lambda: voice_dir.parent)
     monkeypatch.setattr(music_agent_library, "_page_feed_upload_dir", lambda anchor=None: page_dir)
     monkeypatch.setattr(music_agent_library, "_notes_media_dir", lambda anchor=None: notes_dir)
+    # The "previous storage" folders live in the shared test root, where other
+    # tests create them; point them at empty folders this test owns.
+    legacy_root = tmp_path / "legacy"
+    monkeypatch.setattr(music_agent_library, "get_config_dir", lambda *_a, **_k: legacy_root / "config")
+    monkeypatch.setattr(music_agent_library, "get_mutable_data_dir", lambda *_a, **_k: legacy_root / "data")
 
     details = music_agent_library.resolve_audio_library_path_details(
         {

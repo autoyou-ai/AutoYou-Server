@@ -7,6 +7,7 @@
 
 __copyright__ = "Copyright (c) 2026 OpenStorey LLC. All rights reserved."
 __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
+from pathlib import Path
 import base64
 import json
 from types import SimpleNamespace
@@ -14,6 +15,25 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.paths import ensure_repo_on_path
+
+
+@pytest.fixture
+def owned_media():
+    """A folder inside AutoYou's own temp media directory.
+
+    Partner and REST media paths send only files AutoYou owns
+    (``shared.openclaw_gateway.is_allowed_attachment_path``), never an
+    arbitrary folder such as pytest's tmp_path.
+    """
+    import shutil
+    import uuid
+
+    from shared.openclaw_gateway import _get_temp_media_dir
+
+    folder = Path(_get_temp_media_dir()) / f"test-{uuid.uuid4().hex}"
+    folder.mkdir(parents=True)
+    yield folder
+    shutil.rmtree(folder, ignore_errors=True)
 
 __debug_provenance_c__ = "AUTOYOU-PROVENANCE-C-subtask-f68b7413796ca5d035415b7a"
 
@@ -72,7 +92,7 @@ async def test_whatsapp_voice_reply_uses_send_audio_command(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_whatsapp_media_reply_uses_send_media_command(tmp_path):
+async def test_whatsapp_media_reply_uses_send_media_command(owned_media, tmp_path):
     from whatsapp_service import WhatsAppService
 
     class FakeWebSocket:
@@ -100,7 +120,7 @@ async def test_whatsapp_media_reply_uses_send_media_command(tmp_path):
                     }
                 )
 
-    image_path = tmp_path / "synthetic-photo.jpg"
+    image_path = owned_media / "synthetic-photo.jpg"
     image_bytes = b"\xff\xd8synthetic whatsapp image\xff\xd9"
     image_path.write_bytes(image_bytes)
 
@@ -227,7 +247,7 @@ async def test_whatsapp_voice_reply_queues_when_control_channel_offline(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_whatsapp_media_reply_queues_when_control_channel_offline(tmp_path):
+async def test_whatsapp_media_reply_queues_when_control_channel_offline(owned_media, tmp_path):
     from whatsapp_service import WhatsAppService
 
     class FakeWebSocket:
@@ -255,7 +275,7 @@ async def test_whatsapp_media_reply_queues_when_control_channel_offline(tmp_path
                     }
                 )
 
-    video_path = tmp_path / "synthetic-video.mp4"
+    video_path = owned_media / "synthetic-video.mp4"
     video_bytes = b"\x00\x00\x00\x18ftypmp42queued whatsapp video"
     video_path.write_bytes(video_bytes)
 
@@ -400,7 +420,7 @@ async def test_telegram_voice_reply_queues_when_bot_unavailable(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_telegram_media_reply_uses_photo_and_video(tmp_path, monkeypatch):
+async def test_telegram_media_reply_uses_photo_and_video(owned_media, tmp_path, monkeypatch):
     import server
 
     class FakeTelegramBot:
@@ -413,8 +433,8 @@ async def test_telegram_media_reply_uses_photo_and_video(tmp_path, monkeypatch):
         async def send_video(self, **kwargs):
             self.calls.append({"type": "video", **kwargs, "media_bytes": kwargs["video"].read()})
 
-    image_path = tmp_path / "synthetic-photo.jpg"
-    video_path = tmp_path / "synthetic-video.mp4"
+    image_path = owned_media / "synthetic-photo.jpg"
+    video_path = owned_media / "synthetic-video.mp4"
     image_bytes = b"\xff\xd8synthetic telegram image\xff\xd9"
     video_bytes = b"\x00\x00\x00\x18ftypmp42synthetic telegram video"
     image_path.write_bytes(image_bytes)
@@ -452,7 +472,7 @@ async def test_telegram_media_reply_uses_photo_and_video(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_telegram_media_reply_queues_when_bot_unavailable(tmp_path, monkeypatch):
+async def test_telegram_media_reply_queues_when_bot_unavailable(owned_media, tmp_path, monkeypatch):
     import server
 
     class FakeTelegramBot:
@@ -462,7 +482,7 @@ async def test_telegram_media_reply_queues_when_bot_unavailable(tmp_path, monkey
         async def send_video(self, **kwargs):
             self.calls.append({"type": "video", **kwargs, "media_bytes": kwargs["video"].read()})
 
-    video_path = tmp_path / "synthetic-video.mp4"
+    video_path = owned_media / "synthetic-video.mp4"
     video_bytes = b"\x00\x00\x00\x18ftypmp42queued telegram video"
     video_path.write_bytes(video_bytes)
     bot = FakeTelegramBot()
@@ -555,7 +575,7 @@ async def test_signal_voice_reply_posts_base64_attachment(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_signal_media_reply_posts_base64_attachment(tmp_path, monkeypatch):
+async def test_signal_media_reply_posts_base64_attachment(owned_media, tmp_path, monkeypatch):
     import signal_service
     from signal_service import SignalService
 
@@ -579,7 +599,7 @@ async def test_signal_media_reply_posts_base64_attachment(tmp_path, monkeypatch)
             return FakeResponse()
 
     captured = []
-    image_path = tmp_path / "synthetic-photo.jpg"
+    image_path = owned_media / "synthetic-photo.jpg"
     image_bytes = b"\xff\xd8synthetic signal image\xff\xd9"
     image_path.write_bytes(image_bytes)
     monkeypatch.setattr(signal_service, "httpx", SimpleNamespace(AsyncClient=FakeAsyncClient))
@@ -655,7 +675,7 @@ async def test_signal_voice_reply_queues_after_http_failure(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_signal_media_reply_queues_after_http_failure(tmp_path, monkeypatch):
+async def test_signal_media_reply_queues_after_http_failure(owned_media, tmp_path, monkeypatch):
     import signal_service
     from signal_service import SignalService
 
@@ -680,7 +700,7 @@ async def test_signal_media_reply_queues_after_http_failure(tmp_path, monkeypatc
             return FakeResponse(503 if len(captured) == 1 else 201)
 
     captured = []
-    video_path = tmp_path / "synthetic-video.mp4"
+    video_path = owned_media / "synthetic-video.mp4"
     video_bytes = b"\x00\x00\x00\x18ftypmp42queued signal video"
     video_path.write_bytes(video_bytes)
     monkeypatch.setattr(signal_service, "httpx", SimpleNamespace(AsyncClient=FakeAsyncClient))

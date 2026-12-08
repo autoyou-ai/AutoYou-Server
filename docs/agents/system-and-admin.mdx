@@ -13,7 +13,7 @@ This page is generated from the source with `python scripts/generate_reference_d
 
 ## `admin_agent`
 
-Administrative assistant for AutoYou server management: controls AI models, speech models, sub-agents, messaging services, internet search, audio playback enablement, tunnels, and server restart - with TOTP 2FA for high-risk operations.
+Administrative assistant for AutoYou server management: controls the AI provider and models, speech recognition languages and models, voice output, Cloud Pair, voice diagnostics, sub-agents, messaging services, internet search, audio playback, tunnels and updates - with TOTP 2FA for every server operation.
 
 - **Location:** `autoyou_agents/admin_agent/`
 
@@ -39,6 +39,20 @@ Administrative assistant for AutoYou server management: controls AI models, spee
 | `get_tunnelmole_status` | Get Tunnelmole (public tunnel) status and current public URL. |
 | `get_internet_search_enabled` | Read whether internet/web search is currently enabled for the AI agent. |
 | `get_audio_playback_enabled` | Read whether server-side WebRTC audio-file playback is enabled. |
+| `get_ai_provider_settings` | Which AI provider and model AutoYou uses to think, and which providers are available. |
+| `set_ai_provider` | Switch the AI provider AutoYou thinks with, and optionally its model. |
+| `get_speech_settings` | Speech recognition and voice output settings: model, the owner's languages, voice, provider. |
+| `set_speech_languages` | Set the languages the owner speaks, for voice calls, voice notes and assistant mode. |
+| `set_speech_recognition_model` | Choose the Whisper model used to understand speech, and optionally its device. |
+| `set_speech_output` | Change how AutoYou speaks: voice provider, voice, language and speed. |
+| `get_recent_voice_turns` | The latest things said to AutoYou by voice (calls, voice notes), and the replies. |
+| `diagnose_speech_language` | Explain how speech recognition judged the language of a recorded voice clip. |
+| `get_cloud_pair_status` | Whether phones can reach this server through AutoYou Cloud Pair, and what to do if not. |
+| `reconnect_cloud_pair` | Reconnect this server to AutoYou Cloud Pair, or hand the owner the sign-in link. |
+| `activate_cloud_pair_server` | Make this server the account's active Cloud Pair server. |
+| `list_cloud_pair_devices` | List the devices allowed to reach this server through Cloud Pair, and those waiting for approval. |
+| `approve_cloud_pair_device` | Let a waiting device reach this server through Cloud Pair. |
+| `forget_cloud_pair_device` | Stop a device from reaching this server through Cloud Pair. |
 | `admin_web_api_call` | Execute a generic web API call to the Admin Server on behalf of the user. |
 | `set_internet_search_enabled` | Enable or disable internet/web search for the AI agent. |
 | `set_audio_playback_enabled` | Enable or disable server-side WebRTC audio-file playback. |

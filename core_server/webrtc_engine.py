@@ -11009,12 +11009,28 @@ class WebRTCManager:
                         "content-length",
                         "content-encoding",
                     }
-                    if method == "HEAD":
+                    # The body is forwarded decoded (aiter_bytes), so an upstream
+                    # Content-Length only describes it when nothing was decoded.
+                    # Media players need that length (and Content-Range) to seek.
+                    # Textual bodies drop it below: they are re-encoded as text and
+                    # agent HTML gets the proxy shim, so their length changes.
+                    upstream_encoding_tokens = [
+                        token.strip()
+                        for token in str(
+                            upstream_response_headers.get("content-encoding")
+                            or upstream_response_headers.get("Content-Encoding")
+                            or ""
+                        ).lower().split(",")
+                        if token.strip() and token.strip() != "identity"
+                    ]
+                    if method == "HEAD" or not upstream_encoding_tokens:
                         stream_open_excluded_headers.discard("content-length")
                     stream_open_headers: dict[str, str] = {}
                     for key, value in response_headers.items():
                         lower_key = str(key).lower()
                         if lower_key in stream_open_excluded_headers:
+                            continue
+                        if lower_key == "content-length" and method != "HEAD":
                             continue
                         if lower_key == "content-type":
                             stream_open_headers["Content-Type"] = str(value)
@@ -11036,6 +11052,12 @@ class WebRTCManager:
                         or "image/svg+xml" in ct
                         or "charset=" in ct
                     )
+                    if is_textual and method != "HEAD":
+                        stream_open_raw_headers = [
+                            (key, value)
+                            for key, value in stream_open_raw_headers
+                            if str(key).lower() != "content-length"
+                        ]
 
                     # Detect agent HTML responses: shim must be injected so that
                     # the admin UI JS routes absolute-path API calls through

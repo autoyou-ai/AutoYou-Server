@@ -243,7 +243,7 @@ def test_paired_device_skin_and_settings_commute(tmp_path: Path, monkeypatch: py
 
     fake_webrtc = SimpleNamespace(sessions={"sess-paired-1": SimpleNamespace(id="sess-paired-1")})
     fake_server = SimpleNamespace(
-        STATE=SimpleNamespace(config={"agent_ui_security": {}, "agent_websites": {}}),
+        STATE=SimpleNamespace(config={"agent_ui_security": {}, "agent_websites": {"require_otp": True}}),
         _default_config=lambda: {},
         _is_logged_in=lambda request: False,
         _persist_state_config=lambda cfg: None,

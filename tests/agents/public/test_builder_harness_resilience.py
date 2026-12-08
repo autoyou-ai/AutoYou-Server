@@ -358,7 +358,10 @@ def test_game_builder_rejects_symlinked_projects_and_assets(tmp_path, monkeypatc
     outside = tmp_path / "outside"
     outside.mkdir()
     monkeypatch.setenv("AUTOYOU_GAME_PROJECTS_ROOT", str(projects))
-    (projects / "linked-game").symlink_to(outside, target_is_directory=True)
+    try:
+        (projects / "linked-game").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:  # Windows without Developer Mode or admin rights
+        pytest.skip(f"this account cannot create symbolic links: {exc}")
     assert games.scaffold_offline_game("linked-game", "Synthetic", overwrite=True)["status"] == "error"
     assert not list(outside.iterdir())
     result = games.scaffold_offline_game("safe-game", "Synthetic")

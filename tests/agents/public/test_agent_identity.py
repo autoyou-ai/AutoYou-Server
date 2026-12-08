@@ -103,7 +103,7 @@ def test_agent_identity_root_aliases_share_one_canonical_name():
 def test_format_agent_display_name_humanizes_runtime_names():
     assert format_agent_display_name("autoyou_page_agent") == "Page"
     assert format_agent_display_name("autoyou_admin_agent") == "Admin"
-    assert format_agent_display_name("autoyou_music_agent") == "Audio"
+    assert format_agent_display_name("autoyou_music_agent") == "Music"
     assert format_agent_display_name("autoyou_cli_agent") == "CLI"
     assert format_agent_display_name("autoyou_memory_agent") == "Memory"
     assert format_agent_display_name("autoyou_coding_agent") == "Coding"

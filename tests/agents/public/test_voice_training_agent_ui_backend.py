@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 __copyright__ = "Copyright (c) 2026 OpenStorey LLC. All rights reserved."
 __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 
@@ -17,10 +19,25 @@ from fastapi.testclient import TestClient
 
 from autoyou_agents.voice_training_agent.website.backend import app as voice_ui_backend
 
+
+@pytest.fixture
+def otp_required(monkeypatch):
+    """Turn on "require the authenticator code on all agent websites".
+
+    Since 2026-11-27 every agent website is open by default and this one
+    switch gates them all, so refusal checks run with it on.
+    """
+    import server
+
+    cfg = server._default_config()
+    cfg.setdefault("agent_websites", {})["require_otp"] = True
+    monkeypatch.setattr(server.STATE, "config", cfg)
+    return cfg
+
 __debug_provenance_f__ = "AUTOYOU-PROVENANCE-F-tenpercent-09c118781ef89a3d9bc9aea1"
 
 
-def test_voice_training_ui_backend_auth_status_unauthenticated_by_default() -> None:
+def test_voice_training_ui_backend_auth_status_unauthenticated_by_default(otp_required) -> None:
     client = TestClient(voice_ui_backend.app)
     response = client.get("/api/auth/status")
     assert response.status_code == 200
@@ -29,29 +46,29 @@ def test_voice_training_ui_backend_auth_status_unauthenticated_by_default() -> N
     assert payload["success"] is True
     assert payload["authenticated"] is False
 
-def test_voice_training_ui_backend_protected_transcripts_returns_401() -> None:
+def test_voice_training_ui_backend_protected_transcripts_returns_401(otp_required) -> None:
     client = TestClient(voice_ui_backend.app)
     response = client.get("/api/transcripts")
     assert response.status_code == 401
     assert response.json()["success"] is False
     assert response.json()["error"] == "Not authenticated"
 
-def test_voice_training_ui_backend_protected_train_status_returns_401() -> None:
+def test_voice_training_ui_backend_protected_train_status_returns_401(otp_required) -> None:
     client = TestClient(voice_ui_backend.app)
     response = client.get("/api/train/status")
     assert response.status_code == 401
 
-def test_voice_training_ui_backend_protected_synthesize_returns_401() -> None:
+def test_voice_training_ui_backend_protected_synthesize_returns_401(otp_required) -> None:
     client = TestClient(voice_ui_backend.app)
     response = client.post("/api/synthesize", json={"text": "Test synthesis"})
     assert response.status_code == 401
 
-def test_voice_training_ui_backend_protected_install_provider_returns_401() -> None:
+def test_voice_training_ui_backend_protected_install_provider_returns_401(otp_required) -> None:
     client = TestClient(voice_ui_backend.app)
     response = client.post("/api/install-provider")
     assert response.status_code == 401
 
-def test_voice_training_ui_backend_protected_storage_returns_401() -> None:
+def test_voice_training_ui_backend_protected_storage_returns_401(otp_required) -> None:
     client = TestClient(voice_ui_backend.app)
     response = client.get("/api/storage")
     assert response.status_code == 401
@@ -203,7 +220,7 @@ def test_voice_training_frontend_uses_prefixed_media_urls() -> None:
     assert 'fetch(apiPath("/api/clone/consent")' in html
     assert 'id="epochs-input"' not in html
 
-def test_voice_clone_endpoints_require_authentication() -> None:
+def test_voice_clone_endpoints_require_authentication(otp_required) -> None:
     client = TestClient(voice_ui_backend.app)
     assert client.post("/api/train", json={}).status_code == 401
     assert client.get("/api/clone/consent").status_code == 401

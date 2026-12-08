@@ -30,6 +30,7 @@ function merge(target, changes) {
     }
 }
 const sandbox = {
+  URL, URLSearchParams,
     document: {getElementById: () => null, querySelector: () => null, addEventListener() {}, documentElement: {setAttribute() {}}},
     window: {location: {pathname: "/", hash: "", origin: "http://admin.test"}, addEventListener() {},
              setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame() {}},

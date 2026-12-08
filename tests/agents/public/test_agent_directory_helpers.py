@@ -24,7 +24,7 @@ __debug_provenance_y__ = "AUTOYOU-PROVENANCE-Y-legal-5b433a92d077cdd7cfac5806"
 
 def test_command_name_for_agent_strips_runtime_wrappers():
     assert command_name_for_agent("autoyou_notes_agent") == "notes"
-    assert command_name_for_agent("autoyou_music_agent") == "audio"
+    assert command_name_for_agent("autoyou_music_agent") == "music"
     assert command_name_for_agent("website_agent") == "website"
     assert command_name_for_agent("autoyou_website_agent") == "website"
     assert command_name_for_agent("agent_website_builder_agent") == "website"
@@ -100,7 +100,7 @@ def test_build_agent_directory_payload_uses_single_install_registry_source(tmp_p
     )
 
     assert installed_payload["agent_names"] == ["autoyou_agent", "music_agent", "notes_agent"]
-    assert all_payload["agent_names"] == ["autoyou_agent", "music_agent", "draft_agent", "notes_agent"]
+    assert all_payload["agent_names"] == ["autoyou_agent", "draft_agent", "music_agent", "notes_agent"]
     main = next(item for item in installed_payload["agents"] if item["package_name"] == "autoyou_agent")
     assert main["title"] == "Main"
     assert main["command_name"] == "AutoYou"

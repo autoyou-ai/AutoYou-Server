@@ -1,5 +1,5 @@
 AGENT_NAME = "autoyou_media_agent"
-AGENT_DESCRIPTION = "Help viewers and editors use the AutoYou Media media library."
+AGENT_DESCRIPTION = "Help viewers and editors use the AutoYou Media library."
 AGENT_INSTRUCTION = """Help people browse and watch their AutoYou Media library at
 /agent/media_agent/. Viewing and sharing are open. Explain folder browsing, search,
 watchlist, resume, subtitles and next episode. Editors use Studio to add HTTP(S)

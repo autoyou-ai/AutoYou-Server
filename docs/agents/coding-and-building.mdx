@@ -49,7 +49,7 @@ A specialized AI assistant for authenticated local filesystem inspection and fil
 
 ## `coding_agent`
 
-Repo-aware coding assistant for AutoYou. Reads files, edits code and docs, runs focused verification commands, and reports concrete implementation results.
+Repo-aware coding engineer for AutoYou with codebase RAG, AST symbol navigation, atomic multi-file patching, durable task planning, shell-free verification, and technical web-docs lookup. Builds and edits code, AutoYou agents, websites, and offline HTML5 games cleanly without wasting tool calls.
 
 - **Location:** `autoyou_agents/coding_agent/`
 
@@ -57,19 +57,30 @@ Repo-aware coding assistant for AutoYou. Reads files, edits code and docs, runs 
 | :--- | :--- |
 | `get_workspace_root` | &nbsp; |
 | `get_pending_builder_handoff` | Return and clear any prepared builder -&gt; coding handoff payload. |
+| `manage_coding_plan` | Maintain a durable coding plan and progress checkpoint in session state. |
 | `list_workspace` | &nbsp; |
+| `find_files` | &nbsp; |
 | `search_workspace` | &nbsp; |
+| `rag_search_workspace` | &nbsp; |
+| `find_symbol` | &nbsp; |
+| `get_file_outline` | &nbsp; |
 | `read_file` | &nbsp; |
+| `read_files_batch` | &nbsp; |
 | `write_file` | &nbsp; |
+| `append_file` | &nbsp; |
 | `replace_text` | &nbsp; |
+| `multi_edit_file` | &nbsp; |
+| `apply_patch` | &nbsp; |
 | `insert_before` | &nbsp; |
 | `insert_after` | &nbsp; |
 | `create_directory` | &nbsp; |
 | `move_path` | &nbsp; |
 | `delete_path` | &nbsp; |
-| `run_command` | &nbsp; |
+| `verify_workspace_files` | &nbsp; |
+| `run_command` | Run an opted-in workspace command without blocking chat; Stop cancels its process tree. |
 | `git_status` | &nbsp; |
 | `git_diff` | &nbsp; |
+| `research_web_reference` | Look up technical documentation, API references, or error explanations on the web. |
 | `restart_ai_agent_server` | &nbsp; |
 | `get_current_datetime` | &nbsp; |
 
