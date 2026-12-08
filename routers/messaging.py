@@ -18,6 +18,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
 from shared.http_errors import internal_error_message
+from shared import telegram_link
 from shared.messaging_contacts import CONTACT_LIMIT, DEFAULT_TRIGGER, messaging_contacts, normalize_trigger
 
 __debug_provenance_f__ = "AUTOYOU-PROVENANCE-F-tenpercent-ba2c4e27e05b8217f8cf0d9a"
@@ -118,6 +119,60 @@ def register_routes(
         if auth_error:
             return auth_error
         return server._json_response_no_store(server._telegram_sender_discovery_payload())
+
+    @admin_app.get("/api/telegram/link")
+    async def admin_telegram_link_status(request: Request):
+        auth_error = server._require_api_login(request)
+        if auth_error:
+            return auth_error
+        return server._json_response_no_store(server._telegram_link_status_payload())
+
+    @admin_app.post("/api/telegram/link")
+    async def admin_telegram_link_update(request: Request):
+        """Telegram Link settings: on/off, accept new device bots, forget a device bot."""
+        auth_error = server._require_api_login(request)
+        if auth_error:
+            return auth_error
+        block_reason = server._config_write_block_reason()
+        if block_reason:
+            return server._json_config_write_blocked_response(block_reason)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        try:
+            cfg = server._loaded_config_for_update(copy_config=True)
+            telegram_cfg = cfg.setdefault("telegram", {})
+            if not str(telegram_cfg.get("bot_token") or "").strip():
+                return JSONResponse(status_code=400, content={"success": False, "error": "Add this computer's Telegram bot token first."})
+            telegram_link.apply_default_link_config(cfg)
+            link_cfg = telegram_cfg[telegram_link.CONFIG_SECTION]
+            if "enabled" in payload:
+                link_cfg["enabled"] = server._coerce_enabled_flag(payload.get("enabled"))
+            if "allow_new_devices" in payload:
+                link_cfg["allow_new_devices"] = server._coerce_enabled_flag(payload.get("allow_new_devices"))
+            removed = False
+            remove_id = str(payload.get("remove_device") or "").strip()
+            if remove_id:
+                removed = telegram_link.remove_device(cfg, remove_id)
+            server.STATE.config = server._save_and_reload_state_config(cfg)
+            app = getattr(server.STATE, "telegram_app", None)
+            if app is not None and "enabled" in payload:
+                if link_cfg["enabled"]:
+                    await server._sync_telegram_link_bot_setting(app.bot)
+                else:
+                    try:
+                        await app.bot.do_api_request("setMySettings", api_kwargs={"can_communicate_with_bots": False})
+                    except Exception as exc:
+                        server.LOGGER.info("Telegram Link could not turn off Bot-to-Bot Communication Mode: %s", type(exc).__name__)
+                    server._get_telegram_link_service().bot_to_bot = {"state": "off"}
+            message = "Device bot removed." if removed else "Telegram Link settings saved."
+            return server._json_response_no_store({**server._telegram_link_status_payload(), "success": True, "message": message})
+        except Exception as exc:
+            server.LOGGER.error("admin_telegram_link_update failed: %s", exc, exc_info=True)
+            return JSONResponse(status_code=500, content={"success": False, "error": internal_error_message(exc)})
 
     @admin_app.post("/api/telegram/senders/approve")
     async def admin_telegram_approve_senders(request: Request):

@@ -166,6 +166,10 @@ async def test_telegram_start_configures_get_updates_pool_for_clean_shutdown(mon
         async def get_webhook_info(self):
             return SimpleNamespace(url="")
 
+        async def do_api_request(self, endpoint, api_kwargs=None):
+            calls.append((endpoint, dict(api_kwargs or {})))
+            return True
+
         async def delete_webhook(self, drop_pending_updates=False):
             calls.append(("delete_webhook", drop_pending_updates))
 
@@ -175,8 +179,8 @@ async def test_telegram_start_configures_get_updates_pool_for_clean_shutdown(mon
             self.bot = FakeBot()
             self.handlers = []
 
-        def add_handler(self, handler):
-            self.handlers.append(handler)
+        def add_handler(self, handler, group=0):
+            self.handlers.append((group, handler))
 
         def add_error_handler(self, handler):
             self.error_handler = handler
@@ -218,6 +222,11 @@ async def test_telegram_start_configures_get_updates_pool_for_clean_shutdown(mon
         assert start_polling_kwargs["pool_timeout"] == server.TELEGRAM_GET_UPDATES_POOL_TIMEOUT_SECONDS
         assert start_polling_kwargs["connect_timeout"] == server.TELEGRAM_CONNECT_TIMEOUT_SECONDS
         assert server.STATE.telegram_app is fake_app
+        # Telegram Link sees other bots' messages before every other handler.
+        link_handlers = [handler for group, handler in fake_app.handlers if group == -10]
+        assert len(link_handlers) == 1 and link_handlers[0].callback is server.telegram_link_update
+        assert min(group for group, _ in fake_app.handlers) == -10
+        assert ("setMySettings", {"can_communicate_with_bots": True}) in calls
     finally:
         server.STATE.config = original_config
         server.STATE.telegram_app = original_telegram_app

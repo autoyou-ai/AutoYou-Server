@@ -4334,6 +4334,7 @@
                 { key: "signalDetail", url: "/api/signal/detailed-status" },
                 { key: "signalDeviceName", url: "/api/signal/device-name" },
                 { key: "telegramSenders", url: "/api/telegram/senders" },
+                { key: "telegramLink", url: "/api/telegram/link" },
                 { key: "messagingContacts", url: "/api/admin/messaging-contacts" },
                 { key: "telegramUserStatus", url: "/api/telegram-user/status" },
                 { key: "telegramUserMessages", url: "/api/telegram-user/messages?limit=12" },
@@ -8383,7 +8384,54 @@
             { label: "Discovered Telegram Bot senders", value: String(senderCount), help: getByPath(payload, "updated_at_s", 0) ? ("Last refreshed " + formatTimestamp(getByPath(payload, "updated_at_s", 0))) : "Waiting for a sender refresh." },
             { label: "Approved Telegram Bot sender IDs", value: String(approvedIds.length), help: approvedIds.length ? joinList(approvedIds) : "No user ID is approved yet." },
             { label: "Approved usernames", value: String(approvedUsernames.length), help: approvedUsernames.length ? approvedUsernames.map(function (name) { return name.charAt(0) === "@" ? name : "@" + name; }).join(", ") : "Optional fallback when Telegram username is stable." }
-        ]) + "<div class=\"ayu-note ayu-note-blue\">Save the Telegram Bot token, send any message to the bot, then approve the discovered sender ID. Discovery stores sender metadata only, not message text.</div><div class=\"ayu-grid-2\">" + field("Telegram Bot token", input("messaging.telegram.bot_token", { placeholder: "1234:abcd", type: "password" }), "Leave empty only if you want Telegram Bot disabled.") + field("Approved Telegram Bot sender IDs", input("messaging.telegram.acl_sender_ids", { placeholder: "123456789, 987654321" }), "Used when contact listening is off. Otherwise manage access in Contacts & access.") + "</div>" + field("Approved usernames", input("messaging.telegram.acl_usernames", { placeholder: "alice, bob" }), "Optional. Sender IDs are preferred because usernames can change.") + checkbox("messaging.telegram.access_gate_enabled", "Use numeric sender IDs only", "When contact listening is off, approved IDs take precedence over usernames.") + checkbox("messaging.telegram.silent_unapproved_messages", "Silently ignore unapproved senders") + "<div class=\"ayu-inline-actions\">" + button("Save Telegram Bot", "save-telegram", "primary", "save", actionSize) + button("Start discovery", "telegram-start-discovery", "secondary", "play", actionSize) + button("Refresh senders", "telegram-refresh-senders", "ghost", "refresh", actionSize) + button("Approve selected", "telegram-approve-selected", "green", "check", actionSize) + button("Generate allow code", "telegram-allow-code", "secondary", "key", actionSize) + "</div><div class=\"ayu-soft-divider\"></div><h3 style=\"margin:0 0 10px;font-size:15px;\">Discovered Telegram Bot senders</h3>" + renderTelegramDiscoveredSenders(payload) + "</div>";
+        ]) + "<div class=\"ayu-note ayu-note-blue\">Save the Telegram Bot token, send any message to the bot, then approve the discovered sender ID. Discovery stores sender metadata only, not message text.</div><div class=\"ayu-grid-2\">" + field("Telegram Bot token", input("messaging.telegram.bot_token", { placeholder: "1234:abcd", type: "password" }), "Leave empty only if you want Telegram Bot disabled.") + field("Approved Telegram Bot sender IDs", input("messaging.telegram.acl_sender_ids", { placeholder: "123456789, 987654321" }), "Used when contact listening is off. Otherwise manage access in Contacts & access.") + "</div>" + field("Approved usernames", input("messaging.telegram.acl_usernames", { placeholder: "alice, bob" }), "Optional. Sender IDs are preferred because usernames can change.") + checkbox("messaging.telegram.access_gate_enabled", "Use numeric sender IDs only", "When contact listening is off, approved IDs take precedence over usernames.") + checkbox("messaging.telegram.silent_unapproved_messages", "Silently ignore unapproved senders") + "<div class=\"ayu-inline-actions\">" + button("Save Telegram Bot", "save-telegram", "primary", "save", actionSize) + button("Start discovery", "telegram-start-discovery", "secondary", "play", actionSize) + button("Refresh senders", "telegram-refresh-senders", "ghost", "refresh", actionSize) + button("Approve selected", "telegram-approve-selected", "green", "check", actionSize) + button("Generate allow code", "telegram-allow-code", "secondary", "key", actionSize) + "</div><div class=\"ayu-soft-divider\"></div><h3 style=\"margin:0 0 10px;font-size:15px;\">Discovered Telegram Bot senders</h3>" + renderTelegramDiscoveredSenders(payload) + renderTelegramLinkPanel(options) + "</div>";
+    }
+
+    function renderTelegramLinkPanel(options) {
+        options = options || {};
+        var link = state.operations.telegramLink || {};
+        var actionSize = options.compact ? "sm" : "";
+        var error = getByPath(state.operations, "errors.telegramLink", "");
+        var errorMarkup = error ? "<div class=\"ayu-note ayu-note-amber\">" + escapeHtml(error) + "</div>" : "";
+        var heading = "<div class=\"ayu-soft-divider\"></div><h3 style=\"margin:0 0 10px;font-size:15px;\">Background connect for AutoYou apps (Telegram Link)</h3>";
+        if (!getByPath(link, "bot_configured", false)) {
+            return heading + errorMarkup + "<div class=\"ayu-empty\">Save this computer's Telegram Bot token first. AutoYou apps can then connect through their own bots without opening Telegram.</div>";
+        }
+        var enabled = Boolean(getByPath(link, "enabled", false));
+        var allowNew = Boolean(getByPath(link, "allow_new_devices", true));
+        var botToBot = String(getByPath(link, "bot_to_bot.state", "unknown") || "unknown");
+        var botToBotLabel = { enabled: "On", off: "Off", failed: "Could not turn on", unknown: "Not checked yet" }[botToBot] || prettyLabel(botToBot);
+        var botToBotHelp = botToBot === "failed"
+            ? "Open @BotFather, choose this bot, and turn on Bot-to-Bot Communication Mode. " + String(getByPath(link, "bot_to_bot.error", "") || "")
+            : "Telegram delivers other bots' messages only while this is on.";
+        var devices = Array.isArray(getByPath(link, "devices", [])) ? getByPath(link, "devices", []) : [];
+        var botName = String(getByPath(link, "bot_username", "") || "");
+        var rows = renderStatusRows([
+            { label: "Telegram Link", value: enabled ? "On" : "Off", help: enabled ? (allowNew ? "New device bots can pair with your pairing password." : "Only the device bots below can pair.") : "Device bots are ignored." },
+            { label: "Bot-to-Bot Communication Mode", value: botToBotLabel, help: botToBotHelp },
+            { label: "Computer bot", value: botName ? "@" + botName : "Saved", help: "Enter this username in each AutoYou app's Telegram Link setup." },
+            { label: "Device bots", value: String(devices.length), help: devices.length ? "Paired at least once." : "None has paired yet." }
+        ]);
+        var note = "<div class=\"ayu-note ayu-note-blue\">Each phone, tablet, browser or computer creates its own bot in @BotFather and enters that bot's token once in its AutoYou app. When you connect, that bot sends the usual AutoPair request to this computer's bot in the background, and the reply comes back the same way. In Secure and Secure Professional modes the request and reply are encrypted with your pairing password, so Telegram only carries ciphertext. Telegram Serverless is not used: its endpoints only answer Mini Apps opened inside Telegram.</div>";
+        var actions = "<div class=\"ayu-inline-actions\">" + button(enabled ? "Turn off Telegram Link" : "Turn on Telegram Link", "telegram-link-toggle", enabled ? "ghost" : "primary", enabled ? "x" : "check", actionSize) + (enabled ? button(allowNew ? "Only allow these devices" : "Accept new devices", "telegram-link-allow-new", "secondary", allowNew ? "key" : "plus", actionSize) : "") + button("Refresh", "telegram-link-refresh", "ghost", "refresh", actionSize) + "</div>";
+        var list = devices.length ? "<div class=\"ayu-list\">" + devices.map(function (device) {
+            var id = String(getByPath(device, "bot_id", "") || "");
+            var name = String(getByPath(device, "username", "") || "");
+            var details = [];
+            if (getByPath(device, "last_paired_at", 0)) {
+                details.push("Last paired " + formatTimestamp(getByPath(device, "last_paired_at", 0)));
+            }
+            details.push(String(Number(getByPath(device, "pair_count", 0)) || 0) + " pairings");
+            return "<div class=\"ayu-list-row\"><div class=\"ayu-list-copy\"><strong>" + escapeHtml(name ? "@" + name : "Device bot " + id) + "</strong><p>" + escapeHtml(details.join(" | ")) + "</p></div><div class=\"ayu-inline-actions\">" + button("Forget", "telegram-link-forget:" + id, "ghost", "trash", "sm") + "</div></div>";
+        }).join("") + "</div>" : "";
+        return heading + errorMarkup + rows + note + actions + list;
+    }
+
+    async function updateTelegramLink(payload, fallbackMessage) {
+        var response = await postJson("/api/telegram/link", payload);
+        state.operations.telegramLink = response;
+        delete state.operations.errors.telegramLink;
+        setNotice("success", getByPath(response, "message", fallbackMessage));
     }
 
     function telegramUserConfigPayload() {
@@ -13251,6 +13299,26 @@
         }
         if (action === "telegram-refresh-senders") {
             await refreshTelegramSenders(true);
+            return;
+        }
+        if (action === "telegram-link-refresh") {
+            state.operations.telegramLink = await requestJson("/api/telegram/link");
+            delete state.operations.errors.telegramLink;
+            setNotice("success", "Telegram Link status refreshed.");
+            return;
+        }
+        if (action === "telegram-link-toggle") {
+            var linkOn = Boolean(getByPath(state.operations, "telegramLink.enabled", false));
+            await updateTelegramLink({ enabled: !linkOn }, linkOn ? "Telegram Link is off." : "Telegram Link is on.");
+            return;
+        }
+        if (action === "telegram-link-allow-new") {
+            var acceptingNew = Boolean(getByPath(state.operations, "telegramLink.allow_new_devices", true));
+            await updateTelegramLink({ allow_new_devices: !acceptingNew }, acceptingNew ? "Only the listed device bots can pair now." : "New device bots can pair again.");
+            return;
+        }
+        if (action.indexOf("telegram-link-forget:") === 0) {
+            await updateTelegramLink({ remove_device: action.slice("telegram-link-forget:".length) }, "Device bot removed.");
             return;
         }
         if (action === "telegram-approve-selected") {

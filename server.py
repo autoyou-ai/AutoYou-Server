@@ -362,6 +362,7 @@ from shared.lan_direct_access import (
     spki_sha256_b64,
 )
 from shared.messaging_contacts import messaging_contacts
+from shared import telegram_link
 from shared.pairing_response import is_app_pairing_message, pairing_reply_link, parse_otp_response_payload
 from shared.shared_device_pairing import (
     shared_device_session as _shared_device_session,
@@ -844,7 +845,7 @@ try:
     from telegram import Update
     from telegram.constants import ChatAction
     from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
-    from telegram.ext import Application, ApplicationHandlerStop, CommandHandler, ContextTypes, ConversationHandler, MessageHandler, filters
+    from telegram.ext import Application, ApplicationHandlerStop, CommandHandler, ContextTypes, ConversationHandler, MessageHandler, TypeHandler, filters
 except Exception:
   Update = cast(Any, None)
   ChatAction = cast(Any, None)
@@ -857,6 +858,7 @@ except Exception:
   ContextTypes = cast(Any, None)
   ConversationHandler = cast(Any, None)
   MessageHandler = cast(Any, None)
+  TypeHandler = cast(Any, None)
   filters = cast(Any, None)
 
 # WebRTC (aiortc)
@@ -20388,6 +20390,107 @@ def _schedule_telegram_chat_delivery(
 
 async def _telegram_error_handler(update, context) -> None:
     LOGGER.exception("Unhandled Telegram update error: %s", getattr(context, "error", None))
+
+
+_TELEGRAM_LINK_SERVICE: Optional[telegram_link.TelegramLinkService] = None
+
+
+async def _telegram_link_process_pairing(text: str, bot_id: str) -> Optional[str]:
+    # Device bots use the same pairing contract as people messaging the bot;
+    # each bot is its own sender, so its fragments and owner stay separate.
+    return await pairing_router.process_message(text, platform="telegram", sender_id=str(bot_id))
+
+
+def _remember_telegram_link_device(bot_id: str, username: str) -> None:
+    """Keep a device bot that just completed a pairing, so it stays allowed if new devices are later locked out."""
+    if STATE.config is None:
+        return
+    if telegram_link.is_known_device(STATE.config, bot_id):
+        # Known devices only refresh their counters; skip the keystore write.
+        telegram_link.record_device(STATE.config, bot_id, username)
+        return
+    if _config_write_block_reason():
+        telegram_link.record_device(STATE.config, bot_id, username)
+        LOGGER.info("Telegram Link paired a new device bot; it is remembered until restart because the configuration is locked.")
+        return
+    cfg = _loaded_config_for_update(copy_config=True)
+    telegram_link.record_device(cfg, bot_id, username)
+    STATE.config = _save_and_reload_state_config(cfg)
+    LOGGER.info("Telegram Link remembered a new device bot after it paired.")
+
+
+def _get_telegram_link_service() -> telegram_link.TelegramLinkService:
+    global _TELEGRAM_LINK_SERVICE
+    if _TELEGRAM_LINK_SERVICE is None:
+        _TELEGRAM_LINK_SERVICE = telegram_link.TelegramLinkService(
+            process_pairing=_telegram_link_process_pairing,
+            get_config=lambda: STATE.config,
+            remember_device=_remember_telegram_link_device,
+            fragment_consumed=pairing_router.FRAGMENT_CONSUMED,
+        )
+    return _TELEGRAM_LINK_SERVICE
+
+
+def _telegram_bot_api_base_url() -> str:
+    """An optional self-hosted Bot API server (Telegram's documented local server), else "".
+
+    The bot token travels in every request URL, so plain HTTP is accepted only
+    for a server on this computer.
+    """
+    raw = os.getenv("AUTOYOU_TELEGRAM_BOT_API_URL") or ((STATE.config or {}).get("telegram") or {}).get("bot_api_url")
+    value = str(raw or "").strip().rstrip("/")
+    if not value:
+        return ""
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and host:
+        return value
+    if parsed.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}:
+        return value
+    LOGGER.warning("Ignoring the Telegram Bot API server address: use HTTPS, or HTTP on this computer only.")
+    return ""
+
+
+async def _sync_telegram_link_bot_setting(bot: Any) -> Dict[str, Any]:
+    """Match the bot's Bot-to-Bot Communication Mode to the Telegram Link switch."""
+    service = _get_telegram_link_service()
+    if not telegram_link.link_enabled(STATE.config):
+        service.bot_to_bot = {"state": "off"}
+        return service.bot_to_bot
+    service.bot_to_bot = await telegram_link.enable_bot_to_bot(bot)
+    if service.bot_to_bot.get("state") == "enabled":
+        LOGGER.info("Telegram Link is on: AutoYou apps can pair through their own Telegram bots.")
+    else:
+        LOGGER.warning(
+            "Telegram Link could not turn on Bot-to-Bot Communication Mode (%s). Turn it on for this bot in @BotFather.",
+            service.bot_to_bot.get("error") or "unknown error",
+        )
+    return service.bot_to_bot
+
+
+def _telegram_link_status_payload() -> Dict[str, Any]:
+    cfg = STATE.config or {}
+    service = _get_telegram_link_service()
+    return telegram_link.public_status(
+        cfg,
+        bot_username=str((cfg.get("telegram") or {}).get("bot_username") or ""),
+        bot_to_bot=service.bot_to_bot,
+    )
+
+
+async def telegram_link_update(update: Any, context: Any) -> None:
+    """Runs before every other Telegram handler: messages from other bots only ever reach Telegram Link."""
+    service = _get_telegram_link_service()
+    if not service.is_bot_update(update):
+        return
+    try:
+        await service.handle_update(update, context.bot)
+    except Exception as exc:
+        LOGGER.warning("Telegram Link update failed: %s", type(exc).__name__)
+    raise ApplicationHandlerStop
 
 
 async def telegram_contact_message(update: Any, context: Any) -> None:

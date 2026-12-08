@@ -1337,7 +1337,11 @@ async def _telegram_status() -> tuple[str, str]:
             return "Not configured", "-"
         if runtime.Application is None:
             return "Unavailable (lib missing)", "-"
-        app = runtime.Application.builder().token(token).build()
+        status_builder = runtime.Application.builder().token(token)
+        bot_api_url = runtime._telegram_bot_api_base_url()
+        if bot_api_url:
+            status_builder = status_builder.base_url(f"{bot_api_url}/bot").base_file_url(f"{bot_api_url}/file/bot")
+        app = status_builder.build()
         await app.initialize()
         me = await app.bot.get_me()
         await app.shutdown()
@@ -1741,6 +1745,10 @@ async def start_or_restart_telegram():
             .pool_timeout(runtime.TELEGRAM_POOL_TIMEOUT_SECONDS)
             .media_write_timeout(runtime.TELEGRAM_MEDIA_WRITE_TIMEOUT_SECONDS)
         )
+        bot_api_url = runtime._telegram_bot_api_base_url()
+        if bot_api_url:
+            # A self-hosted Bot API server (Telegram's documented local server).
+            builder = builder.base_url(f"{bot_api_url}/bot").base_file_url(f"{bot_api_url}/file/bot")
         if hasattr(builder, "get_updates_pool_timeout"):
             builder = builder.get_updates_pool_timeout(runtime.TELEGRAM_GET_UPDATES_POOL_TIMEOUT_SECONDS)
         if hasattr(builder, "get_updates_connection_pool_size"):
@@ -1774,6 +1782,10 @@ async def start_or_restart_telegram():
             allow_reentry=True,
         )
         app.add_handler(conv)
+        # Telegram Link: messages from other bots (AutoYou apps' own bots)
+        # are pairing frames only, and never reach chat, contacts or commands.
+        if getattr(runtime, "TypeHandler", None) is not None and runtime.Update is not None:
+            app.add_handler(runtime.TypeHandler(runtime.Update, runtime.telegram_link_update), group=-10)
         app.add_handler(runtime.CommandHandler("allow", runtime.allow_command))
         app.add_handler(runtime.CommandHandler("context", runtime.context_command))
         app.add_handler(runtime.CommandHandler("memory", runtime.context_command))
@@ -1838,6 +1850,7 @@ async def start_or_restart_telegram():
         runtime.STATE.telegram_app = app
         runtime.STATE.last_telegram_token = token
         runtime.LOGGER.info("Telegram bot started for signaling and logging.")
+        await runtime._sync_telegram_link_bot_setting(app.bot)
         await runtime._flush_telegram_pending_voice_replies()
         await runtime._flush_telegram_pending_media_replies()
     except Exception as e:
