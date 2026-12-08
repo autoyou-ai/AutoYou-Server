@@ -1564,6 +1564,7 @@ verify_packaged_backend_imports() {
         --verify-runtime-import "pysodium"
         --verify-runtime-import "shared.native_libsodium"
         --verify-runtime-import "shared.pairing_cpace"
+        --verify-runtime-import "shared.telegram_link"
         --verify-runtime-import "shared.keystore"
         --verify-runtime-import "shared.ollama_gateway"
         --verify-runtime-import "shared.odysseus_gateway"
