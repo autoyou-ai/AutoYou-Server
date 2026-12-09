@@ -7,7 +7,7 @@
 #endif
 
 #ifndef MyAppVersion
-	#define MyAppVersion "81.8.0"
+	#define MyAppVersion "81.8.1"
 #endif
 
 #ifndef MyPublisher
