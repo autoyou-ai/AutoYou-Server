@@ -2750,7 +2750,10 @@ def _root_context_window() -> int:
     if _active_ai_provider_name() != "ollama":
         return 0
     try:
-        return int(resolve_ollama_num_ctx(os.getenv("OLLAMA_MODEL", "") or None)[0] or 0)
+        from shared.ollama_model_resolver import effective_ollama_model
+
+        configured = os.getenv("OLLAMA_MODEL", "")
+        return int(resolve_ollama_num_ctx((effective_ollama_model(configured) if configured else "") or None)[0] or 0)
     except Exception:  # noqa: BLE001 - unknown window: the model policy decides
         return 0
 
@@ -2768,7 +2771,10 @@ def _two_stage_routing_enabled() -> bool:
     # Gemma e4b keeps its expanded child-agent callbacks but must not receive
     # every installed specialist as a root-level JSON schema. The model policy
     # fails closed to the compact dispatcher for uncertain or small models.
-    return model_uses_compact_root_tool_routing(os.getenv("OLLAMA_MODEL", ""))
+    from shared.ollama_model_resolver import effective_ollama_model
+
+    configured = os.getenv("OLLAMA_MODEL", "")
+    return model_uses_compact_root_tool_routing(effective_ollama_model(configured) if configured else "")
 
 
 def _two_stage_routing_active() -> bool:
@@ -5775,7 +5781,9 @@ def _build_resilient_fallback_model():
         logger.warning("LITELLM_MODEL not set during fallback; attempting Ollama")
 
     # Default / PROVIDER_OLLAMA
-    base_model = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+    from shared.ollama_model_resolver import effective_ollama_model
+
+    base_model = effective_ollama_model(os.getenv("OLLAMA_MODEL", "qwen3.5:4b"))
     if "/" not in base_model:
         base_model = f"ollama_chat/{base_model}"
     api_base = os.getenv("OLLAMA_API_BASE", os.getenv("OLLAMA_API_URL", "http://localhost:11434"))

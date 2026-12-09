@@ -645,52 +645,23 @@ def _force_kill_process_tree(process_pid: Optional[int], extra_pids: Optional[Li
     )
 
 
-def _probe_ollama_runtime(api_base: str, *, timeout_seconds: float = 1.5) -> tuple[bool, Set[str]]:
-    runtime = _runtime()
-    import urllib.error
-    import urllib.request
+def _probe_ollama_runtime(api_base: str, *, timeout_seconds: float = 1.5) -> tuple[bool, List[Dict[str, Any]]]:
+    """Whether Ollama answers at ``api_base``, and its ``/api/tags`` entries."""
+    from shared.ollama_model_resolver import fetch_installed_ollama_models
 
-    normalized_base = str(api_base or "http://localhost:11434").rstrip("/")
-    if not normalized_base.startswith(("http://", "https://")):
-        return False, set()
-    request = urllib.request.Request(
-        f"{normalized_base}/api/tags",
-        headers={"User-Agent": "AutoYou-Ollama-Healthcheck"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:  # nosec B310
-            payload = runtime.json.loads(response.read().decode("utf-8", errors="replace"))
-    except Exception:
-        return False, set()
-
-    installed_models: runtime.Set[str] = set()
-    for item in payload.get("models", []) if isinstance(payload, dict) else []:
-        if not isinstance(item, dict):
-            continue
-        model_name = str(item.get("model") or item.get("name") or "").strip()
-        if model_name:
-            installed_models.add(model_name)
-    return True, installed_models
+    entries = fetch_installed_ollama_models(api_base, timeout=timeout_seconds)
+    return entries is not None, list(entries or [])
 
 
-def _log_missing_ollama_model(api_base: str, configured_model: str, installed_models: Set[str]) -> None:
-    runtime = _runtime()
-    if not configured_model or configured_model in installed_models:
-        return
-    if installed_models:
-        runtime.LOGGER.warning(
-            "Configured Ollama model %s is not installed at %s. Installed models: %s",
-            configured_model,
-            api_base,
-            sorted(installed_models),
-        )
-        return
-    runtime.LOGGER.warning(
-        "Ollama runtime is reachable at %s but no local models are installed. "
-        "Pull %s or choose another provider in the Admin Dashboard.",
-        api_base,
-        configured_model,
-    )
+def _publish_ollama_model_choice(api_base: str, configured_model: str, installed_models: Any) -> None:
+    """Decide the model to use from a probe, publish it, and log it once.
+
+    A configured model that is not installed is not a problem to report: an
+    installed one is used instead (``shared.ollama_model_resolver``).
+    """
+    from shared.ollama_model_resolver import resolve_ollama_model
+
+    resolve_ollama_model(configured=configured_model, api_base=api_base, installed=list(installed_models or ()))
 
 
 def _launch_ollama_background(ollama_executable: str) -> None:
@@ -717,16 +688,19 @@ def _ensure_local_ollama_runtime_ready() -> None:
         return
 
     api_base = str(runtime.os.getenv("OLLAMA_API_BASE", "http://localhost:11434") or "http://localhost:11434").strip()
-    if not runtime._is_local_ollama_api_base(api_base):
-        runtime.LOGGER.info("Skipping Ollama auto-start because api base is remote: %s", api_base)
-        return
-
     configured_model = runtime._normalize_ollama_model_reference(
         runtime.os.getenv("OLLAMA_MODEL", runtime.DEFAULT_WIZARD_MODEL)
     )
+    if not runtime._is_local_ollama_api_base(api_base):
+        runtime.LOGGER.info("Skipping Ollama auto-start because api base is remote: %s", api_base)
+        runtime_available, installed_models = runtime._probe_ollama_runtime(api_base)
+        if runtime_available:
+            runtime._publish_ollama_model_choice(api_base, configured_model, installed_models)
+        return
+
     runtime_available, installed_models = runtime._probe_ollama_runtime(api_base)
     if runtime_available:
-        runtime._log_missing_ollama_model(api_base, configured_model, installed_models)
+        runtime._publish_ollama_model_choice(api_base, configured_model, installed_models)
         return
 
     now = runtime.time.monotonic()
@@ -741,10 +715,10 @@ def _ensure_local_ollama_runtime_ready() -> None:
         if bundled_ollama is not None:
             ollama_executable = str(bundled_ollama)
     if not ollama_executable:
-        runtime.LOGGER.warning(
-            "Ollama provider is selected but the Ollama CLI was not found. "
-            "Install Ollama from https://ollama.com/download, bundle runtime/ollama/ollama.exe, "
-            "or choose another provider."
+        # Not a fault to report: the admin page and the apps offer to set up
+        # local AI (shared.local_ai_setup), which installs Ollama on consent.
+        runtime.LOGGER.info(
+            "Ollama is not installed on this computer yet; local AI setup can install it."
         )
         return
 
@@ -764,13 +738,70 @@ def _ensure_local_ollama_runtime_ready() -> None:
         runtime_available, installed_models = runtime._probe_ollama_runtime(api_base)
         if runtime_available:
             runtime.LOGGER.info("Ollama runtime responded after auto-start attempt at %s", api_base)
-            runtime._log_missing_ollama_model(api_base, configured_model, installed_models)
+            runtime._publish_ollama_model_choice(api_base, configured_model, installed_models)
             return
 
     runtime.LOGGER.warning(
         "Ollama was launched but is still not responding at %s. Open the Ollama app or run 'ollama serve' manually.",
         api_base,
     )
+
+
+_AGENT_MODEL_RESTART_LOCK = threading.Lock()
+_AGENT_MODEL_RESTART: Dict[str, Any] = {"future": None}
+
+
+def _on_local_models_changed(
+    api_base: str = "",
+    *,
+    restart_agent: bool = False,
+    wait: bool = False,
+    loop: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """A model was downloaded or deleted: decide the model in use again, everywhere.
+
+    Runs on worker threads (downloads, deletes, the local AI setup). The AI
+    worker restarts when its model is no longer the one to use, or when
+    ``restart_agent`` asks for it; ``wait`` blocks until it is back.
+    """
+    runtime = _runtime()
+    from shared.ollama_model_resolver import effective_ollama_model, forget_installed_models, resolve_ollama_model
+
+    base = str(api_base or runtime.os.getenv("OLLAMA_API_BASE", "http://localhost:11434") or "").strip()
+    forget_installed_models(base or None)
+    try:
+        from shared.ollama_gateway import reset_ollama_model_cache
+
+        reset_ollama_model_cache()
+    except Exception:
+        pass
+    configured = runtime.os.getenv("OLLAMA_MODEL", runtime.DEFAULT_WIZARD_MODEL)
+    resolution = resolve_ollama_model(configured=configured, api_base=base or None, max_age=0.0)
+    try:
+        runtime.ollama_service.reload_from_env()
+    except Exception:
+        pass
+    result: Dict[str, Any] = {"model_in_use": resolution.effective, "restarted_ai": False}
+
+    provider = str(runtime.os.getenv("AI_PROVIDER", "") or "").strip().lower()
+    agent_enabled = bool(((runtime.STATE.config or {}).get("ai_agent") or {}).get("enabled", True))
+    agent_model = str(getattr(runtime.STATE, "agent_ollama_model", "") or "")
+    model_moved = bool(resolution.effective) and agent_model != effective_ollama_model(configured)
+    loop = loop or getattr(runtime.STATE, "_main_loop", None)
+    if provider != "ollama" or not agent_enabled or not (restart_agent or model_moved) or loop is None:
+        return result
+    if not restart_agent and not runtime._is_agent_process_running(runtime.STATE.agent_process):
+        return result
+    with _AGENT_MODEL_RESTART_LOCK:
+        pending = _AGENT_MODEL_RESTART.get("future")
+        if pending is None or pending.done():
+            runtime.LOGGER.info("Restarting the AI worker to use Ollama model %s", resolution.effective)
+            pending = runtime.asyncio.run_coroutine_threadsafe(runtime.restart_ai_agent_server(), loop)
+            _AGENT_MODEL_RESTART["future"] = pending
+    result["restarted_ai"] = True
+    if wait:
+        pending.result(timeout=300)
+    return result
 
 
 async def _cloud_sse_listener_loop():
@@ -2628,9 +2659,13 @@ def _schedule_ai_runtime_warmup(runtime: Any, probe_host: str) -> None:
         if provider == "ollama":
             candidate = str(runtime.os.getenv("OLLAMA_API_BASE", "http://localhost:11434") or "").strip()
             if candidate and runtime._is_local_ollama_api_base(candidate):
+                from shared.ollama_model_resolver import effective_ollama_model
+
                 api_base = candidate
+                # The model the agent will call: an installed one when the
+                # configured model is not (published at start-up).
                 model = runtime._normalize_ollama_model_reference(
-                    runtime.os.getenv("OLLAMA_MODEL", runtime.DEFAULT_WIZARD_MODEL)
+                    effective_ollama_model(runtime.os.getenv("OLLAMA_MODEL", runtime.DEFAULT_WIZARD_MODEL))
                 )
                 num_ctx = _warmup_num_ctx(runtime, model)
         ai_warmup.schedule(
@@ -2771,6 +2806,15 @@ async def start_ai_agent_server_background() -> bool:
         await _sync_frontends_after_ai_attempt()
         return False
 
+    try:
+        from shared.ollama_model_resolver import effective_ollama_model
+
+        # The model this worker will call; a download or delete that changes it restarts the worker.
+        runtime.STATE.agent_ollama_model = effective_ollama_model(
+            runtime.os.getenv("OLLAMA_MODEL", runtime.DEFAULT_WIZARD_MODEL)
+        )
+    except Exception:
+        pass
     env_vars = runtime.add_parent_pid_environment(runtime._prepare_ai_agent_process_env(runtime.os.environ.copy()))
 
     if runtime.is_compiled():

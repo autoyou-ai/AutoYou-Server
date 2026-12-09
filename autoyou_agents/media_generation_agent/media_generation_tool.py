@@ -1527,7 +1527,9 @@ def get_active_llm_info(
         elif provider == "hermes":
             model = os.getenv("HERMES_MODEL", "hermes-agent")
         else:
-            model = os.getenv("OLLAMA_MODEL", "ministral-3:8b")
+            from shared.ollama_model_resolver import effective_ollama_model
+
+            model = effective_ollama_model(os.getenv("OLLAMA_MODEL", "ministral-3:8b"))
     return {"provider": provider, "model": model}
 
 
@@ -1634,7 +1636,9 @@ def llm_chat_complete(
                 **completion_kwargs,
             )
         else:  # Default local Ollama
-            model_name = chosen_model or os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+            from shared.ollama_model_resolver import effective_ollama_model
+
+            model_name = chosen_model or effective_ollama_model(os.getenv("OLLAMA_MODEL", "qwen3.5:4b"))
             api_base = os.getenv("OLLAMA_API_BASE", "http://localhost:11434")
             response = litellm.completion(
                 model=f"ollama_chat/{model_name}",

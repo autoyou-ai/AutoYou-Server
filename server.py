@@ -45,6 +45,7 @@ from routers.agents import register_routes as register_agents_routes
 from routers.messaging import register_routes as register_messaging_routes
 from routers.admin_ui import register_routes as register_admin_ui_routes
 from routers.models import register_routes as register_models_routes
+from routers.local_ai import register_routes as register_local_ai_routes
 from routers.services import register_routes as register_services_routes
 from routers.cloud import register_routes as register_cloud_routes
 from routers.mcp import register_routes as register_mcp_routes
@@ -172,7 +173,8 @@ from core_server.services import (
     run_agent_server,
     _force_kill_process_tree,
     _probe_ollama_runtime,
-    _log_missing_ollama_model,
+    _publish_ollama_model_choice,
+    _on_local_models_changed,
     _launch_ollama_background,
     _ensure_local_ollama_runtime_ready,
     _cloud_sse_listener_loop,
@@ -1634,6 +1636,8 @@ from shared.session_execution import (
     get_session_execution_manager,
 )
 from shared.admin_model_library import ModelLibraryService, build_hf_ollama_reference
+from shared.local_ai_setup import LocalAISetup
+from shared.ollama_model_resolver import choose_ollama_model
 from shared.admin_speech_library import SpeechModelLibraryService
 from shared.admin_onboarding import (
     admin_doc_guides,
@@ -1681,15 +1685,18 @@ def _pick_default_wizard_model() -> str:
         return "qwen3.5:4b"
 
 def _configured_ollama_model_for_behavior() -> str:
+    """The model in use, for behavior defaults: an installed one if the configured one is not."""
+    from shared.ollama_model_resolver import effective_ollama_model
+
     try:
         cfg = STATE.config or {}
         ollama_cfg = cfg.get("ollama", {}) if isinstance(cfg, dict) else {}
         model_name = str(
             ollama_cfg.get("model") or os.getenv("OLLAMA_MODEL") or DEFAULT_WIZARD_MODEL
         ).strip()
-        return model_name or DEFAULT_WIZARD_MODEL
+        return effective_ollama_model(model_name or DEFAULT_WIZARD_MODEL)
     except Exception:
-        return str(os.getenv("OLLAMA_MODEL", DEFAULT_WIZARD_MODEL) or DEFAULT_WIZARD_MODEL).strip()
+        return effective_ollama_model(str(os.getenv("OLLAMA_MODEL", DEFAULT_WIZARD_MODEL) or DEFAULT_WIZARD_MODEL).strip())
 
 def setup_default_environment_variables():
     """Set default runtime environment variables when they are not already configured."""
@@ -1735,6 +1742,9 @@ setup_default_environment_variables()
 from ollama_service import OllamaService
 ollama_service = OllamaService()
 model_library_service = ModelLibraryService()
+# A downloaded or deleted model changes which model every caller uses.
+model_library_service.on_local_models_changed = lambda api_base: _on_local_models_changed(api_base)
+local_ai_setup = LocalAISetup()
 speech_model_library_service = SpeechModelLibraryService()
 
 
@@ -6940,6 +6950,13 @@ def _apply_google_api_config_to_env() -> None:
         ollama_service.reload_from_env()
     except Exception as exc:
         LOGGER.warning("Failed to refresh Ollama service from environment: %s", exc)
+    try:
+        # A changed configured model takes effect at once, from the last model list.
+        from shared.ollama_model_resolver import republish_from_cache
+
+        republish_from_cache(ollama_model, ollama_api_base)
+    except Exception as exc:
+        LOGGER.debug("Ollama model choice was not refreshed: %s", exc)
 
     LOGGER.info(
         "Applied AI provider config: provider=%s OLLAMA_API_BASE=%s OLLAMA_MODEL=%s "
@@ -7829,6 +7846,7 @@ globals().update(register_webrtc_routes(admin_app, auth_app, sys.modules[__name_
 globals().update(register_agents_routes(admin_app, auth_app, sys.modules[__name__]))
 globals().update(register_messaging_routes(admin_app, auth_app, sys.modules[__name__]))
 globals().update(register_models_routes(admin_app, auth_app, sys.modules[__name__]))
+globals().update(register_local_ai_routes(admin_app, auth_app, sys.modules[__name__]))
 globals().update(register_services_routes(admin_app, auth_app, sys.modules[__name__]))
 globals().update(register_cloud_routes(admin_app, auth_app, sys.modules[__name__]))
 globals().update(register_mcp_routes(admin_app, auth_app, sys.modules[__name__]))
@@ -17497,7 +17515,9 @@ async def _ai_provider_summary() -> str:
             return f"Using Odysseus Gateway - {model}"
 
         if provider == "ollama_gateway":
-            model = os.getenv("OLLAMA_MODEL", "").strip() or "auto"
+            from shared.ollama_model_resolver import effective_ollama_model
+
+            model = (effective_ollama_model() if os.getenv("OLLAMA_MODEL", "").strip() else "") or "auto"
             return f"Using native Ollama Gateway - {model}"
 
         if provider == "openrouter":
@@ -17617,6 +17637,7 @@ def _build_wizard_status_payload(
         ),
         "ollama": {
             **runtime_status,
+            "model_in_use": choose_ollama_model(ollama_cfg.get("model") or "", installed_models),
             "recommended_model": DEFAULT_WIZARD_MODEL,
             "recommended_model_installed": has_recommended_model,
             "local_models": installed_models,

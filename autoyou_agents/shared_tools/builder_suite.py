@@ -148,7 +148,10 @@ def builder_suite_status(
         )
 
     recommended_model = resolve_builder_suite_ollama_model(available_models)
-    selected = str(selected_model or os.getenv("OLLAMA_MODEL", "") or "").strip()
+    from shared.ollama_model_resolver import effective_ollama_model
+
+    configured = os.getenv("OLLAMA_MODEL", "")
+    selected = str(selected_model or (effective_ollama_model(configured) if configured else "") or "").strip()
     return {
         "suite": "agent_builder",
         "agent_names": list(BUILDER_SUITE_AGENT_NAMES),

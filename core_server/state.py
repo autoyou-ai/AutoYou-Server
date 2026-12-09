@@ -86,6 +86,10 @@ class ServerState:
     # was applied without unsealing (another process, or a config reset), so the
     # admin UI can report what was recovered and what stayed unreadable.
     secure_storage_recovery: Dict[str, Any] = {}
+    # "Not now" to the local AI setup offer, kept when the config cannot be saved.
+    local_ai_prompt_dismissed: bool = False
+    # The Ollama model the running AI worker was started with.
+    agent_ollama_model: str = ""
     startup_status: Dict[str, Any] = {
         "status": "idle",
         "headline": "Waiting for password",

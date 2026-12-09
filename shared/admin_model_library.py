@@ -204,6 +204,8 @@ class ModelLibraryService:
         self._jobs: Dict[str, DownloadJob] = {}
         self._jobs_lock = threading.Lock()
         self._hf_api = HfApi() if HfApi is not None else None
+        # Set by the server: re-decides the model in use after a download or delete.
+        self.on_local_models_changed: Optional[Any] = None
 
     def _cache_get(self, key: str, max_age_seconds: float = DEFAULT_CACHE_TTL_SECONDS) -> Any:
         with self._cache_lock:
@@ -219,6 +221,25 @@ class ModelLibraryService:
         with self._cache_lock:
             self._cache[key] = _CacheEntry(value=value)
         return value
+
+    def forget_local_models(self, api_base: str = "", *, notify: bool = True) -> None:
+        """Drop the cached local inventory, everywhere it is cached, after models change."""
+        with self._cache_lock:
+            for key in [key for key in self._cache if key.startswith("local_models::")]:
+                if not api_base or key == f"local_models::{_normalize_api_base(api_base)}":
+                    self._cache.pop(key, None)
+        try:
+            from shared.ollama_model_resolver import forget_installed_models
+
+            forget_installed_models(_normalize_api_base(api_base) if api_base else None)
+        except Exception:
+            pass
+        callback = self.on_local_models_changed if notify else None
+        if callback is not None:
+            try:
+                callback(api_base)
+            except Exception as exc:
+                LOGGER.debug("Local model change handler failed: %s", exc)
 
     def get_ollama_runtime_status(self, api_base: str, selected_model: str = "") -> Dict[str, Any]:
         normalized_base = _normalize_api_base(api_base)
@@ -791,9 +812,7 @@ class ModelLibraryService:
                 progress=1.0,
                 finished_at=_now_ts(),
             )
-            self._cache_set(f"local_models::{api_base}", None)
-            with self._cache_lock:
-                self._cache.pop(f"local_models::{api_base}", None)
+            self.forget_local_models(api_base)
         except Exception as exc:
             LOGGER.warning("Model download failed for %s: %s", job.model_name, exc)
             self._update_job(
@@ -842,8 +861,7 @@ class ModelLibraryService:
                 "message": f"Failed to delete '{normalized_reference}': {exc}",
             }
 
-        with self._cache_lock:
-            self._cache.pop(f"local_models::{normalized_base}", None)
+        self.forget_local_models(normalized_base)
         return {
             "status": "success",
             "message": f"Deleted local model '{normalized_reference}'.",

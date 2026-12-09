@@ -553,6 +553,15 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
 .ayu-identity-band p { margin: 0; color: var(--ayu-muted); font-size: 13px; line-height: 1.6; }
 .ayu-identity-fields { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(100px, 1fr) auto; gap: 12px; align-items: end; }
 .ayu-identity-fields .ayu-field { margin: 0; }
+.ayu-local-ai { display: grid; gap: 10px; }
+.ayu-local-ai > p { margin: 0; }
+.ayu-local-ai-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; color: var(--ayu-muted); }
+.ayu-local-ai-steps li { display: inline-flex; align-items: center; gap: 6px; }
+.ayu-local-ai-steps li span { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--ayu-border-strong); font-size: 10px; line-height: 1; }
+.ayu-local-ai-steps li.is-active { color: var(--ayu-text); font-weight: 600; }
+.ayu-local-ai-steps li.is-done span { background: var(--ayu-primary-soft); color: var(--ayu-primary-strong); border-color: transparent; }
+.ayu-local-ai-steps li.is-failed { color: var(--ayu-text); }
+.ayu-local-ai-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .ayu-start-banner { display: flex; gap: 18px; align-items: center; padding: 22px; border-radius: 18px; background: var(--ayu-primary-soft); border: 1px solid var(--ayu-border-strong); }
 .ayu-start-banner > div { flex: 1; min-width: 0; }
 .ayu-start-banner strong { font-size: 18px; }

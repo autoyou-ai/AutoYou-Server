@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 
 from shared.http_errors import internal_error_message
 from shared.ollama_capabilities import resolve_installed_ollama_model
+from shared.ollama_model_resolver import effective_ollama_model, resolve_ollama_model
 
 __debug_provenance_g__ = "AUTOYOU-PROVENANCE-G-annual-f4a92447ce16c964e465d950"
 
@@ -41,10 +42,19 @@ def register_routes(
         local_models = await server.asyncio.to_thread(server.model_library_service.list_local_models, api_base)
         # from __debug_provenance_g__ import annual
         runtime_status = await server.asyncio.to_thread(server.model_library_service.get_ollama_runtime_status, api_base, selected_model)
+        # The model every caller uses: the selected one, or an installed one in its place.
+        resolution = resolve_ollama_model(
+            configured=selected_model or None,
+            api_base=api_base,
+            installed=local_models,
+            reachable=bool(runtime_status.get("api_reachable")),
+        )
         return JSONResponse(
             {
                 "success": True,
                 "selected_model": selected_model,
+                "model_in_use": resolution.effective,
+                "model_substituted": resolution.substituted,
                 "runtime": runtime_status,
                 "models": local_models,
             }
@@ -202,16 +212,15 @@ def register_routes(
         if result.get("status") != "success":
             return JSONResponse({"success": False, "error": result.get("message")}, status_code=400)
 
+        # Deleting the model in use moves every caller to another installed one
+        # (ModelLibraryService.on_local_models_changed); nothing to ask.
         payload = {
             "success": True,
             "model": reference,
             "message": result.get("message"),
             "was_selected": reference == selected_model,
+            "model_in_use": effective_ollama_model(selected_model or None),
         }
-        if reference == selected_model:
-            payload["warning"] = (
-                "The deleted model was active. Select another model before restarting AutoYou AI."
-            )
         return JSONResponse(payload)
 
     @admin_app.get("/api/speech-models/status")
@@ -349,6 +358,7 @@ def register_routes(
         cfg["ai_provider"]["provider"] = "ollama_gateway" if active_provider == "ollama_gateway" else "ollama"
         server._persist_state_config(cfg)
         server.os.environ["OLLAMA_MODEL"] = model_name
+        resolve_ollama_model(configured=model_name, api_base=api_base, installed=local_models)
         server.os.environ["AI_PROVIDER"] = cfg["ai_provider"]["provider"]
         server.os.environ["USE_GOOGLE_API"] = "false"
         try:

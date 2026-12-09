@@ -57,6 +57,7 @@ ROUTER_FILES = (
     ("routers/assistant_devices.py", "Speaker devices", "Hardware speakers for Assistant mode: turning the device service on, pairing by code, per-device settings, announcements, firmware updates, and removal."),
     ("routers/messaging.py", "Messaging connectors", "Telegram, Signal, and WhatsApp connector control."),
     ("routers/models.py", "Models and speech", "The model library, speech models, and WebRTC configuration parsing."),
+    ("routers/local_ai.py", "Local AI setup", "The model in use and what local AI still needs, plus the one-consent setup that installs Ollama and downloads a model, with its progress, cancel, and \"Not now\"."),
     ("routers/services.py", "Companion services", "Start, stop, and inspect the AI Agent worker, the page service, and the Tunnelmole public link, plus status and shutdown."),
     ("routers/cloud.py", "AutoYou Cloud", "Optional Cloud Pair registration and device approval."),
     ("routers/mcp.py", "MCP bridge", "Authenticated routes used by MCP clients."),

@@ -26,7 +26,10 @@ def inherits_local_ollama() -> bool:
 
 def coding_model() -> str:
     if inherits_local_ollama():
-        return os.getenv("OLLAMA_MODEL", "").strip()
+        from shared.ollama_model_resolver import effective_ollama_model
+
+        configured = os.getenv("OLLAMA_MODEL", "").strip()
+        return effective_ollama_model(configured) if configured else ""
     return os.getenv("PI_MODEL", "").strip()
 
 

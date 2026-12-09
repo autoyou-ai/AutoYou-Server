@@ -1310,6 +1310,11 @@ def find_bundled_ollama_executable(anchor: str | Path) -> Optional[Path]:
         if candidate.exists():
             return candidate.resolve()
 
+    # Where AutoYou's local AI setup unpacks Ollama for this user.
+    installed = get_user_data_dir() / "runtime" / "ollama" / "bin" / "ollama"
+    if installed.is_file():
+        return installed.resolve()
+
     return None
 
 

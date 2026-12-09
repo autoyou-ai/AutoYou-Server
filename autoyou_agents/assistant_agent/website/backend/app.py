@@ -404,7 +404,9 @@ def _ai_provider() -> str:
 
 def _ollama_model() -> str:
     """The Ollama model the AI agent uses, read the way the agent reads it."""
-    model = str(os.getenv("OLLAMA_MODEL", "qwen3.5:4b") or "").strip()
+    from shared.ollama_model_resolver import effective_ollama_model
+
+    model = str(effective_ollama_model(os.getenv("OLLAMA_MODEL", "qwen3.5:4b")) or "").strip()
     return re.sub(r"^(?:ollama_chat|ollama|litellm)/", "", model, flags=re.IGNORECASE)
 
 

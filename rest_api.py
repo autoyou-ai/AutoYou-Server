@@ -88,6 +88,7 @@ from shared.media_messaging import (
 )
 from shared.ollama_context_policy import build_context_compaction_policy, resolve_ollama_keep_alive
 from shared.ollama_capabilities import inspect_ollama_model_capabilities, resolve_ollama_think_option
+from shared.ollama_model_resolver import effective_ollama_model
 from shared.ollama_gateway import (
     OllamaConversationStore,
     OllamaGatewayError,
@@ -1618,7 +1619,7 @@ def _active_model_name_for_provider(provider: str) -> str:
     if normalized_provider == "apple_intelligence":
         return "apple_intelligence/on-device"
     if normalized_provider == "ollama":
-        model_name = _normalize_ollama_model_name(os.environ.get("OLLAMA_MODEL", "qwen3.5:4b"))
+        model_name = _normalize_ollama_model_name(effective_ollama_model(os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")))
         return f"ollama_chat/{model_name}" if model_name else ""
     if normalized_provider == "google":
         base_model_name = str(os.environ.get("GOOGLE_MODEL", "gemini-2.5-flash") or "").strip()
@@ -1645,7 +1646,7 @@ def _configured_ollama_num_ctx() -> Optional[int]:
         from autoyou_agents.model_config import resolve_ollama_num_ctx
 
         resolved_num_ctx, _resolved_source = resolve_ollama_num_ctx(
-            _normalize_ollama_model_name(os.environ.get("OLLAMA_MODEL", "qwen3.5:4b"))
+            _normalize_ollama_model_name(effective_ollama_model(os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")))
         )
         return _positive_int(resolved_num_ctx)
     except Exception:
@@ -1656,7 +1657,7 @@ def _configured_ollama_num_ctx_source() -> Optional[str]:
         from autoyou_agents.model_config import resolve_ollama_num_ctx
 
         _resolved_num_ctx, resolved_source = resolve_ollama_num_ctx(
-            _normalize_ollama_model_name(os.environ.get("OLLAMA_MODEL", "qwen3.5:4b"))
+            _normalize_ollama_model_name(effective_ollama_model(os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")))
         )
         return str(resolved_source or "").strip() or None
     except Exception:
@@ -2212,7 +2213,7 @@ async def _media_input_policy() -> Dict[str, Any]:
     if _active_ai_provider() != "ollama":
         return {"images": True, "audio": True, "max_image_side": None, "model": ""}
     settings = _native_ollama_settings()
-    model = _normalize_ollama_model_name(settings.get("model") or os.environ.get("OLLAMA_MODEL") or "")
+    model = _normalize_ollama_model_name(effective_ollama_model(settings.get("model") or None))
     vision = None
     if model:
         try:
@@ -2340,7 +2341,7 @@ async def _send_autoyou_signtoross_legal_advice_via_ollama(
     empty root response for a simple legal drafting probe.
     """
     model_name = _normalize_ollama_model_name(
-        str((metadata or {}).get("ollama_model") or os.environ.get("OLLAMA_MODEL") or "qwen3.5:4b")
+        str((metadata or {}).get("ollama_model") or effective_ollama_model(os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")))
     )
     if not model_name:
         return None

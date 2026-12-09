@@ -11,7 +11,7 @@ This page lists every route declared in `routers/`: the FastAPI decorator routes
 
 A route registered on both the admin app and the auth app appears once for each. Summaries come from each handler's docstring, or its name when it has none. Paths in `{braces}` are path parameters. Request and response shapes are in the handlers; this catalog records which routes exist, not their payloads.
 
-Routes counted (Admin app: 341, Admin and auth apps: 3, AI Agent worker: 9, Auth app: 23).
+Routes counted (Admin app: 345, Admin and auth apps: 3, AI Agent worker: 9, Auth app: 23).
 
 ## Admin and configuration
 
@@ -387,6 +387,17 @@ The model library, speech models, and WebRTC configuration parsing. Source: `rou
 | Admin app | `POST` | `/api/speech-models/download` | Admin speech model download |
 | Admin app | `GET` | `/api/speech-models/downloads` | Admin speech model downloads |
 | Admin app | `GET` | `/api/speech-models/status` | Admin speech model status |
+
+## Local AI setup
+
+The model in use and what local AI still needs, plus the one-consent setup that installs Ollama and downloads a model, with its progress, cancel, and "Not now". Source: `routers/local_ai.py`.
+
+| App | Method | Path | Summary |
+| :--- | :--- | :--- | :--- |
+| Admin app | `POST` | `/api/local-ai/prompt/dismiss` | Admin local ai prompt dismiss |
+| Admin app | `POST` | `/api/local-ai/setup` | Admin local ai setup |
+| Admin app | `POST` | `/api/local-ai/setup/cancel` | Admin local ai setup cancel |
+| Admin app | `GET` | `/api/local-ai/status` | Admin local ai status |
 
 ## Companion services
 

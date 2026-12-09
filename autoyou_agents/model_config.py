@@ -35,6 +35,11 @@ from shared.ollama_capabilities import (
     resolve_installed_ollama_model,
     resolve_ollama_think_option,
 )
+from shared.ollama_model_resolver import (
+    choose_ollama_model,
+    effective_ollama_model,
+    resolve_ollama_model,
+)
 from shared.ollama_context_policy import (
     context_sizing_mode,
     recommend_ollama_num_ctx,
@@ -75,7 +80,8 @@ def _model_identifier(model_name: Any = None) -> str:
     if not candidate:
         candidate = model_name
     if not candidate:
-        candidate = os.getenv("OLLAMA_MODEL", "")
+        configured = os.getenv("OLLAMA_MODEL", "")
+        candidate = effective_ollama_model(configured) if configured else ""
     identifier = str(candidate or "").strip().lower()
     return re.sub(r"^(?:ollama_chat|ollama|litellm)/", "", identifier)
 
@@ -364,7 +370,7 @@ def resolve_ollama_num_ctx(
     (``shared.ollama_context_policy.resolve_context_window``).
     """
     cfg = _load_model_behavior_config()
-    resolved_model_name = str(model_name or _configured_ollama_model_name() or "").strip()
+    resolved_model_name = str(model_name or effective_ollama_model(_configured_ollama_model_name()) or "").strip()
     return resolve_context_window(
         resolved_model_name,
         override=cfg.get("num_ctx"),
@@ -626,54 +632,39 @@ def _configure_litellm_model() -> LiteLlm:
     return LiteLlm(model=model, api_key=api_key, **kwargs)
 
 def _configure_ollama_model(ollama_service: OllamaService) -> LiteLlm:
-    """Configure and return Ollama model configuration."""
+    """Configure and return Ollama model configuration.
+
+    The configured model is used when installed; otherwise an installed chat
+    model is, chosen by ``shared.ollama_model_resolver`` exactly as the server
+    chooses it for the warm-up and status. Ollama being unreachable or empty
+    does not stop the agent graph from building: the server's local AI setup
+    can start Ollama or download a model, and the worker then recovers in place.
+    """
     model_name = _configured_ollama_model_name()
-    logger.info("Attempting to use Ollama model: %s", model_name)
+    api_base = os.getenv("OLLAMA_API_BASE", "http://localhost:11434")
+    selected_model = ""
 
     if ollama_service.is_available():
-        available_models = ollama_service.list_models()
-        if not available_models:
-            raise RuntimeError("Ollama is running but has no models installed")
-
-        selected_model = _find_available_model(model_name, available_models)
-        if not selected_model:
-            explicit_selection = str(os.getenv("AUTOYOU_OLLAMA_MODEL_EXPLICIT", "0") or "0").strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
-            if explicit_selection:
-                available_names = ", ".join(str(name) for name in available_models) or "none"
-                raise RuntimeError(
-                    f"Configured Ollama model '{model_name}' is not installed. "
-                    f"Available models: {available_names}"
-                )
-            selected_model = _select_fallback_model(available_models, ollama_service)
-            logger.warning(
-                "Configured default Ollama model '%s' is not installed; using fallback '%s'. "
-                "Choose an installed model in the model library to make the selection explicit.",
-                model_name,
-                selected_model,
-            )
-        if not selected_model:
-            raise RuntimeError("No suitable Ollama model found in available models")
-    else:
-        # Keep the complete agent/tool graph alive while the local runtime is
-        # starting. LiteLLM connects on the first turn, so model validation can
-        # safely wait; rebuilding a minimal root here permanently removed every
-        # specialist until AutoYou itself was restarted.
-        selected_model = model_name
-        logger.warning(
-            "Ollama is not reachable yet; deferring validation of model '%s' so the full agent graph can recover in place",
-            selected_model,
+        available_models = _installed_model_entries(ollama_service)
+        resolution = resolve_ollama_model(
+            configured=model_name,
+            api_base=api_base,
+            installed=available_models,
         )
+        selected_model = resolution.effective
+        if not selected_model:
+            logger.info("Ollama has no chat models yet; building the agent graph for '%s' until one is installed", model_name)
+    if not selected_model:
+        # Keep the complete agent/tool graph alive while the local runtime is
+        # starting or a model is downloading. LiteLLM connects on the first
+        # turn, so model validation can safely wait; rebuilding a minimal root
+        # here permanently removed every specialist until AutoYou restarted.
+        selected_model = effective_ollama_model(model_name)
+        logger.info("Ollama model '%s' will be validated on first use", selected_model)
 
     logger.info("Using Ollama model: %s", selected_model)
 
-    api_base = os.getenv("OLLAMA_API_BASE", "http://localhost:11434")
     os.environ["OLLAMA_API_BASE"] = api_base
-    os.environ["OLLAMA_MODEL"] = selected_model
     os.environ[_ACTIVE_OLLAMA_MODEL_ENV] = selected_model
     os.environ.pop(_ACTIVE_OLLAMA_PARAMETER_SIZE_ENV, None)
 
@@ -777,6 +768,19 @@ def _configure_ollama_model(ollama_service: OllamaService) -> LiteLlm:
 
 # ── Model selection helpers ───────────────────────────────────────────────────
 
+def _installed_model_entries(ollama_service: OllamaService) -> list:
+    """Installed models with their dates, so the fallback matches the server's choice."""
+    getter = getattr(ollama_service, "get_available_models", None)
+    if callable(getter):
+        try:
+            entries = list(getter() or [])
+        except Exception:
+            entries = []
+        if entries:
+            return entries
+    return list(ollama_service.list_models() or [])
+
+
 def _find_available_model(model_name: str, model_names: list) -> Optional[str]:
     """Find the best matching model from available Ollama models."""
     try:
@@ -786,4 +790,4 @@ def _find_available_model(model_name: str, model_names: list) -> Optional[str]:
 
 def _select_fallback_model(model_names: list, ollama_service: OllamaService) -> Optional[str]:
     """Select a fallback model from available Ollama models."""
-    return ollama_service.get_latest_model() or ollama_service.get_default_model()
+    return choose_ollama_model("", model_names) or None

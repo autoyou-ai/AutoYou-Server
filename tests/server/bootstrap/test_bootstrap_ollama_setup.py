@@ -87,12 +87,19 @@ def test_the_ollama_bootstrap_starts_gets_an_8_bit_cache_and_a_log(ollama_env, t
 
 def test_a_missing_default_model_is_named_with_the_command_to_get_it(monkeypatch, capsys):
     monkeypatch.delenv("OLLAMA_MODEL", raising=False)
-    monkeypatch.setattr(bootstrap, "ollama_installed_models", lambda: ["synthetic-other:3b"])
+    monkeypatch.setattr(bootstrap, "ollama_installed_models", lambda: [])
     ran = []
     monkeypatch.setattr(bootstrap, "run_command", lambda command, **kwargs: ran.append(command))
 
     bootstrap.ensure_default_ollama_model("synthetic-ollama", pull=False)
     assert "ollama pull qwen3.5:4b" in capsys.readouterr().out
+    assert ran == []
+
+    # Another installed chat model is used instead: nothing to recommend.
+    monkeypatch.setattr(bootstrap, "ollama_installed_models", lambda: ["synthetic-embed:1b", "synthetic-other:3b"])
+    bootstrap.ensure_default_ollama_model("synthetic-ollama", pull=False)
+    output = capsys.readouterr().out
+    assert "ollama pull" not in output and "synthetic-other:3b" in output
     assert ran == []
 
     bootstrap.ensure_default_ollama_model("synthetic-ollama", pull=True)

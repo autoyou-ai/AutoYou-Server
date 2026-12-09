@@ -290,6 +290,7 @@
             catalogHasMore: false,
             catalogError: ""
         },
+        localAi: { status: null, error: "", timer: null },
         pendingActions: {},
         videoFileUpload: {
             fileName: "",
@@ -1986,6 +1987,117 @@
         }, aiProviderUsesGateway(provider) ? "amber" : "green"));
     }
 
+    // ── Local AI: the model in use, and setup after one consent ─────────────
+    // The server answers which installed model AutoYou uses (another one when
+    // the chosen model is not installed, without asking) and what local AI
+    // still needs: Ollama, a running Ollama, or a model.
+    function localAiStatus() {
+        return state.localAi.status || {};
+    }
+
+    function localAiJob() {
+        return getByPath(state.localAi.status, "job", null);
+    }
+
+    function localAiJobRunning() {
+        return getByPath(localAiJob(), "status", "") === "running";
+    }
+
+    async function refreshLocalAi() {
+        var wasRunning = localAiJobRunning();
+        try {
+            state.localAi.status = await requestJson("/api/local-ai/status");
+            state.localAi.error = "";
+        } catch (error) {
+            state.localAi.error = error.message || String(error);
+        }
+        if (wasRunning && !localAiJobRunning() && getByPath(localAiJob(), "status", "") === "completed") {
+            state.aiLibrary.local = null;
+            if (state.screen === "ai") ensureAiData(true);
+            refreshBootstrap().catch(function () {});
+        }
+        scheduleLocalAiPoll();
+        renderApp();
+    }
+
+    function scheduleLocalAiPoll() {
+        if (state.localAi.timer) {
+            clearTimeout(state.localAi.timer);
+            state.localAi.timer = null;
+        }
+        if (!localAiJobRunning()) return;
+        state.localAi.timer = setTimeout(function () {
+            state.localAi.timer = null;
+            refreshLocalAi();
+        }, 1500);
+    }
+
+    function renderLocalAiSteps(job) {
+        var marks = { done: "✓", active: "•", failed: "!", pending: "" };
+        return "<ol class=\"ayu-local-ai-steps\">" + (getByPath(job, "steps", []) || []).map(function (step) {
+            var stepState = String(step.state || "pending");
+            return "<li class=\"is-" + escapeHtml(stepState) + "\"><span aria-hidden=\"true\">" + escapeHtml(marks[stepState] || "") + "</span>" + escapeHtml(step.title || step.id) + "</li>";
+        }).join("") + "</ol>";
+    }
+
+    // context: "overview" shows only an offer, progress or a failure; "ai" also
+    // shows the steady states.
+    function renderLocalAiCard(context) {
+        var status = localAiStatus();
+        var job = localAiJob();
+        var jobStatus = getByPath(job, "status", "");
+        var stateName = getByPath(status, "state", "");
+        var download = getByPath(status, "download", {});
+        var modelName = getByPath(download, "model", "") || "an AI model";
+        var sizeText = getByPath(download, "model_size", "") ? " (about " + getByPath(download, "model_size", "") + ")" : "";
+        var wrap = function (tone, title, copy, extra) {
+            return "<div class=\"ayu-local-ai ayu-note ayu-note-" + tone + "\" role=\"status\" aria-live=\"polite\" data-local-ai-card><strong>" + escapeHtml(title) + "</strong>" + (copy ? "<p>" + escapeHtml(copy) + "</p>" : "") + (extra || "") + "</div>";
+        };
+        if (!stateName || stateName === "not_used") return "";
+        if (jobStatus === "running") {
+            var bytes = getByPath(job, "total_bytes", 0) ? " · " + getByPath(job, "completed_bytes_human", "") + " of " + getByPath(job, "total_bytes_human", "") : "";
+            return wrap("green", "Setting up local AI", getByPath(job, "message", "Working…"),
+                renderLocalAiSteps(job) + renderProgressTrack(Number(getByPath(job, "progress_percent", 0)) || 0)
+                + "<div class=\"ayu-local-ai-foot\"><span class=\"ayu-hint ayu-mono\">" + escapeHtml(String(getByPath(job, "progress_percent", 0)) + "%" + bytes) + "</span>"
+                + button("Cancel", "local-ai-cancel", "ghost", "", "sm") + "</div>");
+        }
+        if (jobStatus === "failed" && stateName !== "ready") {
+            return wrap("amber", "Local AI setup stopped", getByPath(job, "error", "") || getByPath(job, "message", ""),
+                renderLocalAiSteps(job) + "<div class=\"ayu-inline-actions\">" + button("Try again", "local-ai-setup", "primary", "refresh", "sm") + (context === "overview" ? button("Not now", "local-ai-dismiss", "ghost", "", "sm") : "") + "</div>");
+        }
+        if (stateName === "ready") {
+            if (context === "ai" && jobStatus === "completed") {
+                return wrap("green", "Local AI is ready", getByPath(job, "message", ""), "");
+            }
+            return "";
+        }
+        if (context === "overview" && !getByPath(status, "prompt", false)) return "";
+        if (stateName === "needs_ollama" || stateName === "needs_model") {
+            var manual = Boolean(getByPath(download, "manual_ollama", false));
+            var copy;
+            if (stateName === "needs_ollama" && manual) {
+                copy = "AutoYou's assistant runs on this computer with Ollama, a free local AI runtime. Install Ollama from its download page, then continue: AutoYou downloads " + modelName + sizeText + " and finishes the setup.";
+            } else if (stateName === "needs_ollama") {
+                copy = "AutoYou's assistant runs on this computer with Ollama, a free local AI runtime. AutoYou will download and install Ollama, then download " + modelName + sizeText + ". Your conversations stay on this computer.";
+            } else {
+                copy = "Ollama is ready but has no AI model yet. AutoYou will download " + modelName + sizeText + ". Your conversations stay on this computer.";
+            }
+            var actions = stateName === "needs_ollama" && manual
+                ? "<a class=\"ayu-btn ayu-btn-secondary ayu-btn-sm\" href=\"" + escapeHtml(getByPath(status, "ollama.plan.download_page", "https://ollama.com/download")) + "\" target=\"_blank\" rel=\"noreferrer\">Get Ollama</a>" + button("Continue", "local-ai-setup", "primary", "arrowRight", "sm")
+                : button("Download and set up", "local-ai-setup", "primary", "download", "sm");
+            if (getByPath(status, "prompt", false)) actions += button("Not now", "local-ai-dismiss", "ghost", "", "sm");
+            return wrap("amber", "Set up local AI", copy, "<div class=\"ayu-inline-actions\">" + actions + "</div>");
+        }
+        if (context !== "ai") return "";
+        if (stateName === "stopped") {
+            return wrap("amber", "Ollama is not running", "Ollama is installed on this computer. Start it to use local AI; nothing needs to be downloaded.", "<div class=\"ayu-inline-actions\">" + button("Start local AI", "local-ai-setup", "primary", "play", "sm") + "</div>");
+        }
+        if (stateName === "unreachable") {
+            return wrap("amber", "Ollama is not answering", "Ollama at " + getByPath(status, "api_base", "") + " does not answer. Start it on that computer, then refresh.", "<div class=\"ayu-inline-actions\">" + button("Refresh", "local-ai-refresh", "secondary", "refresh", "sm") + "</div>");
+        }
+        return "";
+    }
+
     function renderManageModelsBody() {
         var cfg = bootstrapConfig();
         var provider = activeAiProvider();
@@ -1998,8 +2110,9 @@
             { value: "huggingface", label: "Hugging Face GGUF" }
         ];
 
-        var runtimeMarkup = renderStatusRows([
-            { label: "Selected model", value: selectedModel || "No model selected" },
+        var modelInUse = getByPath(state.aiLibrary, "local.model_in_use", "") || "";
+        var runtimeMarkup = renderLocalAiCard("ai") + renderStatusRows([
+            { label: "Model in use", value: modelInUse || selectedModel || "No model installed yet" },
             { label: "API base", value: getByPath(localRuntime, "api_base", getByPath(cfg, "ollama.api_base", "http://localhost:11434")), mono: true },
             { label: "Reachable", value: getByPath(localRuntime, "api_reachable", false) ? "Yes" : "No" },
             { label: "Local models", value: String(Array.isArray(localModels) ? localModels.length : 0) }
@@ -2028,7 +2141,8 @@
                     var capabilityMarkup = capabilityLabels.length
                         ? "<div class=\"ayu-model-capability-list\">" + capabilityLabels.map(function (label) { return "<span class=\"ayu-model-capability\">" + escapeHtml(label) + "</span>"; }).join("") + "</div>"
                         : "";
-                    return "<div class=\"ayu-list-row\"><div class=\"ayu-list-copy\"><strong>" + escapeHtml(name) + "</strong>" + capabilityMarkup + "<small>" + escapeHtml(details || "Available locally") + "</small></div><div class=\"ayu-inline-actions\">" + (name === selectedModel ? badge("Selected", "green") : "") + button("Use this model", "ai-select-local:" + modelKey(name), "secondary", "save", "sm", "data-model=\"" + escapeHtml(name) + "\"") + button("Delete", "ai-delete-local:" + modelKey(name), "danger", "trash", "sm", "data-model=\"" + escapeHtml(name) + "\"") + "</div></div>";
+                    var inUse = modelInUse ? name === modelInUse : name === selectedModel;
+                    return "<div class=\"ayu-list-row\"><div class=\"ayu-list-copy\"><strong>" + escapeHtml(name) + "</strong>" + capabilityMarkup + "<small>" + escapeHtml(details || "Available locally") + "</small></div><div class=\"ayu-inline-actions\">" + (inUse ? badge("In use", "green") : "") + button("Use this model", "ai-select-local:" + modelKey(name), "secondary", "save", "sm", "data-model=\"" + escapeHtml(name) + "\"") + button("Delete", "ai-delete-local:" + modelKey(name), "danger", "trash", "sm", "data-model=\"" + escapeHtml(name) + "\"") + "</div></div>";
                 }).join("") + "</div>"
                 : "<div class=\"ayu-empty\">No local Ollama models were reported yet.</div>");
 
@@ -2052,7 +2166,10 @@
             downloadsMarkup = "<div class=\"ayu-note ayu-note-green\">AutoYou will switch to <strong>" + escapeHtml(getByPath(state.aiLibrary.pendingSelection, "model", "")) + "</strong> as soon as its download finishes.</div>" + downloadsMarkup;
         }
 
-        return providerNote + runtimeMarkup + "<div class=\"ayu-soft-divider\"></div><h3 style=\"margin:0;font-size:15px;\">Local model library</h3>" + localMarkup + "<div class=\"ayu-inline-actions\">" + button("Refresh local library", "ai-refresh-local", "secondary", "refresh") + "</div><div class=\"ayu-soft-divider\"></div><h3 style=\"margin:0;font-size:15px;\">Model catalog</h3><div class=\"ayu-grid-2\">" + field("Search query", input("agentWorkbench.catalog_query", { placeholder: "llama, qwen, mistral...", extraAttrs: "data-virtual-bind=\"aiLibrary.query\" value=\"" + valueAttr(state.aiLibrary.query) + "\"" })) + field("Source", "<select class=\"ayu-select\" data-action=\"ai-source\">" + sourceOptions.map(function (option) {
+        var substitutedNote = getByPath(state.aiLibrary, "local.model_substituted", false)
+            ? "<p class=\"ayu-hint\">Chosen automatically from the models on this computer.</p>"
+            : "";
+        return providerNote + runtimeMarkup + substitutedNote + "<div class=\"ayu-soft-divider\"></div><h3 style=\"margin:0;font-size:15px;\">Local model library</h3>" + localMarkup + "<div class=\"ayu-inline-actions\">" + button("Refresh local library", "ai-refresh-local", "secondary", "refresh") + "</div><div class=\"ayu-soft-divider\"></div><h3 style=\"margin:0;font-size:15px;\">Model catalog</h3><div class=\"ayu-grid-2\">" + field("Search query", input("agentWorkbench.catalog_query", { placeholder: "llama, qwen, mistral...", extraAttrs: "data-virtual-bind=\"aiLibrary.query\" value=\"" + valueAttr(state.aiLibrary.query) + "\"" })) + field("Source", "<select class=\"ayu-select\" data-action=\"ai-source\">" + sourceOptions.map(function (option) {
             return "<option value=\"" + escapeHtml(option.value) + "\"" + (state.aiLibrary.source === option.value ? " selected" : "") + ">" + escapeHtml(option.label) + "</option>";
         }).join("") + "</select>") + "</div><div class=\"ayu-inline-actions\">" + button("Search catalog", "ai-search-catalog", "primary", "search") + "</div>" + renderAiCatalogMarkup() + "<div class=\"ayu-soft-divider\"></div><h3 style=\"margin:0;font-size:15px;\">Download jobs</h3>" + downloadsMarkup;
     }
@@ -3952,6 +4069,7 @@
                 safeRequestJson("/api/ai/pi/status"),
                 safeRequestJson("/api/ai/custom/status")
             ]);
+            refreshLocalAi();
             state.aiLibrary.behavior = results[0];
             syncModelBehaviorFormFromResponse(results[0]);
             state.aiLibrary.local = results[1];
@@ -8142,7 +8260,7 @@
         var next = complete
             ? panel("Quick actions", "Open a conversation or see which devices are connected.", "<div class=\"ayu-inline-actions\">" + button("Open chat", "nav:chat", "primary", "msg") + button("Live View", "nav:live", "secondary", "eye") + button("Revisit setup", "nav:setup", "ghost", "bolt") + "</div>")
             : "<div class=\"ayu-start-banner\"><span class=\"ayu-start-icon\">" + icon("bolt") + "</span><div><strong>Complete server setup</strong><p>Choose your uses, local AI, permissions, and a private connection in one guided flow.</p></div>" + button("Set up AutoYou", "nav:setup", "primary", "arrowRight") + "</div>";
-        return "<div class=\"ayu-screen ayu-overview\">" + identity + next + cards + "<div class=\"ayu-grid-2\">" + panel("Service controls", "Start, stop, or restart your local services.", renderOverviewQuickControls()) + panel("Find the right setting", "Each page has one job.", "<div class=\"ayu-destination-list\">" + [
+        return "<div class=\"ayu-screen ayu-overview\">" + identity + renderLocalAiCard("overview") + next + cards + "<div class=\"ayu-grid-2\">" + panel("Service controls", "Start, stop, or restart your local services.", renderOverviewQuickControls()) + panel("Find the right setting", "Each page has one job.", "<div class=\"ayu-destination-list\">" + [
             ["permissions", "Permissions", "Microphone, webcam, screen, recording and memory", "shield"],
             ["connectivity", "Connectivity", "This computer, home network and remote access", "wifi"],
             ["video", "Video & Calls", "Playback, sharing sources and recording folders", "video"],
@@ -8602,6 +8720,11 @@
             status = "<strong>Downloading " + escapeHtml(name) + ".</strong><p>" + escapeHtml(job.message || job.status || "Download in progress") + " You can continue setup while this finishes. AutoYou will select the model when it is ready.</p>" + renderProgressTrack(Number(job.progress_percent) || 0);
         } else {
             status = "<strong>" + escapeHtml(name ? name + " is not installed on this computer." : "No local model is installed or selected.") + "</strong><p>" + (name ? "Install this model, choose an installed model above, or finish the other setup choices first. Model files can require several GB of download and disk space." : "Open the model library to choose and download a model, then return to this step.") + "</p>" + (name ? button("Install model & continue", "setup-install-local-model", "primary", "download", "sm") : "");
+        }
+        var localAiCard = renderLocalAiCard("ai");
+        if (localAiCard && getByPath(localAiStatus(), "state", "") !== "ready") {
+            // Nothing installed yet: one consent sets it all up; the choices below can wait.
+            return localAiCard + "<div class=\"ayu-inline-actions\">" + button("Set up the rest first", "setup-model-later", "ghost", "arrowRight", "sm") + "</div>";
         }
         return field("Local model", select("aiProvider.ollama_model", options), "Continue uses this selection. Models that need downloading are marked above.")
             + "<div id=\"ayu-setup-model-status\" class=\"ayu-note ayu-note-" + (matches.length === 1 && !state.setup.modelCheckError ? "green" : "amber") + "\" role=\"status\" tabindex=\"-1\">" + status + (matches.length !== 1 ? "<div class=\"ayu-inline-actions\">" + button("Set up the rest first", "setup-model-later", "ghost", "arrowRight", "sm") + "</div>" : "") + "</div>"
@@ -12707,6 +12830,27 @@
             setNotice("success", "Model behavior updated.");
             return;
         }
+        if (action === "local-ai-setup") {
+            state.localAi.status = await postJson("/api/local-ai/setup", { consent: true });
+            scheduleLocalAiPoll();
+            renderApp();
+            return;
+        }
+        if (action === "local-ai-cancel") {
+            state.localAi.status = await postJson("/api/local-ai/setup/cancel", {});
+            scheduleLocalAiPoll();
+            renderApp();
+            return;
+        }
+        if (action === "local-ai-dismiss") {
+            state.localAi.status = await postJson("/api/local-ai/prompt/dismiss", {});
+            renderApp();
+            return;
+        }
+        if (action === "local-ai-refresh") {
+            await refreshLocalAi();
+            return;
+        }
         if (action === "ai-refresh" || action === "ai-refresh-local") {
             await ensureAiData(true);
             setNotice("success", "AI data refreshed.");
@@ -14528,6 +14672,7 @@
             return;
         }
         applyHashRoute();
+        refreshLocalAi();
         if (state.screen === "ai") {
             ensureAiData(false);
         }

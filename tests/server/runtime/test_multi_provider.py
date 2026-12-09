@@ -307,27 +307,45 @@ def test_configure_ollama_model_uses_thinking_level_for_gpt_oss(monkeypatch):
     assert os.environ["AUTOYOU_ACTIVE_OLLAMA_PARAMETER_SIZE"] == "116.8B"
 
 
-def test_configure_ollama_model_does_not_fallback_for_explicit_missing_model(monkeypatch):
+def test_configure_ollama_model_uses_an_installed_model_when_the_explicit_one_is_missing(monkeypatch):
+    """A chosen model that is gone is replaced by an installed one, without an error or a question."""
     from autoyou_agents import model_config
+    from shared import ollama_model_resolver
 
+    ollama_model_resolver.reset_for_tests()
     monkeypatch.setenv("OLLAMA_MODEL", "ministral-3:8b")
     monkeypatch.setenv("AUTOYOU_OLLAMA_MODEL_EXPLICIT", "1")
+    created = []
 
     class DummyOllamaService:
+        client = None
+
         def is_available(self):
             return True
 
+        def get_available_models(self):
+            return [
+                {"model": "synthetic-chat:4b", "modified_at": "2026-02-01T00:00:00Z"},
+                {"model": "ministral-3:14b", "modified_at": "2026-01-01T00:00:00Z"},
+            ]
+
         def list_models(self):
-            return ["ministral-3:14b"]
+            return ["synthetic-chat:4b", "ministral-3:14b"]
 
-        def get_latest_model(self):
-            return "ministral-3:14b"
+    class FakeLiteLlm:
+        def __init__(self, model, api_base, **kwargs):
+            created.append(model)
 
-        def get_default_model(self):
-            return "ministral-3:14b"
+    with patch.object(model_config, "LiteLlm", FakeLiteLlm):
+        with patch.object(model_config, "get_litellm_behavior_kwargs", return_value={}):
+            with patch.object(model_config, "resolve_ollama_num_ctx", return_value=(8192, "test")):
+                model_config._configure_ollama_model(DummyOllamaService())
 
-    with pytest.raises(RuntimeError, match="not installed"):
-        model_config._configure_ollama_model(DummyOllamaService())
+    # Another tag of the same model comes first, then the newest install.
+    assert created == ["ollama_chat/ministral-3:14b"]
+    assert os.environ["OLLAMA_MODEL"] == "ministral-3:8b"
+    assert ollama_model_resolver.effective_ollama_model() == "ministral-3:14b"
+    ollama_model_resolver.reset_for_tests()
 
 def test_configure_openclaw_model_default_env(monkeypatch):
     """Default env: port 18789, no token, model openclaw/default."""

@@ -288,6 +288,13 @@ def find_bundled_ollama_executable(anchor: str | Path) -> Optional[Path]:
         if candidate.exists():
             return candidate.resolve()
 
+    # Ollama's per-user installer (also what AutoYou's local AI setup runs).
+    local_app_data = os.getenv("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        candidate = Path(local_app_data) / "Programs" / "Ollama" / "ollama.exe"
+        if candidate.is_file():
+            return candidate.resolve()
+
     return None
 
 

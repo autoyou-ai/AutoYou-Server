@@ -2143,6 +2143,10 @@ def register_routes(
                         cfg['ollama']['model'] = model
                         # Update environment variable for immediate effect
                         server.os.environ['OLLAMA_MODEL'] = model
+                        # ... and the model in use: this one if installed, else an installed one.
+                        from shared.ollama_model_resolver import republish_from_cache
+
+                        republish_from_cache(model)
 
                 # ── Active provider selection ─────────────────────────────────────
                 _valid_providers = {"ollama", "ollama_gateway", "odysseus", "openclaw", "hermes", "litellm", "google", "apple_intelligence"}

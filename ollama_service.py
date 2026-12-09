@@ -150,12 +150,20 @@ class OllamaService:
         return None
 
     def get_default_model(self) -> Optional[str]:
-        """Get the default model name."""
-        # First try to get the configured default model if it exists
-        if self.get_model_by_name(self.default_model):
-            return self.default_model
-        # Otherwise return the first available model
-        return self.get_first_available_model()
+        """The model in use: the configured one when installed, else an installed one.
+
+        Chosen by ``shared.ollama_model_resolver``, as everywhere else.
+        """
+        from shared.ollama_model_resolver import resolve_ollama_model
+
+        if not self._check_ollama_availability():
+            return None
+        resolution = resolve_ollama_model(
+            configured=self.default_model,
+            api_base=self.api_base,
+            installed=self.get_available_models(),
+        )
+        return resolution.effective or None
 
     def is_available(self) -> bool:
         """Check if Ollama service is available."""

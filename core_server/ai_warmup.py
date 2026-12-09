@@ -79,8 +79,32 @@ def build_agent_tree(host: str, port: int, *, timeout: float = 300.0) -> Dict[st
         return {"ok": False, "error": str(exc), "seconds": round(time.monotonic() - started, 1)}
 
 
+def _installed_substitute(api_base: str, model: str) -> str:
+    """An installed model to load instead of ``model``, which Ollama does not have."""
+    try:
+        from shared.ollama_model_resolver import resolve_ollama_model
+
+        choice = resolve_ollama_model(configured=model, api_base=api_base, max_age=0.0, publish=False).effective
+    except Exception:
+        return ""
+    return choice if choice and choice != model else ""
+
+
 def load_ollama_model(api_base: str, model: str, *, num_ctx: Optional[int] = None, timeout: float = 600.0) -> Dict[str, Any]:
-    """Load a model into Ollama's memory: a generate call without a prompt only loads it."""
+    """Load a model into Ollama's memory: a generate call without a prompt only loads it.
+
+    The caller passes the model the agent uses (``effective_ollama_model``).
+    Should Ollama still not have it, an installed model is loaded instead.
+    """
+    report = _load_ollama_model(api_base, model, num_ctx=num_ctx, timeout=timeout)
+    if report.get("status") == 404 or "404" in str(report.get("error") or ""):
+        substitute = _installed_substitute(api_base, model)
+        if substitute:
+            report = {**_load_ollama_model(api_base, substitute, num_ctx=num_ctx, timeout=timeout), "name": substitute}
+    return report
+
+
+def _load_ollama_model(api_base: str, model: str, *, num_ctx: Optional[int] = None, timeout: float = 600.0) -> Dict[str, Any]:
     started = time.monotonic()
     payload: Dict[str, Any] = {"model": model}
     if num_ctx:
@@ -163,9 +187,10 @@ async def warm_ai_runtime(
     results = await asyncio.gather(*jobs)
     report: Dict[str, Any] = {"agent_tree": results[0]}
     if len(results) > 1:
-        report["model"] = {**results[1], "name": ollama_model, "num_ctx": num_ctx}
+        loaded_model = str(results[1].get("name") or ollama_model)
+        report["model"] = {**results[1], "name": loaded_model, "num_ctx": num_ctx}
         if results[1].get("ok") and context_sizing_mode() == "auto":
-            placement = await asyncio.to_thread(limit_context_if_spilled, ollama_api_base, ollama_model, num_ctx)
+            placement = await asyncio.to_thread(limit_context_if_spilled, ollama_api_base, loaded_model, num_ctx)
             if placement is not None:
                 report["model"]["placement"] = placement
     if log is not None:

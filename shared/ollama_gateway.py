@@ -21,6 +21,7 @@ import asyncio
 import logging
 import os
 import ssl as _ssl
+import time
 from collections import defaultdict
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -43,7 +44,9 @@ except ImportError:
 logger = logging.getLogger(__name__)
 _DEFAULT_BASE = "http://127.0.0.1:11434"
 _DEFAULT_MODEL = "llama3.2"
-_MODEL_CACHE: Dict[str, str] = {}
+_MODEL_CACHE: Dict[str, tuple] = {}
+# Models come and go (a download finishes, one is deleted); look again after this.
+_MODEL_CACHE_SECONDS = 15.0
 
 
 class OllamaGatewayError(RuntimeError):
@@ -250,14 +253,20 @@ def resolve_ollama_gateway_options(
 
 
 async def get_ollama_model(ollama_api: str, configured_model: str = "") -> str:
-    """Return the explicit model or the first model advertised by Ollama."""
+    """The model to call: the configured one when installed, else an installed one.
+
+    The choice is ``shared.ollama_model_resolver``'s, the same one the agent,
+    the warm-up and the status pages make. Discovery is cached per endpoint
+    until ``reset_ollama_model_cache``.
+    """
+    from shared.ollama_model_resolver import choose_ollama_model, effective_ollama_model
+
     configured = str(configured_model or "").strip()
-    if configured:
-        return configured
     base = _base_url(ollama_api)
-    cached = _MODEL_CACHE.get(base)
-    if cached:
-        return cached
+    cache_key = f"{base}\n{configured.casefold()}"
+    cached = _MODEL_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached[0] < _MODEL_CACHE_SECONDS:
+        return cached[1]
     try:
         async with aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(ssl=_SSL_CTX),
@@ -266,20 +275,22 @@ async def get_ollama_model(ollama_api: str, configured_model: str = "") -> str:
             async with session.get(f"{base}/api/tags") as response:
                 if response.status == 200:
                     payload = await response.json()
-                    models = payload.get("models") or []
-                    name = str((models[0] or {}).get("name") or "").strip() if models else ""
+                    models = payload.get("models") if isinstance(payload, dict) else None
+                    name = choose_ollama_model(configured, models if isinstance(models, list) else [])
                     if name:
-                        _MODEL_CACHE[base] = name
+                        _MODEL_CACHE[cache_key] = (time.monotonic(), name)
                         return name
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+    except Exception as exc:  # discovery is advisory; the call itself reports a real failure
         logger.debug("Ollama model discovery failed: %s", exc)
-    return _DEFAULT_MODEL
+    return effective_ollama_model(configured or None) if configured else (effective_ollama_model() or _DEFAULT_MODEL)
 
 
 def reset_ollama_model_cache(ollama_api: str = "") -> None:
     """Forget one endpoint's discovery result, or every result when omitted."""
     if str(ollama_api or "").strip():
-        _MODEL_CACHE.pop(_base_url(ollama_api), None)
+        base = _base_url(ollama_api)
+        for key in [key for key in _MODEL_CACHE if key == base or key.startswith(base + "\n")]:
+            _MODEL_CACHE.pop(key, None)
     else:
         _MODEL_CACHE.clear()
 

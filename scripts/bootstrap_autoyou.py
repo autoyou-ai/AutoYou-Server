@@ -2209,7 +2209,11 @@ def ollama_installed_models() -> Optional[List[str]]:
 
 
 def ensure_default_ollama_model(ollama: Optional[str], pull: bool) -> None:
-    """Say how to get the default model when it is missing, or download it when asked to."""
+    """Download the default model when asked to; otherwise say how only if no model is installed.
+
+    With any chat model installed AutoYou uses it in place of a missing default
+    (shared.ollama_model_resolver), so there is nothing to recommend.
+    """
     model = str(os.environ.get("OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL).strip()
     installed = ollama_installed_models()
     if installed is None or not model:
@@ -2225,10 +2229,13 @@ def ensure_default_ollama_model(ollama: Optional[str], pull: bool) -> None:
         except BootstrapError as exc:
             warn(f"Could not download {model}: {exc}")
         return
-    meanwhile = " AutoYou uses another installed model meanwhile." if installed else ""
+    chat_models = [name for name in installed if name and "embed" not in name.lower()]
+    if chat_models:
+        info(f"Using installed Ollama model {chat_models[0]} (the default {model} is not installed).")
+        return
     info(
-        f"The default Ollama model {model} is not installed. Download it with 'ollama pull {model}', "
-        f"or run bootstrap with --pull-default-model.{meanwhile}"
+        f"Ollama has no model yet. The admin page offers to download {model}; or run "
+        f"'ollama pull {model}', or bootstrap with --pull-default-model."
     )
 
 

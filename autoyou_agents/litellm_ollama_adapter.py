@@ -347,9 +347,12 @@ def is_ollama_chat_model(model: Any) -> bool:
     configured = str(os.getenv("OLLAMA_MODEL") or "").strip()
     if not configured:
         return False
-    configured_without_provider = re.sub(r"^(?:ollama_chat|ollama)/", "", configured)
+    from shared.ollama_model_resolver import effective_ollama_model
+
     model_without_provider = re.sub(r"^(?:ollama_chat|ollama)/", "", model_name)
-    return bool(configured_without_provider and model_without_provider == configured_without_provider)
+    # The configured model, or the installed one used in its place.
+    names = {re.sub(r"^(?:ollama_chat|ollama)/", "", configured), effective_ollama_model(configured)}
+    return bool(model_without_provider and model_without_provider in {name for name in names if name})
 
 def _normalize_tool_name(name: Any) -> Any:
     if not isinstance(name, str):
