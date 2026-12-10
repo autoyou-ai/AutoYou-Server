@@ -47,9 +47,10 @@ import os
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 __debug_provenance_p__ = "AUTOYOU-PROVENANCE-P-submit-59ee9ef9f3ab623939d82530"
 
@@ -125,10 +126,18 @@ class AgentSecurityProfileStore:
         Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        # ``with sqlite3.connect(...)`` only ends the transaction and leaves the
+        # file open until garbage collection. The agent-website gate builds a
+        # store on every request, so a busy server ran out of file descriptors.
         conn = sqlite3.connect(self._db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:

@@ -855,7 +855,9 @@ async def api_serve_media(attachment_id: int, request: Request) -> Any:
 
     def _lookup_and_prepare():
         import sqlite3 as _sqlite3
-        with _sqlite3.connect(notes_tool._db_path) as conn:
+        from contextlib import closing
+        # Close the read connection: a bare ``with connect()`` leaves it open per request.
+        with closing(_sqlite3.connect(notes_tool._db_path)) as conn:
             conn.row_factory = _sqlite3.Row
             row = conn.execute(
                 "SELECT filename, mimetype, path, size_bytes FROM media_attachments WHERE id = ?",

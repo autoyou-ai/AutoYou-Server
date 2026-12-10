@@ -175,3 +175,33 @@ def test_reassign_agent_overwrites_profile(store):
     assert store.get_agent_profile_id("profile_agent") == b["profile_id"]
     assert store.verify_for_agent("profile_agent", _code_for(b)) is True
     assert store.verify_for_agent("profile_agent", _code_for(a)) is False
+
+
+def test_every_store_call_closes_its_database(tmp_path, monkeypatch):
+    # The agent-website gate builds a store per request; connections left for
+    # the garbage collector exhausted the server's file descriptors.
+    import sqlite3
+
+    import shared.agent_security_profiles as profiles
+
+    opened = []
+    real_connect = sqlite3.connect
+
+    def tracking_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(profiles.sqlite3, "connect", tracking_connect)
+    store = AgentSecurityProfileStore(tmp_path / "agent_security.db", password="hunter2")
+    enrol = store.create_profile("Persona 2FA")
+    store.verify(enrol["profile_id"], _code_for(enrol))
+    store.assign_agent("profile_agent", enrol["profile_id"])
+    assert store.agent_requires_2fa("profile_agent")
+    assert store.verify_for_agent("profile_agent", _code_for(enrol))
+    store.list_profiles()
+
+    assert opened
+    for conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
