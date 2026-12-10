@@ -1,0 +1,386 @@
+"""Owner-only App Builder controls and a sandboxed imported-app gateway."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import re
+import shlex
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from pathlib import Path
+from urllib.parse import quote, urljoin, urlsplit
+
+import aiohttp
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+
+from autoyou_agents.app_builder_agent.builds import AppBuilds
+from autoyou_agents.app_builder_agent.source import BuildError, REMOTE_UPLOAD_CHUNK_BYTES, UPLOAD_CHUNK_BYTES
+from autoyou_agents.shared_tools.scheduler_mission_control import _describe_chat_auth_state, create_agent_chat_app
+from autoyou_agents.website_agent.imported_app import imported_app_page
+from shared.remote_access_policy import REMOTE_BROWSER_HEADER, request_can_build_apps
+
+
+AGENT = "app_builder_agent"
+BASE = f"/agent/{AGENT}/"
+FRONTEND = Path(__file__).resolve().parents[1] / "frontend"
+NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
+LAUNCH_HEADERS = {
+    **NO_STORE,
+    "Content-Security-Policy": ("default-src 'none'; style-src 'self'; script-src 'self' 'unsafe-inline'; "
+                                "frame-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"),
+}
+PREVIEW_HEADERS = {
+    **NO_STORE,
+    "Content-Security-Policy": ("sandbox allow-scripts allow-forms allow-downloads; default-src 'none'; "
+                                "script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; "
+                                "img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; "
+                                "connect-src 'self'; form-action 'self'; frame-ancestors 'self'; base-uri 'self'"),
+    "Access-Control-Allow-Origin": "*",
+}
+MAX_PREVIEW_BYTES = 24 * 1024 * 1024
+MAX_APP_REQUEST_BYTES = 2 * 1024 * 1024
+MAX_SOCKET_MESSAGE_BYTES = 2 * 1024 * 1024
+SAFE_REQUEST_HEADERS = {"accept", "accept-language", "content-type", "if-none-match", "if-modified-since", "last-event-id", "range"}
+SAFE_RESPONSE_HEADERS = {"content-type", "content-range", "accept-ranges", "etag", "last-modified"}
+
+
+def _authorize(request: Request) -> None:
+    if not request_can_build_apps(request) or request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(403, "Open App Builder on this computer or from an owner device with admin access.")
+    if not _describe_chat_auth_state(request, AGENT).get("authenticated"):
+        raise HTTPException(401, "Unlock App Builder to continue.")
+
+
+async def _body(request: Request, limit: int) -> bytes:
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > limit:
+            raise HTTPException(413, "The request exceeds the size limit.")
+        data.extend(chunk)
+    return bytes(data)
+
+
+async def _json(request: Request, *, allow_empty: bool = False) -> dict:
+    data = await _body(request, 8192)
+    if allow_empty and not data:
+        return {}
+    try:
+        value = json.loads(data)
+        if not isinstance(value, dict):
+            raise ValueError
+        return value
+    except (ValueError, UnicodeError) as exc:
+        raise HTTPException(400, "Send a JSON object.") from exc
+
+
+def _api(data, status: int = 200) -> JSONResponse:
+    return JSONResponse(data, status_code=status, headers=NO_STORE)
+
+
+def _target_path(path: str) -> str:
+    if "\\" in path or any(part in {".", ".."} for part in path.split("/")):
+        raise HTTPException(400, "Invalid app path.")
+    return "/" + quote(path.lstrip("/"), safe="/!$&'()*+,;=:@")
+
+
+def _preview_location(prefix: str, original_path: str, location: str, upstream_host: str) -> str:
+    target = urlsplit(urljoin(f"http://upstream.invalid{original_path}", location))
+    if target.hostname not in {"upstream.invalid", "127.0.0.1", "localhost", "0.0.0.0", upstream_host}:
+        raise HTTPException(502, "This project redirected outside its isolated website.")
+    tail = _target_path(target.path)
+    return prefix.rstrip("/") + tail + (f"?{target.query}" if target.query else "") + (f"#{target.fragment}" if target.fragment else "")
+
+
+def _preview_html(source: str, prefix: str, path: str) -> str:
+    # Keep absolute links and common JavaScript requests inside this app. A
+    # real browser sandbox supplies the origin boundary, independent of rewriting.
+    attr = re.compile(r'''(\b(?:src|href|action|poster)\s*=\s*)(["'])(/(?!/)[^"']*)\2''', re.I)
+    source = attr.sub(lambda match: f"{match[1]}{match[2]}{prefix.rstrip('/')}{match[3]}{match[2]}", source)
+    shim = """<script>(function(){
+const base=PREFIX;
+const inside=(url)=>typeof url==='string' && url.startsWith('/') && !url.startsWith('//') && !url.startsWith(base)
+    ? base.slice(0,-1)+url : url;
+const fetchOriginal=window.fetch;
+window.fetch=(url,options)=>fetchOriginal.call(window,inside(url),options);
+const open=XMLHttpRequest.prototype.open;
+XMLHttpRequest.prototype.open=function(method,url,...args){return open.call(this,method,inside(url),...args);};
+for(const key of ['pushState','replaceState']){
+  const original=history[key];
+  history[key]=function(state,title,url){return original.call(this,state,title,inside(url));};
+}
+for(const key of ['WebSocket','EventSource']){
+  const original=window[key];
+  if(!original) continue;
+  window[key]=new Proxy(original,{construct(target,args,newTarget){
+    if(args.length){
+      const url=new URL(args[0],document.baseURI);
+      const origin=new URL(location.href);
+      const protocol=origin.protocol==='https:'?'wss:':'ws:';
+      if(url.host===origin.host && (url.protocol===origin.protocol || (key==='WebSocket' && url.protocol===protocol))){
+        url.pathname=inside(url.pathname);
+        args[0]=url.href;
+      }
+    }
+    return Reflect.construct(target,args,newTarget);
+  }});
+}
+})();</script>""".replace("PREFIX", json.dumps(prefix))
+    directory = path.rpartition("/")[0] + "/"
+    shim = f'<base href="{html.escape(prefix.rstrip("/") + directory, quote=True)}">' + shim
+    head = re.search(r"<head(?:\s[^>]*)?>", source[:16384], re.I)
+    return source[:head.end()] + shim + source[head.end():] if head else shim + source
+
+
+async def _reject_socket_redirect(_session, _context, _params) -> None:
+    raise aiohttp.ClientConnectionError("App WebSocket endpoints cannot redirect")
+
+
+async def _relay_socket(websocket: WebSocket, upstream: aiohttp.ClientWebSocketResponse) -> None:
+    await websocket.accept(subprotocol=upstream.protocol)
+
+    async def send_to_app() -> int | None:
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                return None
+            text = message.get("text")
+            data = message.get("bytes")
+            if text is not None:
+                if len(text.encode("utf-8")) > MAX_SOCKET_MESSAGE_BYTES:
+                    return 1009
+                await upstream.send_str(text)
+            elif data is not None:
+                if len(data) > MAX_SOCKET_MESSAGE_BYTES:
+                    return 1009
+                await upstream.send_bytes(data)
+
+    async def receive_from_app() -> int:
+        async for message in upstream:
+            if message.type == aiohttp.WSMsgType.TEXT:
+                await websocket.send_text(message.data)
+            elif message.type == aiohttp.WSMsgType.BINARY:
+                await websocket.send_bytes(message.data)
+            elif message.type == aiohttp.WSMsgType.ERROR:
+                break
+        code = upstream.close_code
+        if code in {1000, 1001, 1002, 1003, 1007, 1008, 1009, 1011, 1012, 1013, 1014} or (code and 3000 <= code < 5000):
+            return code
+        return 1011
+
+    tasks = [asyncio.create_task(send_to_app()), asyncio.create_task(receive_from_app())]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        codes = [task.result() for task in done]
+        if None not in codes:
+            with suppress(OSError, RuntimeError, WebSocketDisconnect):
+                await websocket.close(code=max(codes))
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def create_app(builder: AppBuilds | None = None) -> FastAPI:
+    builds = builder or AppBuilds()
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        builds.resume()
+        yield
+
+    # Preview routes use a scoped capability instead of AutoYou cookies. Keep
+    # the normal website CSRF and OTP middleware on all management routes.
+    outer = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+    @outer.websocket("/runtime/{job_id}/{token}/{path:path}")
+    async def runtime_socket(websocket: WebSocket, job_id: str, token: str, path: str):
+        try:
+            if not request_can_build_apps(websocket):
+                raise KeyError(job_id)
+            port, fingerprint, host = builds.preview_target(job_id, token)
+            target = f"wss://{host}:{port}{_target_path(path)}"
+        except (KeyError, HTTPException):
+            await websocket.close(code=1008, reason="App preview is unavailable")
+            return
+        if websocket.url.query:
+            target += "?" + websocket.url.query
+        trace = aiohttp.TraceConfig()
+        trace.on_request_redirect.append(_reject_socket_redirect)
+        try:
+            async with aiohttp.ClientSession(trust_env=False, cookie_jar=builds.preview_cookies(token),
+                                             trace_configs=[trace], timeout=aiohttp.ClientTimeout(connect=5)) as session:
+                async with session.ws_connect(
+                    target, protocols=websocket.scope.get("subprotocols", ()), heartbeat=20,
+                    max_msg_size=MAX_SOCKET_MESSAGE_BYTES, ssl=aiohttp.Fingerprint(fingerprint),
+                ) as upstream:
+                    await _relay_socket(websocket, upstream)
+        except WebSocketDisconnect:
+            return
+        except (aiohttp.ClientError, OSError, TimeoutError):
+            with suppress(OSError, RuntimeError, WebSocketDisconnect):
+                await websocket.close(code=1011, reason="App connection unavailable")
+
+    @outer.api_route("/runtime/{job_id}/{token}/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+    async def runtime(request: Request, job_id: str, token: str, path: str):
+        if not request_can_build_apps(request):
+            raise HTTPException(404, "App preview is unavailable.")
+        try:
+            port, fingerprint, host = builds.preview_target(job_id, token)
+        except KeyError as exc:
+            raise HTTPException(404, "This preview expired. Open the app from App Builder again.") from exc
+        prefix = f"{BASE}runtime/{job_id}/{token}/"
+        headers = {
+            **PREVIEW_HEADERS, "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Accept, Content-Type, If-None-Match, If-Modified-Since, Last-Event-ID, Range",
+        }
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=headers)
+        target_path = _target_path(path)
+        target = f"https://{host}:{port}{target_path}"
+        if request.url.query:
+            target += "?" + request.url.query
+        data = await _body(request, MAX_APP_REQUEST_BYTES)
+        forwarded = {key: value for key, value in request.headers.items() if key in SAFE_REQUEST_HEADERS}
+        wants_events = request.method == "GET" and "text/event-stream" in forwarded.get("accept", "").lower()
+        connection = AsyncExitStack()
+        streaming = False
+        try:
+            timeout = aiohttp.ClientTimeout(total=3600 if wants_events else 24, connect=3, sock_read=26)
+            session = await connection.enter_async_context(aiohttp.ClientSession(
+                trust_env=False, cookie_jar=builds.preview_cookies(token), timeout=timeout,
+            ))
+            reply = await connection.enter_async_context(session.request(
+                request.method, target, data=data or None, headers=forwarded,
+                allow_redirects=False, ssl=aiohttp.Fingerprint(fingerprint),
+            ))
+            headers.update({key: value for key, value in reply.headers.items() if key.lower() in SAFE_RESPONSE_HEADERS})
+            if 300 <= reply.status < 400 and reply.headers.get("Location"):
+                headers["Location"] = _preview_location(prefix, target_path, reply.headers["Location"], host)
+            if wants_events and reply.content_type == "text/event-stream" and reply.status == 200:
+                async def events():
+                    try:
+                        async for chunk in reply.content.iter_any():
+                            yield chunk
+                    except (aiohttp.ClientError, TimeoutError):
+                        return
+                    finally:
+                        await connection.aclose()
+
+                streaming = True
+                return StreamingResponse(events(), headers=headers)
+            content = bytearray()
+            async for chunk in reply.content.iter_chunked(128 * 1024):
+                if len(content) + len(chunk) > MAX_PREVIEW_BYTES:
+                    raise HTTPException(502, "The app response exceeds the preview size limit.")
+                content.extend(chunk)
+            if content and reply.content_type == "text/html":
+                content = _preview_html(content.decode("utf-8", errors="replace"), prefix, target_path).encode("utf-8")
+                headers = {key: value for key, value in headers.items() if key.lower() != "content-type"}
+                headers["Content-Type"] = "text/html; charset=utf-8"
+            if content and reply.content_type == "text/css":
+                css = content.decode("utf-8", errors="replace")
+                content = re.sub(r'''(url\(\s*['"]?)(/(?!/))''',
+                                 lambda match: match[1] + prefix, css, flags=re.I).encode("utf-8")
+            return Response(bytes(content), status_code=reply.status, headers=headers)
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise HTTPException(502, "The app is offline. Reopen it from App Builder to restore it.") from exc
+        finally:
+            if not streaming:
+                await connection.aclose()
+
+    def add_routes(app, _agent):
+        @app.exception_handler(BuildError)
+        async def build_error(_request, exc):
+            return _api({"detail": str(exc)}, 422)
+
+        @app.exception_handler(KeyError)
+        async def build_not_found(_request, _exc):
+            return _api({"detail": "Build not found."}, 404)
+
+        @app.get("/api/builds")
+        async def list_builds(request: Request):
+            _authorize(request)
+            return _api({"builds": builds.list()})
+
+        @app.post("/api/builds")
+        async def create_build(request: Request):
+            _authorize(request)
+            payload = await _json(request)
+            kind, value = payload.get("kind"), payload.get("source")
+            if not isinstance(kind, str) or not isinstance(value, str):
+                raise HTTPException(400, "Supply a project source.")
+            created = builds.create(kind, value.strip(), payload.get("size", 0), plan=payload.get("plan"))
+            if kind in {"upload", "archive"}:
+                created["upload_chunk_bytes"] = REMOTE_UPLOAD_CHUNK_BYTES if request.headers.get(REMOTE_BROWSER_HEADER) else UPLOAD_CHUNK_BYTES
+            return _api(created, 202)
+
+        @app.get("/api/builds/{job_id}")
+        async def one_build(request: Request, job_id: str):
+            _authorize(request)
+            return _api(builds.public(builds.read(job_id)))
+
+        @app.put("/api/builds/{job_id}/upload")
+        async def upload(request: Request, job_id: str, offset: int):
+            _authorize(request)
+            result = builds.upload(job_id, offset, await _body(request, UPLOAD_CHUNK_BYTES))
+            return _api(result, 409 if result.get("expected_offset") else 200)
+
+        @app.post("/api/builds/{job_id}/finish")
+        async def finish(request: Request, job_id: str):
+            _authorize(request)
+            return _api(builds.finish_upload(job_id), 202)
+
+        @app.post("/api/builds/{job_id}/restart")
+        async def restart(request: Request, job_id: str):
+            _authorize(request)
+            payload = await _json(request, allow_empty=True)
+            return _api(builds.restart(job_id, plan=payload.get("plan")), 202)
+
+        @app.get("/api/builds/{job_id}/verify")
+        async def verify(request: Request, job_id: str):
+            _authorize(request)
+            return _api({"ready": await builds.verify(job_id)})
+
+        @app.delete("/api/builds/{job_id}")
+        async def delete(request: Request, job_id: str):
+            _authorize(request)
+            await builds.remove(job_id)
+            return _api({"removed": True})
+
+        @app.post("/api/builds/{job_id}/invoke")
+        async def invoke(request: Request, job_id: str):
+            _authorize(request)
+            value = (await _json(request)).get("arguments", "")
+            if not isinstance(value, str) or len(value) > 1024 or "\x00" in value:
+                raise HTTPException(400, "Enter up to 1,024 characters of command arguments.")
+            try:
+                args = shlex.split(value)
+            except ValueError as exc:
+                raise HTTPException(400, "Close the quoted argument and try again.") from exc
+            return _api({"output": await builds.invoke(job_id, args)})
+
+        @app.get("/apps/{job_id}/")
+        async def open_app(request: Request, job_id: str):
+            try:
+                _authorize(request)
+            except HTTPException as exc:
+                if exc.status_code != 401:
+                    raise
+                return RedirectResponse(BASE, status_code=303, headers=NO_STORE)
+            job = builds.read(job_id)
+            if job["phase"] != "ready":
+                return RedirectResponse(f"{BASE}?build={job_id}", status_code=303, headers=NO_STORE)
+            if not await builds.verify(job_id):
+                builds.restart(job_id)
+                return RedirectResponse(f"{BASE}?build={job_id}", status_code=303, headers=NO_STORE)
+            preview = f"{BASE}runtime/{job_id}/{builds.grant(job)}/" if job.get("port") else ""
+            return HTMLResponse(imported_app_page(job, preview), headers=LAUNCH_HEADERS)
+
+    inner = create_agent_chat_app(AGENT, "App Builder", "Build an app from a project.", FRONTEND, add_routes)
+    outer.mount("/", inner)
+    return outer
+
+
+app = create_app()

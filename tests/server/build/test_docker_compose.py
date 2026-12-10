@@ -30,6 +30,27 @@ def test_docker_full_profile_includes_emotivoice_and_persists_its_models():
     assert "vendor/emotivoice/LICENSE" in dockerfile
     assert "vendor/emotivoice/frontend.py" in dockerfile
     assert "autoyou-data:/home/autoyou/.local/share/AutoYou" in compose["services"]["autoyou"]["volumes"]
+    assert "mkdir -p /home/autoyou/.local/share/AutoYou" in dockerfile
+    assert "chown -R autoyou:autoyou /home/autoyou /app" in dockerfile
+
+
+def test_app_builder_overlay_has_a_private_preview_network_and_explicit_engine_socket():
+    base = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    overlay = yaml.safe_load((REPO_ROOT / "docker-compose.app-builder.yml").read_text(encoding="utf-8"))
+    assert len(overlay["services"]) == 1
+    server = overlay["services"]["autoyou"]
+    assert "OLLAMA_API_BASE" not in server["environment"]
+    assert "group_add" not in base["services"]["autoyou"]
+    assert all(isinstance(volume, str) for volume in base["services"]["autoyou"]["volumes"])
+    socket = server["volumes"][0]
+    assert socket["source"].startswith("${AUTOYOU_APP_BUILDER_ENGINE_SOCKET:?")
+    assert socket["target"] == server["environment"]["AUTOYOU_APP_BUILDER_DOCKER_SOCKET"]
+    assert socket["bind"]["create_host_path"] is False
+    network = overlay["networks"]["app-builder-preview"]
+    assert network["internal"] is True
+    assert network["driver_opts"]["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated"
+    assert network["name"] == server["environment"]["AUTOYOU_APP_BUILDER_PREVIEW_NETWORK"]
+    assert "ports" not in server
 
 
 def test_dockerignore_excludes_live_operator_runtime_directories():
@@ -39,6 +60,7 @@ def test_dockerignore_excludes_live_operator_runtime_directories():
         if line.strip() and not line.strip().startswith("#")
     }
     required_exclusions = {
+        "app_builder/",
         ".adk/",
         "admin_profile/",
         "assistant_mode/",

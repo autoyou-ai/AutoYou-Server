@@ -1,0 +1,522 @@
+"""Persist submitted projects and publish only verified builds."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import secrets
+import shutil
+import threading
+import time
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from itertools import islice
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import aiohttp
+from filelock import FileLock, Timeout
+from yarl import URL
+
+from autoyou_agents.agent_builder_agent.imported_app import scaffold_imported_app
+from autoyou_agents.website_agent.imported_app import imported_app_frontend
+from shared.platform_runtime import get_mutable_data_dir, get_user_data_dir
+from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
+
+from .plan import MAX_MODEL_CALLS, BuildPlan, InvalidModelPlan, detect_plan, suggested_plan
+from .runner import (LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, DockerRunner, RuntimeUnavailable,
+                     relay_name, verify_http)
+from .source import (MAX_SOURCE_BYTES, BuildError, copy_folder, download_archive, extract_archive, project_root,
+                     project_url, unpack_browser_folder)
+
+LOGGER = logging.getLogger(__name__)
+MAX_JOBS = 20
+MAX_PENDING = 4
+MAX_UPLOAD_BYTES = MAX_SOURCE_BYTES + 4 * 1024 * 1024 + 4
+PUBLIC_FIELDS = {"id", "title", "kind", "phase", "message", "updated", "created", "model_calls", "size", "uploaded"}
+ACTIVE_PHASES = {"queued", "importing", "planning", "preparing", "installing", "building", "verifying", "repairing"}
+
+
+class AppCookieJar(aiohttp.CookieJar):
+    """Keep an app's HTTP session inside its scoped preview."""
+
+    def __init__(self, host: str):
+        super().__init__(unsafe=host == LOOPBACK)
+        self._app_host = host
+
+    def update_cookies(self, cookies, response_url=URL()):
+        if not cookies or response_url.raw_host != self._app_host:
+            return
+        items = cookies.items() if hasattr(cookies, "items") else cookies
+        bounded = [(name, value) for name, value in islice(items, 32) if len(name) + len(str(value)) <= 4096]
+        if len(self) + len(bounded) > 32:
+            self.clear()
+        super().update_cookies(bounded, response_url)
+
+
+@dataclass
+class PreviewGrant:
+    job_id: str
+    expires_at: float
+    revision: float
+    host: str
+    cookies: AppCookieJar | None = None
+
+
+def builds_root() -> Path:
+    if os.getenv(PREVIEW_NETWORK_ENV, "").strip():
+        # Source and compiled Compose images mount the per-user state directory.
+        return get_user_data_dir() / "app_builder"
+    return get_mutable_data_dir(anchor=Path(__file__).resolve().parents[2]) / "app_builder"
+
+
+def load_records(root: Path) -> list[dict]:
+    jobs = []
+    for path in root.glob("*/job.json"):
+        if not re.fullmatch(r"[0-9a-f]{24}", path.parent.name):
+            continue
+        with suppress(OSError, SecureStorageError):
+            value = load_secure_json(path)
+            if (isinstance(value, dict) and value.get("id") == path.parent.name
+                    and isinstance(value.get("created"), (int, float)) and "phase" in value):
+                jobs.append(value)
+    return sorted(jobs, key=lambda entry: entry["created"], reverse=True)
+
+
+def _ready_agents():
+    return (job["agent"] for job in load_records(builds_root())
+            if job.get("phase") == "ready" and job.get("agent"))
+
+
+def catalog_entries() -> list[dict]:
+    return [imported_app_frontend(agent) for agent in _ready_agents()]
+
+
+def ready_agent(name: str) -> dict[str, str] | None:
+    return next((agent for agent in _ready_agents() if agent["agent_name"] == name), None)
+
+
+def _preview_host(job: dict) -> str | None:
+    host = job.get("relay_host", LOOPBACK)
+    if host == LOOPBACK or (host == relay_name(job["id"]) and job.get("port") == RELAY_PORT):
+        return host
+    return None
+
+
+def _safe_diagnostic(value: Any) -> str:
+    text = str(value)[-2200:]
+    # Never echo credentials from package URLs or token-like environment values.
+    text = re.sub(r"https?://[^\s]+", lambda match: _url_without_secrets(match[0]), text)
+    text = re.sub(r"(?i)([\w.-]*(?:secret|token|password|api_key)[\w.-]*\s*[:=]\s*)[^\s,;]+", r"\1[redacted]", text)
+    return text
+
+
+def _url_without_secrets(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+        return f"{parsed.scheme}://{parsed.hostname or 'host'}{parsed.path}"
+    except ValueError:
+        return "[redacted URL]"
+
+
+async def research_failure(plan: BuildPlan, error: str) -> str:
+    lowered = error.lower()
+    issue = next((label for words, label in (
+        (("lockfile", "package-lock", "eresolve"), "lockfile dependency resolution"),
+        (("no matching distribution", "requires-python", "unsupported engine", "node-gyp"), "Linux runtime and package version compatibility"),
+        (("healthy http", "connection refused", "address already"), "HTTP server binding host port"),
+        (("failed building wheel", "compiler", "gcc"), "Linux wheels and build dependencies"),
+    ) if any(word in lowered for word in words)), "common dependency installation errors in Linux containers")
+    # The query is entirely derived from a fixed vocabulary. README, private
+    # repository names, machine paths and logs stay on the computer.
+    query = f"{'Python pip' if plan.stack == 'python' else 'Node npm'} documentation {issue}"
+    try:
+        from autoyou_agents.internet_agent.internet_tool import internet_search
+
+        result = await asyncio.wait_for(internet_search(query, max_results=3), timeout=15)
+        return "\n".join(str(item.get("snippet") or item.get("title") or "")[:400]
+                         for item in result.get("results", [])[:3] if isinstance(item, dict))
+    except Exception:
+        return ""
+
+
+class AppBuilds:
+    def __init__(self, root: Path | None = None):
+        self.root = root or builds_root()
+        self.workers: dict[str, threading.Thread] = {}
+        self.queue = threading.Lock()
+        self.lock = threading.RLock()
+        self.previews: dict[str, PreviewGrant] = {}
+        self.active_cli: set[str] = set()
+        self.removing: set[str] = set()
+
+    def path(self, job_id: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{24}", job_id):
+            raise KeyError(job_id)
+        return self.root / job_id
+
+    def _remove_tree(self, path: Path) -> None:
+        resolved = path.resolve()
+        root = self.root.resolve()
+        if resolved == root or not resolved.is_relative_to(root) or path.is_symlink():
+            raise BuildError("The build workspace is outside App Builder's data directory.")
+        shutil.rmtree(path)
+
+    def read(self, job_id: str) -> dict:
+        job = load_secure_json(self.path(job_id) / "job.json")
+        if not isinstance(job, dict) or job.get("id") != job_id:
+            raise KeyError(job_id)
+        return job
+
+    @staticmethod
+    def public(job: dict) -> dict:
+        result = {key: value for key, value in job.items() if key in PUBLIC_FIELDS}
+        if job["phase"] == "ready":
+            result["launch_path"] = job["agent"]["launch_path"]
+            result["agent_name"] = job["agent"]["agent_name"]
+            result["mode"] = job["plan"]["mode"]
+        return result
+
+    def list(self) -> list[dict]:
+        return [self.public(job) for job in load_records(self.root)]
+
+    def _write(self, job: dict) -> dict:
+        folder = self.path(job["id"])
+        job["updated"] = time.time()
+        save_secure_json(folder / "job.json", job)
+        return job
+
+    def update(self, job_id: str, **changes) -> dict:
+        with self.lock:
+            job = self.read(job_id)
+            job.update(changes)
+            return self._write(job)
+
+    def create(self, kind: str, value: str, length: int = 0, *, plan: dict | None = None) -> dict:
+        requested_plan = BuildPlan.parse(plan).to_dict() if plan is not None else None
+        if kind == "url":
+            value, title = project_url(value)
+        elif kind == "folder":
+            if len(value) > 1024 or value.startswith(("\\\\", "//")):
+                raise BuildError("Use an absolute folder on the AutoYou computer.")
+            source = Path(value).expanduser()
+            if not source.is_absolute() or not source.is_dir():
+                raise BuildError("Use an existing absolute folder path on the AutoYou computer.")
+            source = source.resolve()
+            if self.root.resolve().is_relative_to(source) or source.is_relative_to(self.root.resolve()):
+                raise BuildError("Use a project folder outside App Builder's data directory.")
+            value, title = str(source), source.name
+        elif kind in {"upload", "archive"}:
+            if type(length) is not int or not 0 < length <= (MAX_UPLOAD_BYTES if kind == "upload" else MAX_SOURCE_BYTES):
+                raise BuildError("The file upload is empty or exceeds the 256 MB project limit.")
+            title = value.replace("\\", "/").rsplit("/", 1)[-1]
+            value = ""
+        else:
+            raise BuildError("Choose a repository URL, server folder, or upload.")
+
+        pending = kind in {"upload", "archive"}
+        job = {"id": secrets.token_hex(12), "title": re.sub(r"[\x00-\x1f\x7f]", "", title)[:100] or "Imported project",
+               "kind": kind, "source": value, "created": time.time(), "phase": "uploading" if pending else "queued",
+               "message": "Waiting for files." if pending else "Queued for build.", "model_calls": 0,
+               "size": length if pending else 0, "uploaded": 0}
+        if requested_plan is not None:
+            job["requested_plan"] = requested_plan
+        with self.lock:
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            records = load_records(self.root)
+            if len(records) >= MAX_JOBS:
+                raise BuildError("Remove a build before importing another project.")
+            if sum(entry["phase"] in ACTIVE_PHASES | {"uploading"} for entry in records) >= MAX_PENDING:
+                raise BuildError("The build queue is full. Try again after a build finishes.")
+            self.path(job["id"]).mkdir(mode=0o700)
+            self._write(job)
+        if not pending:
+            self.schedule(job["id"])
+        return self.public(job)
+
+    def upload(self, job_id: str, offset: int, data: bytes) -> dict:
+        with self.lock:
+            job = self.read(job_id)
+            if job["phase"] != "uploading":
+                raise BuildError("This upload is already complete.")
+            path = self.path(job_id) / "upload.bin"
+            current = path.stat().st_size if path.exists() else 0
+            if offset != current:
+                return {"uploaded": current, "expected_offset": True}
+            if not data or current + len(data) > job["size"]:
+                raise BuildError("The upload chunk exceeds the declared file size.")
+            with path.open("ab") as stream:
+                stream.write(data)
+            return {"uploaded": self.update(job_id, uploaded=current + len(data))["uploaded"]}
+
+    def finish_upload(self, job_id: str) -> dict:
+        with self.lock:
+            job = self.read(job_id)
+            if job["phase"] != "uploading":
+                return self.public(job)
+            path = self.path(job_id) / "upload.bin"
+            if not path.is_file() or path.stat().st_size != job["size"]:
+                raise BuildError("Wait for the entire folder or archive to upload.")
+            queued = self.update(job_id, phase="queued", message="Files saved. Queued for build.", uploaded=job["size"])
+        self.schedule(job_id)
+        return self.public(queued)
+
+    def schedule(self, job_id: str) -> None:
+        # The managed website can restart independently of the build queue.
+        with self.lock:
+            if job_id not in self.workers:
+                worker = threading.Thread(target=self._work, args=(job_id,), daemon=True, name=f"app-build-{job_id[:8]}")
+                self.workers[job_id] = worker
+                worker.start()
+
+    def resume(self) -> None:
+        for job in load_records(self.root):
+            if job["phase"] in ACTIVE_PHASES:
+                self.schedule(job["id"])
+
+    async def _stage(self, job: dict) -> Path:
+        workspace = self.path(job["id"])
+        source = workspace / "source"
+        if (workspace / "snapshot.complete").is_file():
+            return project_root(source)
+        if source.exists():
+            await asyncio.to_thread(self._remove_tree, source)
+        payload = workspace / "upload.bin"
+        if job["kind"] == "folder":
+            # Keep the selected folder as the project root, including when it
+            # contains only a single subdirectory. Archives already wrap it.
+            source.mkdir()
+            await asyncio.to_thread(copy_folder, Path(job["source"]), source / "project")
+        elif job["kind"] == "upload":
+            await asyncio.to_thread(unpack_browser_folder, payload, source)
+        elif job["kind"] == "archive":
+            await asyncio.to_thread(extract_archive, payload, source)
+        else:
+            download = workspace / "download.bin"
+            download.unlink(missing_ok=True)
+            try:
+                await download_archive(job["source"], download)
+                await asyncio.to_thread(extract_archive, download, source)
+            finally:
+                download.unlink(missing_ok=True)
+        (workspace / "snapshot.complete").touch()
+        payload.unlink(missing_ok=True)
+        if job["kind"] == "url":
+            # Drop signed query parameters once the source is saved.
+            self.update(job["id"], source="")
+        return project_root(source)
+
+    def _work(self, job_id: str) -> None:
+        contended = False
+        try:
+            with self.queue, FileLock(self.path(job_id) / "build.lock", timeout=0):
+                if self.read(job_id)["phase"] in ACTIVE_PHASES:
+                    asyncio.run(self._build(job_id))
+        except (KeyError, Timeout):
+            contended = True
+        finally:
+            with self.lock:
+                self.workers.pop(job_id, None)
+                with suppress(KeyError):
+                    if not contended and self.read(job_id)["phase"] == "queued":
+                        self.schedule(job_id)
+
+    async def _build(self, job_id: str) -> None:
+        def status(phase: str, message: str):
+            self.update(job_id, phase=phase, message=message)
+
+        runner = None
+        clean_on_failure = False
+        workspace = self.path(job_id)
+        try:
+            job = self.update(job_id, phase="importing", message="Saving the project on this computer.")
+            source = await self._stage(job)
+            status("planning", "Reading the project instructions and build files.")
+            requested_plan = job.get("requested_plan")
+            if job.get("use_saved_plan"):
+                plan = BuildPlan.parse(job["plan"], source)
+            elif requested_plan is not None:
+                plan = BuildPlan.parse(requested_plan, source)
+            else:
+                plan = detect_plan(source)
+            runner = await asyncio.to_thread(DockerRunner, job_id)
+            self.update(job_id, runtime_attempted=True)
+            if plan is None:
+                plan = await self._ask(job_id, source, None)
+            endpoint = None
+            cache = job.get("prepared_build") or {}
+            if job.get("use_saved_plan"):
+                status("verifying", "Restarting the app and checking that it responds.")
+                endpoint = await asyncio.to_thread(runner.restart, plan, workspace)
+                if endpoint is None and cache:
+                    status("preparing", "Restoring the verified build from this computer.")
+                    clean_on_failure = True
+                    try:
+                        endpoint = await asyncio.to_thread(runner.restore, plan, workspace, cache)
+                    except (BuildError, OSError):
+                        LOGGER.info("App Builder will rebuild %s after its prepared restore failed", job_id)
+            refreshed_lock = False
+            while endpoint is None:
+                try:
+                    clean_on_failure = True
+                    await asyncio.to_thread(runner.prepare, source, plan, workspace, status)
+                    cache = await asyncio.to_thread(runner.cache_build, workspace) or {}
+                    status("verifying", "Starting the app and checking that it responds.")
+                    endpoint = await asyncio.to_thread(runner.launch, plan, workspace)
+                except RuntimeUnavailable:
+                    raise
+                except BuildError as exc:
+                    if job.get("use_saved_plan") or requested_plan is not None:
+                        raise
+                    error = _safe_diagnostic(exc)
+                    stale_lock = (plan.install and plan.install[:2] == ["npm", "ci"]
+                                  and ("in sync" in error.lower() or "lockfile" in error.lower() or "usage: npm ci" in error.lower()))
+                    if stale_lock and not refreshed_lock:
+                        status("repairing", "The npm lockfile is stale. Refreshing dependencies inside the build container.")
+                        refreshed_lock = True
+                        plan = replace(plan, install=["npm", "install", *plan.install[2:]])
+                        continue
+                    if self.read(job_id)["model_calls"] >= MAX_MODEL_CALLS:
+                        raise
+                    status("repairing", "Checking setup errors and asking Ollama for a revised plan.")
+                    research = await research_failure(plan, error) if not self.read(job_id).get("researched") else ""
+                    self.update(job_id, researched=True)
+                    revised = await self._ask(job_id, source, plan, error, research)
+                    if revised.to_dict() == plan.to_dict():
+                        raise BuildError(f"Ollama returned the same build plan. {error}") from exc
+                    plan = revised
+            agent = scaffold_imported_app(job_id, job["title"], workspace / "agent")
+            self.update(job_id, phase="ready", message="Verified and available in Website Apps.",
+                        port=endpoint.port, relay_host=endpoint.host, fingerprint=endpoint.fingerprint,
+                        app_entry=endpoint.path, app_view=endpoint.view,
+                        plan=plan.to_dict(), agent=agent, prepared_build=cache, use_saved_plan=False, requested_plan=None)
+        except Exception as exc:
+            if runner is not None and clean_on_failure:
+                try:
+                    await asyncio.to_thread(runner.clean)
+                except BuildError:
+                    LOGGER.warning("App Builder could not clean the failed runtime for %s", job_id)
+            if not isinstance(exc, BuildError):
+                LOGGER.warning("App Builder job %s failed with %s", job_id, type(exc).__name__)
+            message = _safe_diagnostic(exc) if isinstance(exc, BuildError) else "The project could not be built. Check the server log for the error type."
+            self.update(job_id, phase="failed", message=message, port=None)
+        finally:
+            with suppress(KeyError, SecureStorageError):
+                saved = (self.read(job_id).get("prepared_build") or {}).get("archive")
+                for path in workspace.glob("prepared-*.tar.gz"):
+                    if path.name != saved and PREPARED_NAME.fullmatch(path.name):
+                        with suppress(OSError):
+                            path.unlink(missing_ok=True)
+
+    async def _ask(self, job_id: str, source: Path, prior: BuildPlan | None, error: str = "", research: str = "") -> BuildPlan:
+        job = self.read(job_id)
+        for used in range(job["model_calls"], MAX_MODEL_CALLS):
+            self.update(job_id, model_calls=used + 1)
+            try:
+                return await suggested_plan(source, prior, error, research)
+            except InvalidModelPlan as exc:
+                if used + 1 == MAX_MODEL_CALLS:
+                    raise
+                self.update(job_id, phase="repairing", message="Correcting the build plan.")
+                error = f"{error}\n{exc}".strip()
+        raise BuildError("The build used its two Ollama requests. " + error)
+
+    def restart(self, job_id: str, *, plan: dict | None = None) -> dict:
+        requested_plan = BuildPlan.parse(plan).to_dict() if plan is not None else None
+        with self.lock:
+            job = self.read(job_id)
+            if job_id in self.removing or job_id in self.active_cli:
+                raise BuildError("Wait for the current app operation to finish.")
+            phase = job["phase"]
+            if phase in ACTIVE_PHASES and (requested_plan is None or requested_plan == job.get("requested_plan")):
+                return self.public(job)
+            if requested_plan is not None and phase != "failed":
+                raise BuildError("Apply a revised plan to a failed build.")
+            if phase == "uploading":
+                raise BuildError("Finish uploading this project before restarting it.")
+            if sum(entry["phase"] in ACTIVE_PHASES for entry in load_records(self.root)) >= MAX_PENDING:
+                raise BuildError("The build queue is full. Try again after a build finishes.")
+            job = self.update(job_id, phase="queued", message="Queued for restart.", model_calls=0, researched=False,
+                              port=None, use_saved_plan=bool(job.get("plan")) and requested_plan is None,
+                              requested_plan=requested_plan or job.get("requested_plan"))
+        self.schedule(job_id)
+        return self.public(job)
+
+    def _running(self, job: dict) -> bool:
+        runner = DockerRunner(job["id"])
+        certificate = self.path(job["id"]) / "relay.pem"
+        host = _preview_host(job)
+        health = job["plan"]["health_path"]
+        if health == "/":
+            health = job.get("app_entry", "/")
+        return runner.running(job["port"]) and (job["port"] is None or (
+            host is not None and certificate.is_file() and verify_http(job["port"], health, certificate, host)
+        ))
+
+    async def verify(self, job_id: str) -> bool:
+        job = self.read(job_id)
+        if job["phase"] != "ready":
+            return False
+        try:
+            return await asyncio.to_thread(self._running, job)
+        except BuildError:
+            return False
+
+    async def remove(self, job_id: str) -> None:
+        job = self.read(job_id)
+        if job["phase"] in ACTIVE_PHASES or job_id in self.active_cli or job_id in self.removing:
+            raise BuildError("Wait for the current build or command to finish.")
+        self.removing.add(job_id)
+        try:
+            if job["phase"] != "uploading" and job.get("runtime_attempted"):
+                runner = await asyncio.to_thread(DockerRunner, job_id)
+                await asyncio.to_thread(runner.clean)
+            await asyncio.to_thread(self._remove_tree, self.path(job_id))
+        finally:
+            self.removing.discard(job_id)
+
+    async def invoke(self, job_id: str, args: list[str]) -> str:
+        job = self.read(job_id)
+        if job["phase"] != "ready" or job["plan"]["mode"] != "cli":
+            raise BuildError("This project has no available command interface.")
+        if job_id in self.active_cli or job_id in self.removing:
+            raise BuildError("A command is already running for this app.")
+        self.active_cli.add(job_id)
+        try:
+            runner = await asyncio.to_thread(DockerRunner, job_id)
+            plan = BuildPlan.parse(job["plan"], project_root(self.path(job_id) / "source"))
+            return await asyncio.to_thread(runner.invoke, plan, args)
+        finally:
+            self.active_cli.discard(job_id)
+
+    def grant(self, job: dict) -> str:
+        host = _preview_host(job)
+        if host is None:
+            raise KeyError(job["id"])
+        now = time.monotonic()
+        self.previews = {key: value for key, value in self.previews.items() if value.expires_at > now}
+        if len(self.previews) >= 128:
+            self.previews.pop(next(iter(self.previews)))
+        token = secrets.token_urlsafe(24)
+        self.previews[token] = PreviewGrant(job["id"], now + 3600, job["updated"], host)
+        return token
+
+    def preview_target(self, job_id: str, token: str) -> tuple[int, bytes, str]:
+        job = self.read(job_id)
+        record = self.previews.get(token)
+        if (not record or record.job_id != job_id or record.expires_at <= time.monotonic() or record.revision != job["updated"]
+                or job["phase"] != "ready" or not job.get("port") or not job.get("fingerprint") or job_id in self.removing):
+            if record and record.job_id == job_id:
+                self.previews.pop(token, None)
+            raise KeyError(job_id)
+        return job["port"], bytes.fromhex(job["fingerprint"]), record.host
+
+    def preview_cookies(self, token: str) -> AppCookieJar:
+        # Instantiate on the website event loop after preview_target authorizes access.
+        record = self.previews[token]
+        if record.cookies is None:
+            record.cookies = AppCookieJar(record.host)
+        return record.cookies

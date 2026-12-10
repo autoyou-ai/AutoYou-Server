@@ -37,6 +37,50 @@ def test_native_startup_can_autostart_ai_without_legacy_services(monkeypatch):
     assert services._start_ai_when_startup_services_are_skipped() is False
 
 
+_SYNTHETIC_BOT_TOKEN = "5550000001:AAE-synthetic-test-token-not-real-000000"
+
+
+def test_telegram_link_counts_as_needed_only_with_a_bot_and_link_on():
+    needs_bot = services._telegram_link_needs_bot_when_startup_services_are_skipped
+    assert needs_bot({"telegram": {"bot_token": _SYNTHETIC_BOT_TOKEN}}) is True
+    assert needs_bot({"telegram": {"bot_token": _SYNTHETIC_BOT_TOKEN, "link": {"enabled": True}}}) is True
+    assert needs_bot({"telegram": {"bot_token": _SYNTHETIC_BOT_TOKEN, "link": {"enabled": False}}}) is False
+    assert needs_bot({"telegram": {"bot_token": ""}}) is False
+    assert needs_bot({}) is False
+    assert needs_bot(None) is False
+
+
+def _run_deferred_startup(monkeypatch, config):
+    started = []
+    monkeypatch.setenv("AUTOYOU_SKIP_STARTUP_SERVICES", "1")
+    monkeypatch.delenv("AUTOYOU_NATIVE_OWNED_SERVER", raising=False)
+    monkeypatch.setattr(server.STATE, "config", config)
+    monkeypatch.setattr(server.STATE, "initialized_services_on_startup", False)
+    monkeypatch.setattr(server, "_configure_pairing_router_helpers", lambda: None)
+    monkeypatch.setattr(server, "_update_startup_status", lambda **_kwargs: None)
+
+    async def fake_start_telegram():
+        started.append("telegram")
+
+    monkeypatch.setattr(server, "start_or_restart_telegram", fake_start_telegram)
+    asyncio.run(services._initialize_services_on_startup())
+    assert server.STATE.initialized_services_on_startup is True
+    return started
+
+
+def test_deferred_startup_still_starts_the_telegram_bot_for_telegram_link(monkeypatch):
+    # The native app's own server defers messaging partners; after a restart it must
+    # still answer Telegram Link, or other devices cannot reach this computer.
+    started = _run_deferred_startup(monkeypatch, {"telegram": {"bot_token": _SYNTHETIC_BOT_TOKEN}})
+    assert started == ["telegram"]
+
+
+def test_deferred_startup_leaves_telegram_off_when_telegram_link_is_off(monkeypatch):
+    config = {"telegram": {"bot_token": _SYNTHETIC_BOT_TOKEN, "link": {"enabled": False}}}
+    assert _run_deferred_startup(monkeypatch, config) == []
+    assert _run_deferred_startup(monkeypatch, {"telegram": {}}) == []
+
+
 def test_page_service_auto_starts_from_main_bootstrap_config(monkeypatch):
     started = []
     monkeypatch.setattr(server.STATE, "config", {"autoyou_page": {"auto_start": True}})

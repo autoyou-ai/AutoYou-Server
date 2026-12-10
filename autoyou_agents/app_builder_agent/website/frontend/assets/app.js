@@ -1,0 +1,332 @@
+"use strict";
+
+const base = location.pathname.startsWith("/agent/app_builder_agent") ? "/agent/app_builder_agent/" : "/";
+const chunkBytes = 384 * 1024;
+const maxBytes = 256 * 1024 * 1024;
+const maxFiles = 12000;
+const byId = (id) => document.getElementById(id);
+
+async function request(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  let body = options.body;
+  if (body && !(body instanceof Blob)) {
+    headers.set("Content-Type", "application/json");
+    body = JSON.stringify(body);
+  }
+  const response = await fetch(`${base}api/${path}`, {...options, headers, body, cache: "no-store"});
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok && !(response.status === 409 && data.expected_offset)) {
+    throw new Error(data.detail || data.error || `Request failed (${response.status}).`);
+  }
+  return data;
+}
+
+const runner = byId("run-form");
+if (runner) {
+  runner.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = runner.querySelector("button");
+    const output = byId("run-output");
+    output.textContent = "Running...";
+    button.disabled = true;
+    try {
+      const data = await request(`builds/${runner.dataset.job}/invoke`, {
+        method: "POST", body: {arguments: byId("run-input").value},
+      });
+      output.textContent = data.output || "Command finished.";
+    } catch (error) {
+      output.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+const apiForm = byId("api-form");
+if (apiForm) {
+  const method = byId("api-method");
+  const jsonBody = byId("request-json");
+  const output = byId("run-output");
+  method.addEventListener("change", () => {
+    jsonBody.hidden = method.value === "GET";
+    apiForm.querySelector(".body-label").hidden = jsonBody.hidden;
+  });
+  apiForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const send = apiForm.querySelector("button");
+    send.disabled = true;
+    output.textContent = "Sending...";
+    try {
+      const path = byId("api-path").value.trim().replace(/^\/+/, "");
+      const baseUrl = new URL(apiForm.dataset.preview, location.origin);
+      const target = new URL(path, baseUrl);
+      if (target.origin !== baseUrl.origin || !target.pathname.startsWith(baseUrl.pathname)) throw new Error("Enter a path in this app.");
+      const options = {method: method.value, credentials: "omit", redirect: "error"};
+      if (method.value !== "GET" && jsonBody.value.trim()) {
+        options.headers = {"Content-Type": "application/json"};
+        options.body = JSON.stringify(JSON.parse(jsonBody.value));
+      }
+      const response = await fetch(target, options);
+      const text = await response.text();
+      const excerpt = text.length > 40000 ? text.slice(0, 40000) + "\n[response truncated]" : text;
+      output.textContent = `HTTP ${response.status}\n${excerpt}`;
+    } catch (error) {
+      output.textContent = error.message;
+    } finally {
+      send.disabled = false;
+    }
+  });
+}
+
+const form = byId("source-form");
+if (form) {
+  const folder = byId("folder-input");
+  const archive = byId("archive-input");
+  const zone = byId("drop-zone");
+  const requestedBuild = new URLSearchParams(location.search).get("build");
+  let reopen = /^[0-9a-f]{24}$/.test(requestedBuild || "");
+  let busy = false;
+  let last = "";
+  const actionButtons = [form.querySelector("button"), byId("choose-folder"), byId("choose-archive")];
+
+  function notice(message, isError = false) {
+    const target = byId("notice");
+    target.hidden = !message;
+    target.classList.toggle("error", isError);
+    target.textContent = message;
+  }
+
+  function button(label, action, style = "quiet") {
+    const control = document.createElement("button");
+    control.type = "button";
+    control.className = style;
+    control.textContent = label;
+    control.addEventListener("click", async () => {
+      control.disabled = true;
+      notice("");
+      try {
+        await action();
+        await refresh();
+      } catch (error) {
+        notice(error.message, true);
+      } finally {
+        control.disabled = false;
+      }
+    });
+    return control;
+  }
+
+  function render(builds) {
+    const parent = byId("builds");
+    const signature = JSON.stringify(builds);
+    if (signature === last) return;
+    last = signature;
+    byId("build-count").textContent = builds.length ? `${builds.length} ${builds.length === 1 ? "app" : "apps"}` : "";
+    if (!builds.length) {
+      const empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "Your first build will appear here.";
+      parent.replaceChildren(empty);
+      return;
+    }
+    parent.replaceChildren(...builds.map((job) => {
+      const card = document.createElement("article");
+      card.className = "build";
+      const details = document.createElement("div");
+      const title = document.createElement("h3");
+      title.textContent = job.title;
+      const state = document.createElement("span");
+      state.className = `status ${job.phase}`;
+      state.textContent = job.phase[0].toUpperCase() + job.phase.slice(1);
+      const message = document.createElement("p");
+      message.textContent = job.message;
+      if (job.phase === "uploading" && job.size) {
+        message.textContent = `${Math.floor(100 * job.uploaded / job.size)}% uploaded`;
+      }
+      details.append(title, state, message);
+      const actions = document.createElement("div");
+      actions.className = "actions";
+      if (job.launch_path) {
+        const open = document.createElement("a");
+        open.href = job.launch_path;
+        open.textContent = "Open app";
+        open.className = "open-app";
+        actions.append(open);
+      }
+      if (["ready", "failed"].includes(job.phase)) {
+        actions.append(button(job.phase === "ready" ? "Restart" : "Retry", () => request(`builds/${job.id}/restart`, {method: "POST"})));
+      }
+      if (["ready", "failed", "uploading"].includes(job.phase) && !busy) {
+        actions.append(button("Remove", () => {
+          if (window.confirm(`Remove ${job.title} and its saved project?`)) return request(`builds/${job.id}`, {method: "DELETE"});
+        }, "text-button"));
+      }
+      card.append(details, actions);
+      return card;
+    }));
+  }
+
+  async function refresh() {
+    const data = await request("builds");
+    render(data.builds);
+    if (reopen) {
+      const job = data.builds.find((entry) => entry.id === requestedBuild);
+      const launch = `/agent/app_builder_agent/apps/${requestedBuild}/`;
+      if (job?.phase === "ready" && job.launch_path === launch) {
+        reopen = false;
+        const key = `autoyou-app-reopened:${requestedBuild}`;
+        let recentlyReopened = false;
+        try {
+          const now = Date.now();
+          recentlyReopened = now - Number(sessionStorage.getItem(key)) < 60000;
+          if (!recentlyReopened) sessionStorage.setItem(key, String(now));
+        } catch (_) {
+          // The app can still open if the browser disables session storage.
+        }
+        if (!recentlyReopened) location.replace(launch);
+      }
+    }
+    return data.builds;
+  }
+
+  async function poll() {
+    let delay = 4500;
+    try {
+      const jobs = await refresh();
+      if (jobs.some((job) => !["ready", "failed", "uploading"].includes(job.phase))) delay = 1400;
+    } catch (error) {
+      notice(error.message, true);
+      byId("builds").textContent = "Builds are unavailable.";
+      last = "";
+      delay = 10000;
+    }
+    window.setTimeout(poll, delay);
+  }
+
+  async function submit(work) {
+    if (busy) return;
+    busy = true;
+    actionButtons.forEach((control) => { control.disabled = true; });
+    notice("");
+    try {
+      await work();
+      notice("Project submitted. Track it in Your builds.");
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      busy = false;
+      last = "";
+      actionButtons.forEach((control) => { control.disabled = false; });
+      try { await refresh(); } catch (_) { /* The background poll retries. */ }
+    }
+  }
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submit(async () => {
+      const input = byId("source");
+      const value = input.value.trim();
+      const kind = /^(?:https?:\/\/|(?:github|gitlab)\.com\/)/i.test(value) ? "url" : "folder";
+      await request("builds", {method: "POST", body: {kind, source: value}});
+      input.value = "";
+    });
+  });
+
+  function encodeFolder(entries) {
+    const files = entries.map((entry) => entry.file);
+    if (!files.length || files.length > maxFiles || files.reduce((total, file) => total + file.size, 0) > maxBytes) {
+      throw new Error("Choose a project with up to 12,000 files and 256 MB of data.");
+    }
+    const manifest = new TextEncoder().encode(JSON.stringify(entries.map((entry) => [entry.path, entry.file.size])));
+    if (manifest.length > 4 * 1024 * 1024) throw new Error("The project file list is too large.");
+    const prefix = new ArrayBuffer(4);
+    new DataView(prefix).setUint32(0, manifest.length);
+    return new Blob([prefix, manifest, ...files]);
+  }
+
+  async function send(kind, title, blob) {
+    if (!blob.size || blob.size > maxBytes + (kind === "upload" ? 4 * 1024 * 1024 + 4 : 0)) {
+      throw new Error("The upload is empty or larger than 256 MB.");
+    }
+    const job = await request("builds", {method: "POST", body: {kind, source: title, size: blob.size}});
+    const sliceBytes = job.upload_chunk_bytes || chunkBytes;
+    const progress = byId("progress");
+    const label = byId("transfer-label");
+    progress.value = 0;
+    label.textContent = "Uploading to this AutoYou computer...";
+    byId("transfer").hidden = false;
+    try {
+      let offset = 0;
+      let retries = 0;
+      while (offset < blob.size) {
+        try {
+          const result = await request(`builds/${job.id}/upload?offset=${offset}`, {
+            method: "PUT", body: blob.slice(offset, offset + sliceBytes, "application/octet-stream"),
+          });
+          if (!Number.isSafeInteger(result.uploaded) || result.uploaded < 0 || result.uploaded > blob.size || result.uploaded === offset) {
+            throw new Error("The server could not confirm upload progress.");
+          }
+          offset = result.uploaded;
+          retries = 0;
+          progress.value = Math.floor(100 * offset / blob.size);
+          label.textContent = `${progress.value}% uploaded`;
+        } catch (error) {
+          if (++retries > 2) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 750 * retries));
+        }
+      }
+      await request(`builds/${job.id}/finish`, {method: "POST"});
+    } finally {
+      byId("transfer").hidden = true;
+    }
+  }
+
+  byId("choose-folder").addEventListener("click", () => folder.click());
+  byId("choose-archive").addEventListener("click", () => archive.click());
+  folder.addEventListener("change", () => {
+    const files = Array.from(folder.files, (file) => ({path: file.webkitRelativePath || file.name, file}));
+    folder.value = "";
+    if (files.length) submit(() => send("upload", files[0].path.split("/")[0], encodeFolder(files)));
+  });
+  archive.addEventListener("change", () => {
+    const file = archive.files[0];
+    archive.value = "";
+    if (file) submit(() => send("archive", file.name, file));
+  });
+
+  async function readEntry(entry, paths) {
+    if (paths.length >= maxFiles) throw new Error("The folder exceeds the 12,000-file limit.");
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      paths.push({path: entry.fullPath.slice(1), file});
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (!batch.length) break;
+        for (const child of batch) await readEntry(child, paths);
+      }
+    }
+  }
+
+  zone.addEventListener("dragover", (event) => { event.preventDefault(); zone.classList.add("over"); });
+  zone.addEventListener("dragleave", () => zone.classList.remove("over"));
+  zone.addEventListener("drop", (event) => {
+    event.preventDefault();
+    zone.classList.remove("over");
+    const entries = Array.from(event.dataTransfer.items || [], (item) => item.webkitGetAsEntry?.()).filter(Boolean);
+    const files = Array.from(event.dataTransfer.files || []);
+    if (entries.length === 1 && entries[0].isDirectory) {
+      submit(async () => {
+        const paths = [];
+        await readEntry(entries[0], paths);
+        await send("upload", entries[0].name, encodeFolder(paths));
+      });
+    } else if (files.length === 1 && /\.(?:zip|tar|tar\.gz|tgz|tar\.bz2|tar\.xz)$/i.test(files[0].name)) {
+      submit(() => send("archive", files[0].name, files[0]));
+    } else {
+      notice("Drop one folder or a ZIP or TAR archive. Choose folder also works on supported browsers.", true);
+    }
+  });
+  poll();
+}

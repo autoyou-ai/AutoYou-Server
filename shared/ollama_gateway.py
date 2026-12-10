@@ -367,6 +367,7 @@ async def call_ollama_gateway(
     messages: Sequence[Mapping[str, Any]],
     options: Optional[Mapping[str, Any]] = None,
     think: Any = None,
+    response_format: Optional[Mapping[str, Any]] = None,
     timeout: float = 120.0,
 ) -> Dict[str, Any]:
     """Send one native ``/api/chat`` request and return its plain reply metadata."""
@@ -379,6 +380,8 @@ async def call_ollama_gateway(
     }
     if think is not None:
         payload["think"] = think
+    if response_format is not None:
+        payload["format"] = dict(response_format)
     keep_alive = resolve_ollama_keep_alive()
     if keep_alive is not None:
         payload["keep_alive"] = keep_alive

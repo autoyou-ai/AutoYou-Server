@@ -70,9 +70,11 @@ from shared.assistant_mode import (
 )
 from shared.screen_listen import ScreenListenMixer
 from shared.remote_access_policy import (
+    APP_BUILDER_PREVIEW_PREFIX,
     DEVICE_OWN,
     DEVICE_OWNERSHIP_HEADER,
     DEVICE_SHARED,
+    REMOTE_ACCESS_ADMIN,
     REMOTE_BROWSER_HEADER,
     REMOTE_BROWSER_IDENTITY_HEADERS,
     REMOTE_BROWSER_VIA_WEBRTC,
@@ -81,6 +83,7 @@ from shared.remote_access_policy import (
 from shared.room_call_listener import computer_presence
 from shared.chat_history_identity import sanitize_peer_relay
 from shared.webrtc_transport import configure_sctp_fragment_size
+from shared.html_rendering import rewrite_agent_html_attributes
 from shared.h264_encoders import install_aiortc_h264_encoder
 from shared.aiortc_turn import ice_servers_for_answer, order_ice_servers_for_aiortc, prime_turn_udp_probe
 from shared.live_pairing import LivePairing
@@ -6646,7 +6649,7 @@ class WebRTCManager:
                     if message.header.message_type == _runtime.MessageType.CHAT:
                         self._track_session_task(
                             str(client_session_id or identifier),
-                            self._handle_chat_message(message),
+                            self._handle_chat_message(message, trusted_session_id=str(identifier)),
                             "chat",
                             survive_disconnect=True,
                         )
@@ -9037,7 +9040,35 @@ class WebRTCManager:
             if admission is not None and not admission.duplicate:
                 self.room_bridge_grants.abandon_chat(admission, task=current_task)
 
-    async def _handle_chat_message(self, message: 'DataChannelMessage') -> None:
+    async def _open_imported_app(self, name: str, trusted_session_id: Optional[str], identity: Any):
+        from autoyou_agents.app_builder_agent.builds import ready_agent
+        from rest_api import ChatResponse
+
+        agent = None
+        if (trusted_session_id and getattr(identity, "transport", "") != "peer"
+                and _runtime.STATE.dynamic_agent_proxy_ports.get("app_builder_agent")
+                and _runtime._get_agent_frontend_enabled("app_builder_agent")
+                and self.device_ownership_for_session(trusted_session_id) == DEVICE_OWN
+                and _runtime._get_remote_browser_access_role(_runtime.STATE.config or {}) == REMOTE_ACCESS_ADMIN):
+            agent = await _runtime.asyncio.to_thread(ready_agent, name)
+        text = "This app is unavailable in this chat. Check Website Apps on your AutoYou computer."
+        response_name = "app_builder_agent"
+        metadata = {}
+        if agent:
+            path = agent["launch_path"]
+            sent = False
+            reply_target = self._build_webrtc_reply_target(trusted_session_id, identity)
+            if reply_target:
+                sent, _ = await self.send_client_browser_control_to_reply_target(
+                    reply_target, {"action": "open_url", "url": path},
+                )
+            text = "Opening the app on this device." if sent else "Open this app from Website Apps on your device."
+            response_name = name
+            metadata = {"app_launch_path": path, "agent_display_name": agent["title"]}
+        return ChatResponse(response=text, agent_name=response_name, session_id=identity.canonical_session_id,
+                            message_id=_runtime.uuid.uuid4().hex, metadata=metadata)
+
+    async def _handle_chat_message(self, message: 'DataChannelMessage', *, trusted_session_id: Optional[str] = None) -> None:
         """Handle chat messages received via datachannel."""
         session_id = getattr(getattr(message, "header", None), "session_id", None)
         message_id = getattr(getattr(message, "header", None), "message_id", None)
@@ -9401,7 +9432,12 @@ class WebRTCManager:
                     return False
 
             async def _execute_chat_request():
+                from autoyou_agents.agent_builder_agent.imported_app import imported_app_command
+
                 request_metadata = dict(metadata)
+                app_agent = imported_app_command(content, request_metadata.get("steering_target"))
+                if app_agent:
+                    return await self._open_imported_app(app_agent, trusted_session_id, identity)
                 session_execution = dict(request_metadata.get("session_execution") or {})
                 session_execution["queue_position"] = execution_state["queue_position"]
                 request_metadata["session_execution"] = session_execution
@@ -9974,12 +10010,15 @@ class WebRTCManager:
                         agent_name,
                     )
                     return ""
+                if websocket and agent_name == "app_builder_agent" and not path_only.startswith(APP_BUILDER_PREVIEW_PREFIX):
+                    return ""
                 route_mode = _runtime._get_agent_frontend_route_mode(agent_name, cfg=cfg)
                 if route_mode == _runtime.AGENT_WEBSITE_ROUTE_MODE_PATH_PROXY:
                     target_port = self._get_autoyou_page_service_port()
                     _runtime.LOGGER.debug(
                         "_resolve_autoyou_forward_url: /agent/%s path-proxy -> %s://127.0.0.1:%d%s",
-                        agent_name, scheme, target_port, path,
+                        agent_name, scheme, target_port,
+                        APP_BUILDER_PREVIEW_PREFIX + "[redacted]/" if path_only.startswith(APP_BUILDER_PREVIEW_PREFIX) else path,
                     )
                     return f"{scheme}://127.0.0.1:{target_port}{path}"
                 if agent_name in proxy_ports and proxy_ports[agent_name]:
@@ -10173,7 +10212,9 @@ class WebRTCManager:
                         break
             except Exception:
                 agent_name = ""
-        if not agent_name:
+        if not agent_name and request_path.split("?", 1)[0].rstrip("/") not in {
+            "/websites", "/agent-websites", "/agent-frontends", "/api/websites", "/api/agent-websites", "/api/agent-frontends",
+        }:
             return {}
 
         normalized_session_id = str(session_id or "").strip()
@@ -10181,11 +10222,12 @@ class WebRTCManager:
             return {}
 
         headers = {
-            "X-AutoYou-Agent-Frontend": agent_name,
             "X-AutoYou-WebRTC-Session-Id": normalized_session_id,
             "X-AutoYou-Remote-Access-Role": _runtime._get_remote_browser_access_role(_runtime.STATE.config or {}),
             DEVICE_OWNERSHIP_HEADER: self.device_ownership_for_session(normalized_session_id),
         }
+        if agent_name:
+            headers["X-AutoYou-Agent-Frontend"] = agent_name
         try:
             identity = self._resolve_chat_identity(normalized_session_id)
             owner_key = str(getattr(identity, "owner_key", "") or "").strip()
@@ -10204,45 +10246,7 @@ class WebRTCManager:
         import re as _re
         if not _re.fullmatch(r"/agent/[A-Za-z0-9_-]+", str(prefix or "")):
             return html_bytes
-        prefix_b = prefix.encode("utf-8")
-        page_service_paths = (
-            b"/websites",
-            b"/agent-websites",
-            b"/agent-frontends",
-            b"/api/websites",
-            b"/api/agent-websites",
-            b"/api/agent-frontends",
-            b"/api/agent-directory",
-        )
-
-        def _is_page_service_path(path: bytes) -> bool:
-            return any(
-                path == candidate or path.startswith(candidate + separator)
-                for candidate in page_service_paths
-                for separator in (b"/", b"?", b"#")
-            )
-
-        # Rewrite absolute-path HTML attributes (src=, href=, action=)
-        def _make_attr_rewriter(quote: bytes) -> "_re.Pattern[bytes]":
-            q = _re.escape(quote)
-            return _re.compile(
-                b"((?:src|href|action)\\s*=\\s*" + q + b")(/[^" + quote + b"]*)" + q,
-                _re.IGNORECASE,
-            )
-        def _rewrite_attr(quote: bytes):
-            def _sub(m: "_re.Match[bytes]") -> bytes:
-                path = m.group(2)
-                if (
-                    path.startswith(b"//")
-                    or path.startswith(prefix_b)
-                    or path.startswith(b"/agent/")
-                    or _is_page_service_path(path)
-                ):
-                    return m.group(0)
-                return m.group(1) + prefix_b + path + quote
-            return _sub
-        for _q in (b'"', b"'"):
-            html_bytes = _make_attr_rewriter(_q).sub(_rewrite_attr(_q), html_bytes)
+        html_bytes = rewrite_agent_html_attributes(html_bytes, prefix)
 
         # Build and inject <base> + JS shim immediately after <head>
         viewport_injection = ""
@@ -10413,6 +10417,8 @@ class WebRTCManager:
             except Exception:
                 request_path = str(url or "/")
 
+            is_imported_preview = request_path.startswith(APP_BUILDER_PREVIEW_PREFIX)
+            log_url = APP_BUILDER_PREVIEW_PREFIX + "[redacted]/" if is_imported_preview else url
             upgrade_header = headers.get("Upgrade", headers.get("upgrade", "")).lower()
             websocket_upgrade = upgrade_header == "websocket"
             access_role = _runtime._get_remote_browser_access_role(_runtime.STATE.config or {})
@@ -10734,7 +10740,7 @@ class WebRTCManager:
 
             # Detect WebSocket upgrade requests
             if websocket_upgrade:
-                _runtime.LOGGER.info(f"WebSocket upgrade detected for {url} (ID: {request_id})")
+                _runtime.LOGGER.info(f"WebSocket upgrade detected for {log_url} (ID: {request_id})")
                 await self._handle_ws_upgrade(message, url, headers, request_id)
                 return
 
@@ -10749,7 +10755,7 @@ class WebRTCManager:
                     body_base64=body_base64,
                 )
                 if is_compressed and content_bytes is not None:
-                    _runtime.LOGGER.info(f"Decompressed HTTP request body for {method} {url}")
+                    _runtime.LOGGER.info(f"Decompressed HTTP request body for {method} {log_url}")
             except Exception as e:
                 _runtime.LOGGER.error(f"Failed to decode HTTP request body: {e}")
                 raise ValueError("Invalid HTTP request body encoding") from e
@@ -10773,7 +10779,8 @@ class WebRTCManager:
                 )
             )
 
-            _runtime.LOGGER.info(f"Forwarding HTTP {method} {url} to {target_url} (ID: {request_id}, compressed: {is_compressed})")
+            log_target = "App Builder preview" if is_imported_preview else target_url
+            _runtime.LOGGER.info(f"Forwarding HTTP {method} {log_url} to {log_target} (ID: {request_id}, compressed: {is_compressed})")
 
             # Use persistent HTTP client with connection pooling for better performance
             if not hasattr(self, '_http_client'):
@@ -10986,7 +10993,8 @@ class WebRTCManager:
                         if event_lines and not aborted_by_client:
                             await _send_event_payload("\n".join(event_lines))
                 except Exception as stream_err:
-                    _runtime.LOGGER.warning(f"Upstream SSE streaming error for {method} {url} (ID: {request_id}): {stream_err}")
+                    detail = type(stream_err).__name__ if is_imported_preview else str(stream_err)
+                    _runtime.LOGGER.warning(f"Upstream SSE streaming error for {method} {log_url} (ID: {request_id}): {detail}")
                 finally:
                     # Signal end of stream exactly once
                     if not stream_ended and not aborted_by_client:
@@ -11002,7 +11010,7 @@ class WebRTCManager:
                                 _runtime.LOGGER.debug(f"SSE end signaling skipped/failed for {request_id}: {end_err}")
                         stream_ended = True
 
-                _runtime.LOGGER.info(f"HTTP SSE {method} {url} streamed (ID: {request_id})")
+                _runtime.LOGGER.info(f"HTTP SSE {method} {log_url} streamed (ID: {request_id})")
                 return
 
             # Make the HTTP request and stream via datachannel (non-SSE)
@@ -11119,6 +11127,7 @@ class WebRTCManager:
                     _agent_html_m = _re_ah.match(r'^/agent/([A-Za-z0-9_-]+)(?:/|$|[?#])', url or '/')
                     _is_agent_html = bool(
                         _agent_html_m and 'text/html' in ct and method.upper() == 'GET'
+                        and not is_imported_preview
                     )
                     _agent_html_prefix = f"/agent/{_agent_html_m.group(1)}" if _agent_html_m else ""
                     _agent_html_shim_injected: str = ""
@@ -11522,11 +11531,12 @@ class WebRTCManager:
                         )
 
                     _runtime.LOGGER.info(
-                        f"HTTP {method} {url} -> {resp.status_code} (streamed {seq_no} chunks, compressed: {compressed_response}) (ID: {request_id})"
+                        f"HTTP {method} {log_url} -> {resp.status_code} (streamed {seq_no} chunks, compressed: {compressed_response}) (ID: {request_id})"
                     )
                     return
             except Exception as stream_err:
-                _runtime.LOGGER.warning(f"Upstream non-SSE streaming error for {method} {url} (ID: {request_id}): {stream_err}")
+                detail = type(stream_err).__name__ if is_imported_preview else str(stream_err)
+                _runtime.LOGGER.warning(f"Upstream non-SSE streaming error for {method} {log_url} (ID: {request_id}): {detail}")
                 # Attempt to notify client of abort
                 if datachannel_manager and hasattr(datachannel_manager, 'send_message'):
                     try:
@@ -11579,7 +11589,11 @@ class WebRTCManager:
 
         Requires client-side support for the HTTP_WS_DATA/CLOSE protocol.
         """
+        from urllib.parse import urlsplit
+
         session_id = message.header.session_id
+        is_imported_preview = urlsplit(url).path.startswith(APP_BUILDER_PREVIEW_PREFIX)
+        log_url = APP_BUILDER_PREVIEW_PREFIX + "[redacted]/" if is_imported_preview else url
         datachannel_manager = self._datachannel_manager_for_session(session_id, require_send_message=True)
         if not datachannel_manager:
             _runtime.LOGGER.error(f"No datachannel manager for WS upgrade, session {session_id}")
@@ -11606,7 +11620,7 @@ class WebRTCManager:
         if not ws_url:
             _runtime.LOGGER.info(
                 "WebSocket upgrade refused by route policy for %s (ID: %s)",
-                url,
+                log_url,
                 request_id,
             )
             await datachannel_manager.send_message(
@@ -11633,7 +11647,6 @@ class WebRTCManager:
 
         ws_conn = None
         try:
-            from urllib.parse import urlsplit
             parsed_ws_url = urlsplit(ws_url)
             ws_request_path = parsed_ws_url.path or "/"
             sanitized_headers = self._sanitize_forward_headers(headers, ws_url, websocket=True)
@@ -11677,7 +11690,8 @@ class WebRTCManager:
                     connect_kwargs["server_hostname"] = parsed_ws_url.hostname
 
             ws_conn = await websockets.connect(ws_url, **connect_kwargs)
-            _runtime.LOGGER.info(f"WebSocket proxy connected to {ws_url} (ID: {request_id})")
+            log_target = log_url if is_imported_preview else ws_url
+            _runtime.LOGGER.info(f"WebSocket proxy connected to {log_target} (ID: {request_id})")
 
             await datachannel_manager.send_message(
                 _runtime.create_http_ws_upgrade_message(
@@ -11711,7 +11725,7 @@ class WebRTCManager:
                     )
                     await datachannel_manager.send_message(relay_message)
             except websockets.exceptions.ConnectionClosed as cc:
-                _runtime.LOGGER.info(f"WebSocket closed for {ws_url}: {cc.code} {cc.reason}")
+                _runtime.LOGGER.info(f"WebSocket closed for {log_target}: {cc.code} {'' if is_imported_preview else cc.reason}")
             finally:
                 self._cleanup_stale_ws_fragments(request_id=request_id)
                 try:
@@ -11730,7 +11744,8 @@ class WebRTCManager:
                     self._ws_session_requests[session_id].discard(request_id)
 
         except Exception as e:
-            _runtime.LOGGER.error(f"WebSocket proxy error for {url} (ID: {request_id}): {e}")
+            detail = type(e).__name__ if is_imported_preview else str(e)
+            _runtime.LOGGER.error(f"WebSocket proxy error for {log_url} (ID: {request_id}): {detail}")
             if ws_conn:
                 try:
                     await ws_conn.close()

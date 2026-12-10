@@ -142,12 +142,17 @@ def build_agent_directory_entry(
 ) -> Dict[str, Any]:
     """Build a stable user-facing directory entry for an installed agent."""
     runtime_name = resolve_runtime_agent_name(agent_name)
-    display_name = format_agent_display_name(runtime_name)
-    prompt_description = load_agent_prompt_description(
-        agent_name,
-        frontend_entry=frontend_entry,
-        agents_root=agents_root,
-    )
+    frontend = frontend_entry or {}
+    if frontend.get("imported_app") is True:
+        display_name = str(frontend["title"])
+        prompt_description = str(frontend["description"])
+    else:
+        display_name = format_agent_display_name(runtime_name)
+        prompt_description = load_agent_prompt_description(
+            agent_name,
+            frontend_entry=frontend_entry,
+            agents_root=agents_root,
+        )
 
     return {
         "agent_name": runtime_name,

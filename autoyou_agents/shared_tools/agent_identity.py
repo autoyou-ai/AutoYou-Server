@@ -45,6 +45,7 @@ _RUNTIME_AGENT_NAME_OVERRIDES = {
     "admin_agent": "autoyou_admin_agent",
     "ads_watching_agent": "autoyou_ads_watching_agent",
     "agent_builder_agent": "autoyou_agent_builder_agent",
+    "app_builder_agent": "autoyou_app_builder_agent",
     "antigravity_desktop_agent": "antigravity_agent",
     "music_agent": "autoyou_music_agent",
     "media_agent": "autoyou_media_agent",

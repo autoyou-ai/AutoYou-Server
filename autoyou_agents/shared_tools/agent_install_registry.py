@@ -76,6 +76,7 @@ DEFAULT_AGENT_INSTALL_STATES: Dict[str, bool] = {
     "admin_agent": True,
     "ads_watching_agent": True,
     "agent_builder_agent": False,    # Opt-in: advanced scaffolding tool
+    "app_builder_agent": False,      # Inherits the Website Builder default for the runtime
     "antigravity_agent": False,      # Opt-in: Antigravity desktop and CLI bridge
     "assistant_agent": True,         # Acts only on wake-word Assistant mode turns (off until enabled)
     "music_agent": True,
@@ -151,6 +152,7 @@ def _runtime_default_install_states(
         and env.get("AUTOYOU_NATIVE_OWNED_SERVER") == "1"
     ):
         defaults.update(dict.fromkeys(WINDOWS_V2_FULL_EXTRA_DEFAULT_AGENTS, True))
+    defaults["app_builder_agent"] = defaults["website_agent"]
     return defaults
 
 

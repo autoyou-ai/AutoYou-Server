@@ -50,6 +50,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response, Streamin
 from autoyou_agents.shared_tools.agent_input_ux import AgentHTMLResponse as HTMLResponse
 
 from shared.ui_theme import get_ui_theme, normalize_ui_theme, set_ui_theme
+from shared.html_rendering import serialize_inline_json
 from shared.url_hosts import host_matches, social_platform
 from autoyou_agents.shared_tools.scheduler_mission_control import install_agent_website_auth
 from shared.remote_access_policy import (
@@ -338,8 +339,7 @@ class PageFeedService:
 
     @staticmethod
     def _serialize_inline_json(payload: Any) -> str:
-        # Escape markup characters so saved titles can never close the script tag.
-        return json.dumps(payload).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+        return serialize_inline_json(payload)
 
     @staticmethod
     def _blob_api_url(blob_id: str, *, preview: bool = False, download: bool = False) -> str:

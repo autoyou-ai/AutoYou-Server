@@ -1625,6 +1625,7 @@ verify_packaged_backend_imports() {
     else
         runtime_verify_args+=(
             --verify-runtime-import "autoyou_agents.agent_builder_agent.website.backend.app"
+            --verify-runtime-import "autoyou_agents.app_builder_agent.website.backend.app"
             --verify-runtime-import "autoyou_agents.education_agent.website.backend.app"
             --verify-runtime-import "autoyou_agents.reminders_agent.website.backend.app"
             --verify-runtime-import "autoyou_agents.skills_agent.website.backend.app"

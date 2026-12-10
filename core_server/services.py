@@ -1084,6 +1084,20 @@ def _startup_services_are_skipped() -> bool:
     return runtime.os.getenv("AUTOYOU_SKIP_STARTUP_SERVICES", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _telegram_link_needs_bot_when_startup_services_are_skipped(config: Any) -> bool:
+    """Telegram Link is how other devices reach this computer, so it is not an optional integration.
+
+    The native app defers messaging partners at startup. Its own server must still answer
+    Telegram Link after a restart when a computer bot is saved and Telegram Link is on.
+    """
+    from shared import telegram_link
+
+    try:
+        return telegram_link.link_enabled(config)
+    except Exception:
+        return False
+
+
 def _start_ai_when_startup_services_are_skipped() -> bool:
     runtime = _runtime()
     return (_startup_services_are_skipped()
@@ -1129,6 +1143,11 @@ async def _initialize_services_on_startup() -> None:
                 if _start_ai_when_startup_services_are_skipped() and runtime.should_start_ai_agent_server():
                     runtime.schedule_ai_agent_server_autostart()
                 await runtime.sync_managed_frontend_backends()
+            if _telegram_link_needs_bot_when_startup_services_are_skipped(runtime.STATE.config):
+                try:
+                    await runtime.start_or_restart_telegram()
+                except Exception as e:
+                    runtime.LOGGER.warning(f"Failed to start the Telegram bot for Telegram Link: {e}")
             runtime.STATE.initialized_services_on_startup = True
             runtime._update_startup_status(
                 status="complete",
@@ -2655,6 +2674,7 @@ def _schedule_ai_runtime_warmup(runtime: Any, probe_host: str) -> None:
         api_base: Optional[str] = None
         model: Optional[str] = None
         num_ctx: Optional[int] = None
+        resolve_num_ctx = None
         provider = str(runtime.os.getenv("AI_PROVIDER", "") or "").strip().lower()
         if provider == "ollama":
             candidate = str(runtime.os.getenv("OLLAMA_API_BASE", "http://localhost:11434") or "").strip()
@@ -2667,13 +2687,22 @@ def _schedule_ai_runtime_warmup(runtime: Any, probe_host: str) -> None:
                 model = runtime._normalize_ollama_model_reference(
                     effective_ollama_model(runtime.os.getenv("OLLAMA_MODEL", runtime.DEFAULT_WIZARD_MODEL))
                 )
-                num_ctx = _warmup_num_ctx(runtime, model)
+                behavior = (runtime.STATE.config or {}).get("model_behavior") or {}
+                try:
+                    pinned = int(behavior.get("num_ctx") or 0)
+                except (AttributeError, TypeError, ValueError):
+                    pinned = 0
+                if pinned > 0:
+                    num_ctx = pinned
+                else:
+                    resolve_num_ctx = lambda: _warmup_num_ctx(runtime, model)
         ai_warmup.schedule(
             host=probe_host,
             port=runtime.AI_AGENT_SERVER_PORT,
             ollama_api_base=api_base,
             ollama_model=model,
             num_ctx=num_ctx,
+            resolve_num_ctx=resolve_num_ctx,
             log=runtime.LOGGER.info,
         )
     except Exception as exc:

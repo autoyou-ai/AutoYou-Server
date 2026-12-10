@@ -24,6 +24,7 @@ REMOTE_ACCESS_VIEWER = "viewer"
 REMOTE_ACCESS_EDITOR = "editor"
 REMOTE_ACCESS_ADMIN = "admin"
 REMOTE_ACCESS_ROLES = (REMOTE_ACCESS_VIEWER, REMOTE_ACCESS_EDITOR, REMOTE_ACCESS_ADMIN)
+APP_BUILDER_PREVIEW_PREFIX = "/agent/app_builder_agent/runtime/"
 
 #: Stamped by AutoYou on every browser request it forwards for a device that is
 #: not this computer: ``webrtc`` from a paired client's DataChannel,
@@ -94,6 +95,18 @@ def request_remote_access_role(request: Any) -> str:
     ):
         return normalize_remote_access_role(headers.get("X-AutoYou-Remote-Access-Role"))
     return REMOTE_ACCESS_VIEWER
+
+
+def request_can_build_apps(request: Any) -> bool:
+    """Require the local operator or an owner device with the admin browser role."""
+    if not _request_has_loopback_peer(request):
+        return False
+    headers = getattr(request, "headers", None) or {}
+    via = headers.get(REMOTE_BROWSER_HEADER)
+    if not via:
+        return not any(headers.get(name) for name in REMOTE_BROWSER_IDENTITY_HEADERS)
+    return (via == REMOTE_BROWSER_VIA_WEBRTC and headers.get(DEVICE_OWNERSHIP_HEADER) == DEVICE_OWN
+            and request_remote_access_role(request) == REMOTE_ACCESS_ADMIN)
 
 
 def normalize_device_ownership(value: Any) -> str:

@@ -42,7 +42,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 _ORIG_REQUESTS_REQUEST = requests.request
-from autoyou_agents.shared_tools.agent_directory import build_agent_directory_payload
+from autoyou_agents.shared_tools.agent_directory import build_agent_directory_entry, build_agent_directory_payload
 from autoyou_agents.shared_tools.frontend_registry import load_frontend_registry
 from shared.agent_apps import category_summary, describe_agent_app, render_agent_apps_page
 from autoyou_agents.shared_tools.agent_identity import (
@@ -57,6 +57,7 @@ from shared.remote_access_policy import (
     normalize_remote_access_role,
     remote_access_denial_message,
     remote_http_request_allowed,
+    request_can_build_apps,
 )
 from shared.lan_direct_access import PASS_COOKIE_NAME, REDEEM_PATH, safe_next_path
 from shared.request_logging import install_route_aware_request_logging
@@ -69,6 +70,7 @@ from shared.url_safety import (
     safe_follow_redirects,
 )
 from shared.http_errors import internal_error_message
+from shared.html_rendering import rewrite_agent_html_attributes, serialize_inline_json
 
 __debug_provenance_b__ = "AUTOYOU-PROVENANCE-B-yearly-2d657c5918cf8e9f4e95664b"
 
@@ -341,7 +343,7 @@ class AutoYouPageService:
 
     @staticmethod
     def _serialize_inline_json(payload: Any) -> str:
-        return json.dumps(payload).replace("</", "<\\/")
+        return serialize_inline_json(payload)
 
     def _default_browser_path(self) -> str:
         """Resolve the browser home path from the registry's default_agent.
@@ -388,12 +390,29 @@ class AutoYouPageService:
             frontends.append(entry)
         return {**payload, "frontends": frontends}
 
-    def _load_agent_frontends(self) -> Dict[str, Any]:
+    @staticmethod
+    def _imported_app_frontends(raw_frontends: Any) -> list[dict]:
+        if not isinstance(raw_frontends, list) or not any(
+            isinstance(item, dict) and item.get("agent_name") == "app_builder_agent" and item.get("proxy_port")
+            for item in raw_frontends
+        ):
+            return []
+        from autoyou_agents.app_builder_agent.builds import catalog_entries
+
+        return catalog_entries()
+
+    def _load_agent_frontends(self, *, app_builder_owner: bool = True) -> Dict[str, Any]:
         payload = self._load_live_frontend_registry()
         raw_frontends = payload.get("frontends", [])
+        if not isinstance(raw_frontends, list):
+            raw_frontends = []
+        if app_builder_owner:
+            raw_frontends = [*raw_frontends, *self._imported_app_frontends(raw_frontends)]
         normalized_frontends = []
-        for item in raw_frontends if isinstance(raw_frontends, list) else []:
+        for item in raw_frontends:
             if not isinstance(item, dict):
+                continue
+            if item.get("agent_name") == "app_builder_agent" and not app_builder_owner:
                 continue
             normalized = dict(item)
             launch_path = str(
@@ -426,12 +445,13 @@ class AutoYouPageService:
             normalized_frontends.append(normalized)
         normalized_frontends.sort(
             key=lambda item: (
-                format_agent_display_name(item.get("agent_name")).casefold(),
+                str(item.get("title") or "").casefold() if item.get("imported_app")
+                else format_agent_display_name(item.get("agent_name")).casefold(),
                 str(item.get("agent_name") or "").casefold(),
             )
         )
         for item in normalized_frontends:
-            item["display_name"] = format_agent_display_name(item.get("agent_name"))
+            item["display_name"] = item["title"] if item.get("imported_app") else format_agent_display_name(item.get("agent_name"))
             item["app"] = describe_agent_app(item)
         return {
             "success": True,
@@ -536,8 +556,8 @@ class AutoYouPageService:
             return None
         return score
 
-    def _search_agent_frontends(self, query: str, *, limit: int) -> Dict[str, Any]:
-        payload = self._load_agent_frontends()
+    def _search_agent_frontends(self, query: str, *, limit: int, app_builder_owner: bool = True) -> Dict[str, Any]:
+        payload = self._load_agent_frontends(app_builder_owner=app_builder_owner)
         normalized_query = self._normalize_agent_search_text(query)
         frontends = payload.get("frontends") if isinstance(payload.get("frontends"), list) else []
         total = len(frontends)
@@ -563,12 +583,22 @@ class AutoYouPageService:
         payload["total"] = total
         return payload
 
-    def _load_agent_directory(self) -> Dict[str, Any]:
+    def _load_agent_directory(self, *, app_builder_owner: bool = False) -> Dict[str, Any]:
         registry = self._load_live_frontend_registry()
-        return build_agent_directory_payload(
+        directory = build_agent_directory_payload(
             frontend_registry=registry,
             installed_only=True,
         )
+        if app_builder_owner:
+            for frontend in self._imported_app_frontends(registry.get("frontends")):
+                name = frontend["agent_name"]
+                if name in directory["agent_names"]:
+                    continue
+                entry = build_agent_directory_entry(name, frontend_entry=frontend)
+                directory["agents"].append({**entry, "installed": True})
+                directory["agent_names"].append(name)
+                directory["installed_agents"].append(name)
+        return directory
 
     def _frontend_registry_map(self) -> Dict[str, Dict[str, Any]]:
         registry = self._load_live_frontend_registry()
@@ -646,47 +676,7 @@ class AutoYouPageService:
         """
         import re as _re
         prefix = f"/agent/{agent_name}"
-        prefix_b = prefix.encode("utf-8")
-        page_service_paths = (
-            b"/websites",
-            b"/agent-websites",
-            b"/agent-frontends",
-            b"/api/websites",
-            b"/api/agent-websites",
-            b"/api/agent-frontends",
-            b"/api/agent-directory",
-        )
-
-        def _is_page_service_path(path: bytes) -> bool:
-            return any(
-                path == candidate or path.startswith(candidate + separator)
-                for candidate in page_service_paths
-                for separator in (b"/", b"?", b"#")
-            )
-
-        # Step 1: rewrite absolute-path attributes - two passes (double/single
-        # quotes) so we capture the full path and can skip already-prefixed or
-        # protocol-relative ("//") values without backreference headaches.
-        def _make_attr_rewriter(quote: bytes) -> "_re.Pattern[bytes]":
-            q = _re.escape(quote)
-            return _re.compile(
-                b"((?:src|href|action)\\s*=\\s*" + q + b")(/[^" + quote + b"]*)" + q,
-                _re.IGNORECASE,
-            )
-        def _rewrite_attr(quote: bytes) -> "Callable":
-            def _sub(m: "_re.Match[bytes]") -> bytes:
-                path = m.group(2)
-                if (
-                    path.startswith(b"//")
-                    or path.startswith(prefix_b)
-                    or path.startswith(b"/agent/")
-                    or _is_page_service_path(path)
-                ):
-                    return m.group(0)
-                return m.group(1) + prefix_b + path + quote
-            return _sub
-        for _q in (b'"', b"'"):
-            html_bytes = _make_attr_rewriter(_q).sub(_rewrite_attr(_q), html_bytes)
+        html_bytes = rewrite_agent_html_attributes(html_bytes, prefix)
 
         # Step 2+3: build and inject the <base> + JS shim right after <head>.
         # The shim patches every mechanism by which the admin UI (or any agent
@@ -902,6 +892,10 @@ class AutoYouPageService:
         if websockets is None:
             await websocket.close(code=1011, reason="WebSocket proxy unavailable")
             return
+        imported_app = agent_name == "app_builder_agent"
+        if imported_app and (not proxy_path.startswith("runtime/") or not request_can_build_apps(websocket)):
+            await websocket.close(code=1008, reason=AGENT_WEBSITE_PUBLIC_DETAIL)
+            return
 
         home_network_role = None
         if self._is_home_network_browser(websocket.client.host if websocket.client else ""):
@@ -937,6 +931,8 @@ class AutoYouPageService:
             return
 
         target_path = f"/{proxy_path}" if proxy_path else "/"
+        if imported_app:
+            target_path = quote(target_path, safe="/")
         target_url = f"ws://127.0.0.1:{proxy_port}{target_path}"
         if websocket.url.query:
             target_url = f"{target_url}?{websocket.url.query}"
@@ -947,7 +943,7 @@ class AutoYouPageService:
             if item.strip()
         ]
         connect_kwargs: Dict[str, Any] = {
-            "max_size": None,
+            "max_size": 2 * 1024 * 1024 if imported_app else None,
             "subprotocols": requested_protocols or None,
         }
         if agent_name == "games_agent":
@@ -1009,13 +1005,19 @@ class AutoYouPageService:
                 )
                 for task in pending:
                     task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
                 for task in done:
                     with suppress(Exception):
                         task.result()
+                if imported_app and upstream.close_code and upstream.close_code != 1006:
+                    with suppress(RuntimeError, WebSocketDisconnect):
+                        await websocket.close(code=upstream.close_code)
         except WebSocketDisconnect:
             return
         except Exception as exc:
-            LOGGER.warning("Agent website WebSocket proxy failed for %s: %s", agent_name, exc)
+            LOGGER.warning("Agent website WebSocket proxy failed for %s: %s", agent_name,
+                           type(exc).__name__ if imported_app else exc)
             with suppress(Exception):
                 await websocket.close(code=1011, reason=AGENT_WEBSITE_PUBLIC_DETAIL)
 
@@ -1051,17 +1053,32 @@ class AutoYouPageService:
                 reason=f"Frontend registry entry has no valid proxy port (value={raw_proxy_port!r}).",
             )
 
+        is_preview = agent_name == "app_builder_agent" and proxy_path.startswith("runtime/")
         target_path = f"/{proxy_path}" if proxy_path else "/"
+        if is_preview:
+            target_path = quote(target_path, safe="/")
         target_url = f"http://127.0.0.1:{proxy_port}{target_path}"
         if request.url.query:
             target_url = f"{target_url}?{request.url.query}"
 
-        body = await request.body()
+        if agent_name == "app_builder_agent":
+            if not request_can_build_apps(request):
+                return self._agent_website_fail_closed(request, agent_name=agent_name, reason="App Builder requires owner access.")
+            maximum = 2 * 1024 * 1024 if is_preview else 384 * 1024
+            buffered = bytearray()
+            async for part in request.stream():
+                if len(buffered) + len(part) > maximum:
+                    return JSONResponse({"detail": "The request exceeds the App Builder size limit."}, status_code=413)
+                buffered.extend(part)
+            body = bytes(buffered)
+        else:
+            body = await request.body()
         lowered_target_path = target_path.lower()
         is_media_stream = request.method.upper() != "HEAD" and any(
             marker in lowered_target_path
             for marker in ("/api/stream/", "/api/download/", "/api/blob/", "/api/media/", "/media/")
         )
+        wants_events = is_preview and request.method == "GET" and "text/event-stream" in request.headers.get("accept", "").lower()
         request_kwargs = {
             "headers": self._proxy_request_headers(
                 dict(request.headers),
@@ -1072,7 +1089,7 @@ class AutoYouPageService:
             "allow_redirects": False,
             "timeout": 30,
         }
-        if is_media_stream:
+        if is_media_stream or wants_events:
             request_kwargs["stream"] = True
             request_kwargs["headers"]["Accept-Encoding"] = "identity"
         try:
@@ -1091,7 +1108,7 @@ class AutoYouPageService:
             )
 
         content_type = (upstream.headers.get("content-type") or "").lower()
-        if is_media_stream and "text/html" not in content_type:
+        if (is_media_stream and "text/html" not in content_type) or (wants_events and "text/event-stream" in content_type):
             response_headers = self._proxy_response_headers(dict(upstream.headers), agent_name)
             if upstream.headers.get("content-length"):
                 response_headers["Content-Length"] = str(upstream.headers["content-length"])
@@ -1111,7 +1128,7 @@ class AutoYouPageService:
             )
 
         content = b"" if request.method.upper() == "HEAD" else upstream.content
-        if content and "text/html" in content_type:
+        if content and "text/html" in content_type and not is_preview:
             content = self._inject_agent_proxy_shim(content, agent_name)
 
         response_headers = self._proxy_response_headers(dict(upstream.headers), agent_name)
@@ -1128,9 +1145,9 @@ class AutoYouPageService:
             response.headers["Expires"] = "0"
         return response
 
-    def _render_agent_frontends_page(self, query: str = "") -> str:
+    def _render_agent_frontends_page(self, query: str = "", *, app_builder_owner: bool = True) -> str:
         """The Agent Apps store page, first-painted from the live registry."""
-        payload = self._load_agent_frontends()
+        payload = self._load_agent_frontends(app_builder_owner=app_builder_owner)
         return render_agent_apps_page(payload, server_name=payload.get("server_name") or "", query=query)
 
     def _setup_app(self) -> None:
@@ -1210,7 +1227,7 @@ class AutoYouPageService:
         @self.app.get("/agent-websites", response_class=HTMLResponse)
         async def agent_websites_page(request: Request):
             query = str(request.query_params.get("q") or "")[:AGENT_WEBSITES_QUERY_MAX_LENGTH]
-            page = await asyncio.to_thread(self._render_agent_frontends_page, query)
+            page = await asyncio.to_thread(self._render_agent_frontends_page, query, app_builder_owner=request_can_build_apps(request))
             return _no_store_html_response(content=page)
 
         @self.app.get("/agent-frontends", response_class=HTMLResponse)
@@ -1219,8 +1236,8 @@ class AutoYouPageService:
 
         @self.app.get("/api/websites")
         @self.app.get("/api/agent-websites")
-        async def api_agent_websites():
-            payload = await asyncio.to_thread(self._load_agent_frontends)
+        async def api_agent_websites(request: Request):
+            payload = await asyncio.to_thread(self._load_agent_frontends, app_builder_owner=request_can_build_apps(request))
             return JSONResponse(
                 payload,
                 status_code=200,
@@ -1277,7 +1294,8 @@ class AutoYouPageService:
                     status_code=422,
                     headers=response_headers,
                 )
-            payload = await asyncio.to_thread(self._search_agent_frontends, query, limit=limit)
+            payload = await asyncio.to_thread(self._search_agent_frontends, query, limit=limit,
+                                              app_builder_owner=request_can_build_apps(request))
             return JSONResponse(payload, status_code=200, headers=response_headers)
 
         @self.app.options("/api/websites")
@@ -1292,8 +1310,8 @@ class AutoYouPageService:
             )
 
         @self.app.get("/api/agent-frontends")
-        async def api_agent_frontends():
-            payload = await asyncio.to_thread(self._load_agent_frontends)
+        async def api_agent_frontends(request: Request):
+            payload = await asyncio.to_thread(self._load_agent_frontends, app_builder_owner=request_can_build_apps(request))
             return JSONResponse(payload, status_code=200)
 
         @self.app.get("/api/ui/theme")
@@ -1314,10 +1332,10 @@ class AutoYouPageService:
             return JSONResponse({"success": True, "theme": saved_theme})
 
         @self.app.get("/api/agent-directory")
-        async def api_agent_directory():
-            payload = await asyncio.to_thread(self._load_agent_directory)
+        async def api_agent_directory(request: Request):
+            payload = await asyncio.to_thread(self._load_agent_directory, app_builder_owner=request_can_build_apps(request))
             status_code = 200 if payload.get("success") else 500
-            return JSONResponse(payload, status_code=status_code)
+            return JSONResponse(payload, status_code=status_code, headers={"Cache-Control": "private, no-store"})
 
         @self.app.get("/agent/{agent_name}")
         async def agent_frontend_root(request: Request, agent_name: str):

@@ -18,6 +18,7 @@ import pytest
 from google.adk.agents import Agent
 from google.adk.models.lite_llm import LiteLlm, LiteLLMClient
 from google.adk.models.llm_request import LlmRequest
+from google.adk.runners import InMemoryRunner
 from google.genai import types
 from litellm import ModelResponse
 from PIL import Image
@@ -383,6 +384,71 @@ def test_initialize_root_agent_does_not_fallback_to_sub_agents_when_agenttool_wr
     assert "autoyou_memory_agent" in tool_names
     assert "autoyou_internet_agent" not in tool_names
     assert sub_agent_names == set()
+
+
+@pytest.mark.parametrize("custom_prompt", [False, True])
+async def test_opening_greeting_sends_no_specialist_context_to_ollama(monkeypatch, custom_prompt):
+    from autoyou_agents.litellm_ollama_adapter import context_window_budget
+    from autoyou_agents.shared_tools.agent_install_registry import (
+        DEFAULT_AGENT_INSTALL_STATES, WINDOWS_V2_FULL_EXTRA_DEFAULT_AGENTS,
+    )
+    from autoyou_agents.shared_tools.conversation_context import estimate_request_tokens
+    from shared import intent_router
+
+    calls = []
+    model = "synthetic-text:3b"
+    monkeypatch.setenv("AI_PROVIDER", "ollama")
+    monkeypatch.setenv("AUTOYOU_TWO_STAGE_ROUTER", "1")
+    monkeypatch.setattr(root_agent_module, "get_model_config", lambda _: LiteLlm(
+        model=f"ollama_chat/{model}", api_base="http://127.0.0.1:9", num_ctx=4096,
+    ))
+    monkeypatch.setattr(root_agent_module, "get_service_manager", lambda: SimpleNamespace(
+        config=SimpleNamespace(internet_search_enabled=False, audio_playback_enabled=False),
+    ))
+    monkeypatch.setattr(root_agent_module, "_reload_prompt_from_disk", lambda: None)
+    enabled = sorted({name for name, installed in DEFAULT_AGENT_INSTALL_STATES.items() if installed}
+                     | WINDOWS_V2_FULL_EXTRA_DEFAULT_AGENTS
+                     | {"website_agent", "app_builder_agent"})
+    monkeypatch.setattr(root_agent_module, "get_installed_agent_names", lambda **_: enabled)
+    monkeypatch.setattr(root_agent_module, "_load_agent_factory", lambda name: (
+        lambda _: _dummy_agent(root_agent_module.resolve_runtime_agent_name(name))
+    ))
+    monkeypatch.setattr(intent_router, "classify_intent", lambda *_: {})
+    if custom_prompt:
+        monkeypatch.setattr(root_agent_module.root_prompt, "AGENT_INSTRUCTION",
+                            root_agent_module.root_prompt.AGENT_INSTRUCTION + "\n\nCall me Captain Fixture.")
+
+    async def record(_client, request, **_kwargs):
+        payload = json.loads(request.content)
+        calls.append(payload)
+        return httpx.Response(200, request=request, json={
+            "model": model, "message": {"role": "assistant", "content": "Hello!"},
+            "done": True, "done_reason": "stop",
+        })
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", record)
+    agent = root_agent_module.initialize_root_agent()
+    runner = InMemoryRunner(agent=agent, app_name="opening_greeting_fixture")
+    session = await runner.session_service.create_session(app_name=runner.app_name, user_id="synthetic")
+    for text in ("hi", "Tell me a joke."):
+        content = types.Content(role="user", parts=[types.Part(text=text)])
+        events = [event async for event in runner.run_async(user_id="synthetic", session_id=session.id, new_message=content)]
+        assert any(event.is_final_response() for event in events)
+
+    assert len(calls) == 2 and all(call["options"]["num_ctx"] == 4096 for call in calls)
+    greeting, follow_up = calls
+    system = next(message["content"] for message in greeting["messages"] if message["role"] == "system")
+    assert "[SYSTEM CLOCK]" in system
+    assert follow_up["tools"]
+    if custom_prompt:
+        assert "Call me Captain Fixture." in system and greeting["tools"]
+    else:
+        assert not greeting.get("tools") and "route_to_specialist" not in system
+        assert "autoyou_app_builder_agent" not in system and len(system) < 1500
+        estimate = estimate_request_tokens(follow_up["messages"], follow_up["tools"])
+        assert estimate < context_window_budget(4096, follow_up["options"].get("num_predict"))
+        assert any(message.get("content") == "hi" for message in follow_up["messages"])
+    assert "autoyou_app_builder_agent" in json.dumps(follow_up["tools"])
 
 
 def test_initialize_root_agent_wraps_desktop_bridges_as_tools_for_ollama(monkeypatch):

@@ -51,7 +51,10 @@ from routers.cloud import register_routes as register_cloud_routes
 from routers.mcp import register_routes as register_mcp_routes
 from routers.peer_rendezvous import register_routes as register_peer_rendezvous_routes
 from routers.moderation import register_routes as register_moderation_routes
-from routers.website_gateway import register_routes as register_website_gateway_routes
+from routers.website_gateway import (
+    WebsiteGatewayCORSMiddleware,
+    register_routes as register_website_gateway_routes,
+)
 from routers.assistant_mode import register_routes as register_assistant_mode_routes
 from routers.assistant_devices import register_routes as register_assistant_device_routes
 from routers.ai_opt_out import register_ai_opt_out_routes
@@ -3396,6 +3399,10 @@ MANAGED_FRONTEND_APPS: Dict[str, Dict[str, Any]] = {
         "app_import": "autoyou_agents.agent_builder_agent.website.backend.app:app",
         "default_port": 8085,
     },
+    "app_builder_agent": {
+        "app_import": "autoyou_agents.app_builder_agent.website.backend.app:app",
+        "default_port": 8123,
+    },
     "hosting_agent": {
         "app_import": "autoyou_agents.hosting_agent.website.backend.app:app",
         "default_port": 8089,
@@ -3508,6 +3515,7 @@ FRONTEND_DEFAULT_ENABLEMENT: Dict[str, bool] = {
     agent_name: FRONTEND_DEFAULT_ENABLEMENT_OVERRIDES.get(agent_name, True)
     for agent_name in ("admin_agent", *MANAGED_FRONTEND_APPS)
 }
+FRONTEND_DEFAULT_ENABLEMENT["app_builder_agent"] = FRONTEND_DEFAULT_ENABLEMENT["website_agent"]
 
 FRONTEND_CONTROL_LABELS: Dict[str, str] = {
     "admin_agent": "Admin Website",
@@ -3524,6 +3532,7 @@ FRONTEND_CONTROL_LABELS: Dict[str, str] = {
     "location_agent": "Location Timeline",
     "website_agent": "Website Builder",
     "agent_builder_agent": "Agent Builder",
+    "app_builder_agent": "App Builder",
     "games_agent": "Games",
     "skills_agent": "Skills Manager",
     "remote_desktop_agent": "Remote Desktop",
@@ -3553,6 +3562,7 @@ AGENT_WEBSITE_ROUTE_MODES = {
 # These websites rely on their own root-relative assets, so an old persisted
 # path-proxy preference must not silently move them off their advertised port.
 AGENT_FRONTEND_REQUIRED_DIRECT_FORWARD = {"admin_agent", "ads_watching_agent"}
+AGENT_FRONTEND_REQUIRED_PATH_PROXY = {"app_builder_agent"}
 
 FRONTEND_CONTROL_HELP: Dict[str, str] = {
     "assistant_agent": (
@@ -3595,6 +3605,10 @@ FRONTEND_CONTROL_HELP: Dict[str, str] = {
     "agent_builder_agent": (
         "Publish the Agent Builder chat website for scaffolding, developing, and "
         "publishing new agents. Enabled by default after this agent is installed."
+    ),
+    "app_builder_agent": (
+        "Open App Builder to import projects into isolated containers and launch them from Website Apps. "
+        "Build controls require owner access."
     ),
     "games_agent": (
         "Publish the Game Studio host launcher and engine bridge for native iOS and Android "
@@ -8630,7 +8644,8 @@ def _build_boot_sweep_runtime_script(config: Dict[str, Any]) -> str:
     return script.replace("__BOOT_SWEEP_CONFIG__", config_json)
 
 admin_app.add_middleware(
-    CORSMiddleware,
+    WebsiteGatewayCORSMiddleware,
+    gateway=WEBSITE_GATEWAY,
     allow_origins=["http://localhost", "http://127.0.0.1"],
     allow_credentials=True,
     allow_methods=["*"],
@@ -9089,6 +9104,9 @@ async def _csrf_origin_guard(request: "Request", call_next):
 
         method = (request.method or "").upper()
         if method not in _CSRF_PROTECTED_METHODS:
+            return await call_next(request)
+
+        if WEBSITE_GATEWAY.app_preview_admits(request):
             return await call_next(request)
 
         raw_path = (request.url.path or "").rstrip("/") or "/"
@@ -9790,6 +9808,8 @@ def _get_agent_frontend_route_mode(
     normalized = package_agent_name(agent_name)
     if normalized in AGENT_FRONTEND_REQUIRED_DIRECT_FORWARD:
         return AGENT_WEBSITE_ROUTE_MODE_DIRECT_FORWARD
+    if normalized in AGENT_FRONTEND_REQUIRED_PATH_PROXY:
+        return AGENT_WEBSITE_ROUTE_MODE_PATH_PROXY
 
     configured_entry = _agent_frontend_config_entry(normalized, cfg=cfg) if cfg is not None else None
     if isinstance(configured_entry, dict) and "route_mode" in configured_entry:
@@ -9819,6 +9839,8 @@ def _set_agent_frontend_route_mode(
     normalized_mode = _normalize_agent_website_route_mode(route_mode)
     if normalized in AGENT_FRONTEND_REQUIRED_DIRECT_FORWARD and normalized_mode != AGENT_WEBSITE_ROUTE_MODE_DIRECT_FORWARD:
         raise ValueError(f"{normalized} uses direct same-port routing when its website is enabled")
+    if normalized in AGENT_FRONTEND_REQUIRED_PATH_PROXY and normalized_mode != AGENT_WEBSITE_ROUTE_MODE_PATH_PROXY:
+        raise ValueError(f"{normalized} requires the protected AutoYou website path")
 
     target_cfg = cfg if cfg is not None else (STATE.config or _default_config())
     frontends_cfg = target_cfg.get("agent_frontends")
@@ -11665,7 +11687,7 @@ def _build_agent_frontend_control(
                 "value": AGENT_WEBSITE_ROUTE_MODE_DIRECT_FORWARD,
                 "label": "Direct same-port",
                 "description": "Ask clients to mirror this website on its own localhost port for apps that need root-relative paths.",
-                "disabled": False,
+                "disabled": normalized in AGENT_FRONTEND_REQUIRED_PATH_PROXY,
             },
         ],
         "direct_forward_port": route_port if route_mode == AGENT_WEBSITE_ROUTE_MODE_DIRECT_FORWARD and route_port > 0 else None,

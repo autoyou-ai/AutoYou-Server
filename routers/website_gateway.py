@@ -20,12 +20,16 @@ __copyright__ = "Copyright (c) 2026 OpenStorey LLC. All rights reserved."
 __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 
 
+import re
 from typing import Any, Callable, Dict
 
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, RedirectResponse
 
-from shared.remote_access_policy import REMOTE_BROWSER_IDENTITY_HEADERS
+from shared.remote_access_policy import (
+    APP_BUILDER_PREVIEW_PREFIX, REMOTE_BROWSER_IDENTITY_HEADERS, request_is_direct_loopback,
+)
 
 __debug_provenance_m__ = "AUTOYOU-PROVENANCE-M-of-86f51f3c616383a8ffc20d24"
 
@@ -47,6 +51,7 @@ WEBSITE_GATEWAY_PATHS = (
 
 # Routing state from the admin app; the page service routes the request again.
 _ADMIN_ROUTING_KEYS = frozenset({"endpoint", "path_params", "route", "router"})
+_PREVIEW_PATH = re.compile(re.escape(APP_BUILDER_PREVIEW_PREFIX) + r"[a-f0-9]{24}/[A-Za-z0-9_-]{32}/.*")
 
 
 class WebsiteGateway:
@@ -61,6 +66,19 @@ class WebsiteGateway:
             return None
         service = server.get_autoyou_page_service()
         return getattr(service, "app", None) if service is not None else None
+
+    def app_preview_admits(self, connection: HTTPConnection) -> bool:
+        # The isolated iframe cannot carry the admin session cookie. The App
+        # Builder backend checks the short-lived grant on each preview request.
+        path = str(connection.scope.get("path") or "")
+        if not _PREVIEW_PATH.fullmatch(path) or "\\" in path or any(part in {".", ".."} for part in path.split("/")):
+            return False
+        if not self.server._request_names_this_computer(connection):
+            return False
+        if request_is_direct_loopback(connection):
+            return True
+        return (not any(name in connection.headers for name in REMOTE_BROWSER_IDENTITY_HEADERS)
+                and self.server._published_loopback_request(connection))
 
     def forwarded_scope(self, scope: Dict[str, Any], connection: HTTPConnection) -> Dict[str, Any]:
         forwarded = {key: value for key, value in scope.items() if key not in _ADMIN_ROUTING_KEYS}
@@ -113,9 +131,9 @@ class WebsiteGateway:
 
     async def __call__(self, scope, receive, send) -> None:
         connection = HTTPConnection(scope)
-        signed_in = self.server._is_logged_in(connection)
+        admitted = self.server._is_logged_in(connection) or self.app_preview_admits(connection)
         if scope["type"] == "websocket":
-            app = self._page_service_app() if signed_in else None
+            app = self._page_service_app() if admitted else None
             if app is None:
                 await send({"type": "websocket.close", "code": 1008})
                 return
@@ -124,12 +142,12 @@ class WebsiteGateway:
 
         method = str(scope.get("method") or "GET").upper()
         path = str(scope.get("path") or "/")
-        if not signed_in and self.device_link_admits(scope, connection, method, path):
+        if not admitted and self.device_link_admits(scope, connection, method, path):
             app = self._page_service_app()
             if app is not None:
                 await app(self.device_scope(scope), receive, send)
                 return
-        if not signed_in:
+        if not admitted:
             wants_page = method in {"GET", "HEAD"} and "/api/" not in path
             response = (
                 RedirectResponse(url="/login", status_code=302)
@@ -147,6 +165,20 @@ class WebsiteGateway:
             await response(scope, receive, send)
             return
         await app(self.forwarded_scope(scope, connection), receive, send)
+
+
+class WebsiteGatewayCORSMiddleware(CORSMiddleware):
+    def __init__(self, app: Any, gateway: WebsiteGateway, **kwargs: Any):
+        super().__init__(app, **kwargs)
+        self.gateway = gateway
+
+    async def __call__(self, scope, receive, send) -> None:
+        # A sandboxed preview has its own credential-free CORS policy. The
+        # admin cookie and its CORS allowlist only apply to the owner's UI.
+        if scope["type"] == "http" and self.gateway.app_preview_admits(HTTPConnection(scope)):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 def register_routes(admin_app: Any, auth_app: Any, server: Any) -> Dict[str, Callable[..., Any]]:

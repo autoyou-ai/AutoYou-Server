@@ -136,6 +136,7 @@ def test_release_agent_defaults_match_public_private_policy():
         "voice_training_agent",
         "win_security_agent",
         "agent_builder_agent",
+        "app_builder_agent",
         "antigravity_agent",
         "claude_cli_agent",
         "claude_desktop_agent",
@@ -180,6 +181,23 @@ def test_productivity_defaults_are_scoped_to_full_packaged_windows_desktop(
     additions = {name for name in defaults if defaults[name] and not DEFAULT_AGENT_INSTALL_STATES[name]}
     expected = {"browser_agent", "coding_agent", "files_agent", "model_picker_agent", "organizer_agent"}
     assert additions == (expected if use_desktop_defaults else set())
+
+
+def test_app_builder_inherits_the_website_builder_default(tmp_path, monkeypatch):
+    import autoyou_agents.shared_tools.agent_install_registry as registry
+
+    root = tmp_path / "autoyou_agents"
+    for name in ("app_builder_agent", "website_agent"):
+        _write_agent_dir(root, name)
+    registry_path = tmp_path / "installed.json"
+    initial = registry.load_agent_install_registry(agents_root=root, registry_path=registry_path)
+    assert "app_builder_agent" in initial["available_agents"]
+    monkeypatch.setitem(DEFAULT_AGENT_INSTALL_STATES, "website_agent", True)
+    defaults = registry.load_agent_install_registry(agents_root=root, registry_path=registry_path)
+    assert {"website_agent", "app_builder_agent"} <= set(defaults["installed_agents"])
+    saved = registry.set_agent_installed("app_builder_agent", False, agents_root=root, registry_path=registry_path)
+    assert "website_agent" in saved["installed_agents"]
+    assert "app_builder_agent" in saved["available_agents"]
 
 
 def test_windows_desktop_defaults_preserve_saved_agent_choices(tmp_path, monkeypatch):

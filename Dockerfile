@@ -83,7 +83,8 @@ RUN PUPPETEER_SKIP_DOWNLOAD=1 npm ci --omit=dev --prefix ./node/whatsapp \
 # Create non-root user and set ownership of /app
 RUN groupadd --gid 1000 autoyou \
     && useradd --uid 1000 --gid autoyou --shell /bin/bash --create-home autoyou \
-    && chown -R autoyou:autoyou /app
+    && mkdir -p /home/autoyou/.local/share/AutoYou \
+    && chown -R autoyou:autoyou /home/autoyou /app
 
 # Copy the rest of the application source code with correct ownership
 COPY --chown=autoyou:autoyou . .
@@ -94,6 +95,7 @@ RUN test -f vendor/emotivoice/LICENSE \
 
 # Verify the installed pairing client without fetching or running an unsigned binary.
 RUN python scripts/download_tunnelmole.py --check-runtime
+COPY --from=docker:28.5.2-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d /usr/local/bin/docker /usr/local/bin/docker
 
 USER autoyou
 

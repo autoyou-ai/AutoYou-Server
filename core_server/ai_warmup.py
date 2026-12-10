@@ -15,7 +15,8 @@ its health check, so the first message does not pay for them.
   or a model call.
 - The model is loaded by a prompt-less `/api/generate`, with the same `num_ctx`
   the agent will ask for (a different context size would make Ollama load the
-  model again on the first chat) and the same keep-alive.
+  model again on the first chat) and the same keep-alive. Automatic sizing
+  waits for the agent tree to record its hardware-dependent choice first.
 - Ollama then reports (`/api/ps`) how much of the model went onto the GPU. A
   model partly on the CPU at this window is slow on every message, so a
   window half as big is recorded for it, and the next start uses that.
@@ -176,20 +177,30 @@ async def warm_ai_runtime(
     ollama_api_base: Optional[str] = None,
     ollama_model: Optional[str] = None,
     num_ctx: Optional[int] = None,
+    resolve_num_ctx: Optional[Callable[[], Optional[int]]] = None,
     log: Optional[Callable[..., None]] = None,
 ) -> Dict[str, Any]:
-    """Build the agent tree and load the model side by side; report how long each took."""
+    """Warm the agent tree and model in the background with matching context sizes."""
     if not warmup_enabled():
         return {"skipped": True}
-    jobs = [asyncio.to_thread(build_agent_tree, host, port)]
+    tree = asyncio.to_thread(build_agent_tree, host, port)
+    model_result = None
     if ollama_api_base and ollama_model:
-        jobs.append(asyncio.to_thread(load_ollama_model, ollama_api_base, ollama_model, num_ctx=num_ctx))
-    results = await asyncio.gather(*jobs)
-    report: Dict[str, Any] = {"agent_tree": results[0]}
-    if len(results) > 1:
-        loaded_model = str(results[1].get("name") or ollama_model)
-        report["model"] = {**results[1], "name": loaded_model, "num_ctx": num_ctx}
-        if results[1].get("ok") and context_sizing_mode() == "auto":
+        if resolve_num_ctx is not None:
+            tree_result = await tree
+            num_ctx = await asyncio.to_thread(resolve_num_ctx)
+            model_result = await asyncio.to_thread(load_ollama_model, ollama_api_base, ollama_model, num_ctx=num_ctx)
+        else:
+            tree_result, model_result = await asyncio.gather(
+                tree, asyncio.to_thread(load_ollama_model, ollama_api_base, ollama_model, num_ctx=num_ctx),
+            )
+    else:
+        tree_result = await tree
+    report: Dict[str, Any] = {"agent_tree": tree_result}
+    if model_result is not None:
+        loaded_model = str(model_result.get("name") or ollama_model)
+        report["model"] = {**model_result, "name": loaded_model, "num_ctx": num_ctx}
+        if model_result.get("ok") and context_sizing_mode() == "auto":
             placement = await asyncio.to_thread(limit_context_if_spilled, ollama_api_base, loaded_model, num_ctx)
             if placement is not None:
                 report["model"]["placement"] = placement

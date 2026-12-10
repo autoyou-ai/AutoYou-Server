@@ -324,10 +324,10 @@ def register_content_routes(app, authorize, prefix="/api/admin/content", worker=
         return json_response(await asyncio.to_thread(scan))
 
     @app.get(prefix + "/assets/{name}")
-    async def asset(name: str, request: Request):
-        denied = authorize(request)
-        if denied is not None:
-            return denied
+    async def asset(name: str):
+        # These fixed, bundled UI files contain no library data. They must load
+        # even when the content gate denies access, so the screen can explain
+        # the required sign-in/settings instead of remaining blank.
         if name not in {"content-library.js", "content-drop.js", "content-library.css", "content-motion.css", "open-motion-LICENSE.txt",
                         "content-store.js", "content-screen.js", "content-screen.css", "content-workspace.js", "admin-ui.css"}:
             raise HTTPException(404)

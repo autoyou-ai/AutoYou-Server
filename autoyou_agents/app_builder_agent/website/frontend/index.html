@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>App Builder</title>
+  <link rel="stylesheet" href="./assets/styles.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="./" aria-label="App Builder home"><span class="brand-mark" aria-hidden="true"></span>App Builder</a>
+    <a class="catalog-link" href="/websites">Website Apps <span aria-hidden="true">&gt;</span></a>
+  </header>
+  <main class="workspace">
+    <section class="setup" aria-labelledby="build-heading">
+      <div class="intro">
+        <h1 id="build-heading">Turn a project<br>into an app.</h1>
+        <p>Import a project. AutoYou builds it on your computer and opens it on your connected devices.</p>
+      </div>
+      <div class="source-panel">
+        <form id="source-form">
+          <label for="source">Project URL or server folder</label>
+          <div class="source-row">
+            <input id="source" name="source" placeholder="https://github.com/owner/project" required autocomplete="off" spellcheck="false">
+            <button type="submit">Build app</button>
+          </div>
+          <p class="field-note">GitHub, GitLab, an HTTPS archive, or a path on your AutoYou computer.</p>
+        </form>
+        <div class="drop" id="drop-zone">
+          <div class="folder-mark" aria-hidden="true"></div>
+          <div><strong>Drop a project folder or archive</strong><small>Files upload to your AutoYou computer. Up to 256 MB.</small></div>
+          <div class="pickers">
+            <button class="quiet" id="choose-folder" type="button">Choose folder</button>
+            <button class="text-button" id="choose-archive" type="button">Upload archive</button>
+          </div>
+          <input id="folder-input" type="file" webkitdirectory multiple hidden>
+          <input id="archive-input" type="file" accept=".zip,.tar,.tgz,.gz,.xz,.bz2" hidden>
+        </div>
+        <div id="transfer" hidden><progress id="progress" max="100"></progress><span id="transfer-label" role="status"></span></div>
+        <p class="notice" id="notice" role="status" hidden></p>
+      </div>
+    </section>
+    <section class="history" aria-labelledby="history-heading">
+      <div class="history-bar"><h2 id="history-heading">Your builds</h2><span id="build-count" aria-live="polite"></span></div>
+      <div id="builds"><p class="empty">Loading builds...</p></div>
+    </section>
+  </main>
+  <script id="bootstrap" type="application/json">__BOOTSTRAP_JSON__</script>
+  <script src="./assets/app.js" defer></script>
+</body>
+</html>

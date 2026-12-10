@@ -1,0 +1,12 @@
+{
+  "agent_name": "app_builder_agent",
+  "title": "App Builder",
+  "description": "Build and open an app from a repository or project folder.",
+  "entry_path": "/",
+  "recommended_port": 8123,
+  "requires_proxy_registration": true,
+  "websocket_enabled": true,
+  "auth_default": "inherit",
+  "category": "create",
+  "keywords": ["github", "gitlab", "projects", "build", "install"]
+}

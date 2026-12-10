@@ -76,6 +76,8 @@ def _bounded_text(value: Any, limit: int) -> str:
 
 
 def _safe_unknown_path(path: str) -> str:
+    if re.match(r"^(?:/agent/app_builder_agent)?/runtime/[0-9a-f]{24}/[A-Za-z0-9_-]{32}/", path or ""):
+        return ("/agent/app_builder_agent" if path.startswith("/agent/") else "") + "/runtime/[app]/[redacted]/"
     parts = []
     for part in (path or "/").split("/"):
         if (

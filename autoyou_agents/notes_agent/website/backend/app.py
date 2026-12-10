@@ -52,6 +52,7 @@ from autoyou_agents.shared_tools.scheduler_mission_control import install_agent_
 from shared.media_messaging import is_adts_aac
 from shared.secure_storage import read_secure_file, sealed_envelope_kind, secure_storage_enabled
 from shared.http_errors import internal_error_message
+from shared.html_rendering import serialize_inline_json
 from shared.path_safety import contained_path
 from autoyou_agents.notes_agent.website.backend.sync_routes import router as notes_sync_router
 
@@ -712,7 +713,7 @@ app.mount("/assets", StaticFiles(directory=FRONTEND_DIR), name="assets")
 
 
 def _serialize_inline_json(payload: Dict[str, Any]) -> str:
-    return json.dumps(payload).replace("</", "<\\/")
+    return serialize_inline_json(payload)
 
 
 def render_index_html() -> str:

@@ -1,0 +1,32 @@
+# Copyright (c) 2026 OpenStorey LLC. All rights reserved.
+# Licensed under the AutoYou Source-Available License.
+# See LICENSE in the project root for license information.
+
+services:
+  autoyou:
+    environment:
+      AUTOYOU_APP_BUILDER_DOCKER_SOCKET: /run/autoyou-app-builder.sock
+      AUTOYOU_APP_BUILDER_PREVIEW_NETWORK: ${COMPOSE_PROJECT_NAME}_app_builder_preview
+      AUTOYOU_APP_BUILDER_GITHUB_TOKEN: ${AUTOYOU_APP_BUILDER_GITHUB_TOKEN:-}
+      AUTOYOU_APP_BUILDER_GITLAB_TOKEN: ${AUTOYOU_APP_BUILDER_GITLAB_TOKEN:-}
+      AUTOYOU_ADMIN_TRUST_PUBLISHED_LOOPBACK: "1"
+    volumes:
+      - type: bind
+        source: ${AUTOYOU_APP_BUILDER_ENGINE_SOCKET:?Set the dedicated App Builder engine socket}
+        target: /run/autoyou-app-builder.sock
+        read_only: true
+        bind:
+          create_host_path: false
+    group_add:
+      - "${AUTOYOU_APP_BUILDER_ENGINE_GROUP:-0}"
+    networks:
+      - default
+      - app-builder-preview
+
+networks:
+  app-builder-preview:
+    name: ${COMPOSE_PROJECT_NAME}_app_builder_preview
+    driver: bridge
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated

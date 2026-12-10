@@ -60,6 +60,48 @@ def test_a_failed_warmup_is_reported_not_raised(monkeypatch):
     assert "model" not in report
 
 
+def test_automatic_warmup_uses_the_workers_context_choice(monkeypatch):
+    events = []
+    selected_window = 8192
+
+    def request(url, *, payload=None, timeout):
+        nonlocal selected_window
+        if payload is None:
+            events.append("agent tree")
+            selected_window = 4096
+        else:
+            events.append(payload["options"]["num_ctx"])
+        return 200
+
+    monkeypatch.setattr(ai_warmup, "_request", request)
+    monkeypatch.setattr(ai_warmup, "model_placement", lambda *_: None)
+    report = asyncio.run(ai_warmup.warm_ai_runtime(
+        host="127.0.0.1", port=8081, ollama_api_base="http://127.0.0.1:11434",
+        ollama_model="synthetic-model:latest", resolve_num_ctx=lambda: selected_window,
+    ))
+    assert events == ["agent tree", 4096]
+    assert report["model"]["num_ctx"] == 4096
+
+
+def test_resolved_warmup_context_tracks_the_installed_substitute(monkeypatch):
+    placements = []
+    monkeypatch.setattr(ai_warmup, "build_agent_tree", lambda *_: {"ok": True})
+    monkeypatch.setattr(ai_warmup, "load_ollama_model", lambda *args, **kwargs: {
+        "ok": True, "name": "synthetic-installed:latest",
+    })
+    monkeypatch.setattr(ai_warmup, "context_sizing_mode", lambda: "auto")
+    monkeypatch.setattr(ai_warmup, "limit_context_if_spilled", lambda api, model, window: placements.append((model, window)))
+
+    report = asyncio.run(ai_warmup.warm_ai_runtime(
+        host="127.0.0.1", port=8081, ollama_api_base="http://127.0.0.1:11434",
+        ollama_model="synthetic-missing:latest", resolve_num_ctx=lambda: 4096,
+    ))
+
+    assert report["model"]["name"] == "synthetic-installed:latest"
+    assert report["model"]["num_ctx"] == 4096
+    assert placements == [("synthetic-installed:latest", 4096)]
+
+
 def test_warmup_can_be_turned_off(monkeypatch):
     calls = _recording_requests(monkeypatch)
     monkeypatch.setenv(ai_warmup.WARMUP_ENV, "0")

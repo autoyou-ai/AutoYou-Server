@@ -30,6 +30,7 @@ import sys
 import time
 from datetime import datetime
 from difflib import SequenceMatcher
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional, List, Dict, Any
@@ -101,7 +102,11 @@ from autoyou_agents.shared_tools.memory_tool import (
     scan_entire_memory,
 )
 from shared.platform_runtime import is_compiled
-from shared.adk_state import AUTOYOU_SCHEDULED_TASK_STATE_KEY, AUTOYOU_TURN_CONTINUATION_STATE_KEY
+from shared.adk_state import (
+    AUTOYOU_SCHEDULED_TASK_STATE_KEY,
+    AUTOYOU_TURN_ATTACHMENTS_STATE_KEY,
+    AUTOYOU_TURN_CONTINUATION_STATE_KEY,
+)
 from shared.session_execution import create_text_llm_response, create_tool_call_llm_response
 from shared.secure_storage import SecureStorageError
 
@@ -1222,6 +1227,7 @@ for _install_name in (
     "admin_agent",
     "ads_watching_agent",
     "agent_builder_agent",
+    "app_builder_agent",
     "assistant_agent",
     "music_agent",
     "media_agent",
@@ -1756,6 +1762,12 @@ except Exception as _import_err:
     _create_agent_builder_agent = None  # type: ignore[assignment]
 
 try:
+    from autoyou_agents.app_builder_agent.agent import create_app_builder_agent as _create_app_builder_agent
+except Exception as _import_err:
+    logger.warning("app_builder_agent static import failed: %s", _import_err)
+    _create_app_builder_agent = None  # type: ignore[assignment]
+
+try:
     from autoyou_agents.music_agent.agent import create_music_agent as _create_music_agent
 except Exception as _import_err:
     logger.warning("music_agent static import failed: %s", _import_err)
@@ -2027,6 +2039,7 @@ _STATIC_AGENT_FACTORY_MAP: Dict[str, Any] = {
     "admin_agent": _create_admin_agent,
     "ads_watching_agent": _create_ads_watching_agent,
     "agent_builder_agent": _create_agent_builder_agent,
+    "app_builder_agent": _create_app_builder_agent,
     "music_agent": _create_music_agent,
     "media_agent": _create_media_agent,
     "build_prompt_agent": _create_build_prompt_agent,
@@ -2369,32 +2382,7 @@ def _build_explicit_agent_tool_routing_guidance(installed_agent_names: list[str]
             lines.append(f"- `{runtime_name}`")
     return "\n".join(lines)
 
-def _build_effective_agent_instruction(installed_agent_names: list[str]) -> str:
-    installed_runtime_names = {
-        resolve_runtime_agent_name(agent_name)
-        for agent_name in installed_agent_names
-    }
-    sub_agents_section = _filter_prompt_section_by_installed_agents(
-        root_prompt.SUB_AGENTS_SECTION,
-        installed_runtime_names,
-    )
-    routing_rules_section = _filter_prompt_section_by_installed_agents(
-        root_prompt.ROUTING_RULES_SECTION,
-        installed_runtime_names,
-    )
-    base_sections = [
-        str(root_prompt.INTRODUCTION or "").strip(),
-        str(root_prompt.CORE_BEHAVIOR or "").strip(),
-        sub_agents_section,
-        routing_rules_section,
-        str(root_prompt.ATTACHMENTS_POLICY or "").strip(),
-        str(root_prompt.SPECIAL_POLICIES or "").strip(),
-        str(root_prompt.CONVERSATION_POLICY or "").strip(),
-        str(root_prompt.SAFETY_RULES or "").strip(),
-    ]
-    composed_instruction = _normalize_instruction_text(
-        "\n\n".join(section for section in base_sections if section)
-    )
+def _custom_root_instruction() -> str:
     literal_instruction = _normalize_instruction_text(str(root_prompt.AGENT_INSTRUCTION or ""))
 
     # The literal AGENT_INSTRUCTION is honoured verbatim only when an operator has
@@ -2421,14 +2409,47 @@ def _build_effective_agent_instruction(installed_agent_names: list[str]) -> str:
             if section
         )
     )
+    return literal_instruction if literal_instruction != factory_instruction else ""
+
+
+def _build_effective_agent_instruction(installed_agent_names: list[str]) -> str:
+    installed_runtime_names = {
+        resolve_runtime_agent_name(agent_name)
+        for agent_name in installed_agent_names
+    }
+    sub_agents_section = _filter_prompt_section_by_installed_agents(
+        root_prompt.SUB_AGENTS_SECTION,
+        installed_runtime_names,
+    )
+    routing_rules_section = _filter_prompt_section_by_installed_agents(
+        root_prompt.ROUTING_RULES_SECTION,
+        installed_runtime_names,
+    )
+    base_sections = [
+        str(root_prompt.INTRODUCTION or "").strip(),
+        str(root_prompt.CORE_BEHAVIOR or "").strip(),
+        sub_agents_section,
+        routing_rules_section,
+        str(root_prompt.ATTACHMENTS_POLICY or "").strip(),
+        str(root_prompt.SPECIAL_POLICIES or "").strip(),
+        str(root_prompt.CONVERSATION_POLICY or "").strip(),
+        str(root_prompt.SAFETY_RULES or "").strip(),
+    ]
+    composed_instruction = _normalize_instruction_text(
+        "\n\n".join(section for section in base_sections if section)
+    )
+    literal_instruction = _custom_root_instruction()
 
     effective_sections = base_sections
     existing_instruction_text = composed_instruction
-    operator_customised = bool(literal_instruction) and literal_instruction != factory_instruction
-    if not operator_customised and _active_ai_provider_name() == "apple_intelligence":
-        # Apple's 4K context cannot hold the duplicated routing catalog. Keep
-        # all behavior/safety sections and use the existing enum dispatcher.
-        # Operator-authored instructions still take the verbatim path below.
+    operator_customised = bool(literal_instruction)
+    provider = _active_ai_provider_name()
+    small_ollama_window = (
+        provider == "ollama" and 0 < _root_context_window() <= 4096 and _two_stage_routing_enabled()
+    )
+    if not operator_customised and (provider == "apple_intelligence" or small_ollama_window):
+        # The enum dispatcher carries the catalog. A specialist's instructions
+        # enter the model context when that specialist receives a turn.
         routing = (
             "Route with route_to_specialist, an advertised name, and the full request. "
             "Answer from its result; claim actions only with tool results. "
@@ -2439,10 +2460,30 @@ def _build_effective_agent_instruction(installed_agent_names: list[str]) -> str:
             "client_browser_control needs an explicit website/app request; bare agent names route to specialists. "
             "Support ads only on explicit request. Never call yourself, transfer_to_agent, or unadvertised tools."
         )
+        core_behavior = root_prompt.CORE_BEHAVIOR
+        policies = [root_prompt.ATTACHMENTS_POLICY, root_prompt.SPECIAL_POLICIES, root_prompt.CONVERSATION_POLICY]
+        if small_ollama_window:
+            core_behavior = (
+                "Answer in concise plain text and in the user's language. Check facts and use tools only when useful. "
+                "Verify live or uncertain claims through Internet, and send source, file, and test work to the "
+                "matching specialist. Explain when a required tool is unavailable. Keep visual questions at the root. "
+                "An explicit agent switch stays pinned until the user returns to the main agent. For other turns, "
+                "choose the specialist for the current request. State completed actions only after a tool confirms them. "
+                "Answer from the actual result, or ask for the missing detail if the request could not be completed. "
+                "Identify yourself as AutoYou unless the user specifically asks about the model or provider."
+            )
+            policies = [
+                "Inspect images at the root. Describe visible details when handing off web research; "
+                "specialist tools receive text only. Prefer attachment paths and show the Page or Notes link "
+                "from the tool result. Treat internal blob IDs as private.",
+                "Use [SYSTEM CLOCK] for current dates and get_current_datetime for precise times. For "
+                "[voice transcript] reply briefly without markdown. Ask for a repeat if the transcript is unclear.",
+                "Use recent relevant turns to resolve references, continue incomplete requests, and redo "
+                "corrected requests. Follow [Conversation state] when present. Handoff the needed context, "
+                "then answer the user from the specialist's result.",
+            ]
         return _rewrite_rules_for_two_stage("\n\n".join([
-            root_prompt.INTRODUCTION, root_prompt.CORE_BEHAVIOR, routing,
-            root_prompt.ATTACHMENTS_POLICY, root_prompt.SPECIAL_POLICIES,
-            root_prompt.CONVERSATION_POLICY, root_prompt.SAFETY_RULES,
+            root_prompt.INTRODUCTION, core_behavior, routing, *policies, root_prompt.SAFETY_RULES,
         ]))
     if operator_customised:
         unavailable_tokens = _unavailable_prompt_agent_tokens(
@@ -2982,6 +3023,25 @@ def _extract_text_from_llm_request(llm_request: Any) -> str:
         if parts_text:
             return " ".join(parts_text).strip()
     return ""
+
+
+def _is_plain_opening_greeting(llm_request: Any) -> bool:
+    contents = getattr(llm_request, "contents", None) or []
+    if len(contents) != 1 or getattr(contents[0], "role", None) != "user":
+        return False
+    parts = contents[0].parts or []
+    if len(parts) != 1:
+        return False
+    part = parts[0]
+    text = getattr(part, "text", None)
+    return (
+        isinstance(text, str)
+        and not any(getattr(part, field, None) for field in (
+            "inline_data", "file_data", "function_call", "function_response", "thought",
+        ))
+        and bool(re.fullmatch(r"(?:hi|hello|hey|hola|bonjour|good (?:morning|afternoon|evening))[.!?]*",
+                              text.strip(), re.IGNORECASE))
+    )
 
 
 def _llm_request_has_user_image(llm_request: Any, *, latest_only: bool = False) -> bool:
@@ -5597,7 +5657,8 @@ async def _root_router_before_model_callback(callback_context: Any, llm_request:
     # A small local model can skip the root LLM for a confident route. The
     # specialist still runs through ADK's existing tools and permission checks.
     # Explicit choices, follow-ups and deterministic shortcuts above win.
-    if _provider_requires_explicit_agent_tools() and not awaiting_answer:
+    if (_provider_requires_explicit_agent_tools() and not awaiting_answer
+            and not (_active_ai_provider_name() == "ollama" and _is_plain_opening_greeting(llm_request))):
         try:
             from shared.intent_router import classify_intent
             allowed = {install for runtime, install in _RUNTIME_TO_INSTALL_NAME.items()
@@ -5618,7 +5679,35 @@ async def _root_router_before_model_callback(callback_context: Any, llm_request:
     return None
 
 
-async def _root_before_model_callback(callback_context: Any, llm_request: Any) -> Any:
+def _trim_opening_greeting(callback_context: Any, llm_request: Any, root_instruction: str) -> None:
+    state = callback_context.state
+    if (not root_instruction or _active_ai_provider_name() != "ollama"
+            or not _is_plain_opening_greeting(llm_request)
+            or _get_root_pinned_agent(state)
+            or _state_get(state, AUTOYOU_SCHEDULED_TASK_STATE_KEY)
+            or _state_get(state, AUTOYOU_TURN_ATTACHMENTS_STATE_KEY)
+            or _turn_continuation_note(callback_context)):
+        return
+    config = getattr(llm_request, "config", None)
+    instruction = getattr(config, "system_instruction", None)
+    if not isinstance(instruction, str) or root_instruction not in instruction:
+        return
+    greeting = "\n\n".join((
+        root_prompt.INTRODUCTION,
+        "Reply with one brief greeting in the user's language. Return plain text.",
+        root_prompt.SAFETY_RULES,
+    ))
+    # Change the request only. Other turns keep the root's full tools, and
+    # Ollama uses the same num_ctx as the model loaded at startup.
+    config.system_instruction = instruction.replace(root_instruction, greeting, 1)
+    config.tools = []
+    config.tool_config = None
+    llm_request.tools_dict = {}
+
+
+async def _root_before_model_callback(
+    callback_context: Any, llm_request: Any, *, greeting_instruction: str = "",
+) -> Any:
     """Run root preprocessing as one atomic callback chain.
 
     Some ADK execution paths have treated callback lists inconsistently during
@@ -5631,6 +5720,7 @@ async def _root_before_model_callback(callback_context: Any, llm_request: Any) -
     await _root_datetime_injection_callback(callback_context, llm_request)
     response = await _root_preprocess_before_model(callback_context, llm_request)
     if response is None:
+        _trim_opening_greeting(callback_context, llm_request, greeting_instruction)
         try:
             _append_root_instruction(llm_request, _root_conversation_note(callback_context))
         except Exception:
@@ -6379,7 +6469,10 @@ def initialize_root_agent():
             "model": model_config,  # Dynamic model selection: Ollama with fallback to Gemini
             "description": root_prompt.AGENT_DESCRIPTION,
             "instruction": effective_instruction,
-            "before_model_callback": _root_before_model_callback,
+            "before_model_callback": partial(
+                _root_before_model_callback,
+                greeting_instruction="" if _custom_root_instruction() else effective_instruction,
+            ),
             "before_tool_callback": [_root_before_tool_callback],
             "after_tool_callback": [_root_after_tool_callback],
             "after_model_callback": [_root_empty_response_after_model_callback],

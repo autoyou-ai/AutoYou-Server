@@ -44,6 +44,7 @@ from fastapi.staticfiles import StaticFiles
 from autoyou_agents.tasks_agent.agent import _extract_send_message_action
 from shared.adk_state import derive_reply_target_from_owner_key, normalize_reply_target
 from shared.http_errors import internal_error_message
+from shared.html_rendering import serialize_inline_json
 from shared.reminder_repeat import reschedule
 from shared.scheduler_service import (
     reminder_transaction,
@@ -831,7 +832,7 @@ def _inject_frontend_auth_gate(
     exists, then reload so the page-specific bootstrap sees authenticated state.
     """
     locked = bool(auth.get("required")) and not bool(auth.get("authenticated"))
-    auth_json = json.dumps(auth, ensure_ascii=True).replace("</", "<\\/")
+    auth_json = serialize_inline_json(auth)
     escaped_title = html.escape(title, quote=True)
     locked_attr = "" if locked else " hidden"
     viewport_injection = ""
@@ -1881,7 +1882,7 @@ def create_scheduler_mission_control_app(agent_kind: str) -> FastAPI:
         template = INDEX_HTML_PATH.read_text(encoding="utf-8")
         rendered = (
             template.replace("__MISSION_CONTROL_TITLE__", html.escape(meta["title"], quote=True))
-            .replace("__MISSION_CONTROL_BOOTSTRAP_JSON__", json.dumps(bootstrap, ensure_ascii=False))
+            .replace("__MISSION_CONTROL_BOOTSTRAP_JSON__", serialize_inline_json(bootstrap))
         )
         return _html_response(
             _inject_frontend_auth_gate(
@@ -2121,7 +2122,7 @@ def create_agent_website_app(
         auth = _describe_auth_state(request, agent_name)
         if index_path and index_path.is_file():
             html_content = index_path.read_text(encoding="utf-8")
-            bootstrap_json = json.dumps({
+            bootstrap_json = serialize_inline_json({
                 "agent_name": agent_name,
                 "title": title,
                 "description": description,
@@ -2395,7 +2396,7 @@ def create_agent_chat_app(
             html_path = frontend_dir / "index.html"
             if html_path.is_file():
                 html_content = html_path.read_text(encoding="utf-8")
-                bootstrap_json = json.dumps({
+                bootstrap_json = serialize_inline_json({
                     "agent_name": agent_name,
                     "title": title,
                     "description": description,

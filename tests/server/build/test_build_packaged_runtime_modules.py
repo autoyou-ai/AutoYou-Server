@@ -561,6 +561,23 @@ def test_runtime_module_plan_includes_claude_cli_agent(tmp_path):
     assert "autoyou_agents/claude_cli_agent/prompt.py" in compiled_paths
 
 
+def test_runtime_module_plan_ships_app_builder_code_and_website():
+    plan = runtime_builder.build_runtime_module_plan(Path(__file__).resolve().parents[3])
+    compiled = {spec.source_relative_path.as_posix() for spec in plan.compile_specs}
+    assets = {path.as_posix() for path in plan.asset_files}
+    assert {
+        "autoyou_agents/agent_builder_agent/imported_app.py",
+        "autoyou_agents/app_builder_agent/runner.py",
+        "autoyou_agents/app_builder_agent/website/backend/app.py",
+        "autoyou_agents/website_agent/imported_app.py",
+    } <= compiled
+    assert {
+        "autoyou_agents/app_builder_agent/website/manifest.json",
+        "autoyou_agents/app_builder_agent/website/frontend/index.html",
+        "autoyou_agents/app_builder_agent/website/frontend/assets/app-builder/SKILL.md",
+    } <= assets
+
+
 def test_runtime_module_plan_includes_voice_training_agent_runtime(tmp_path):
     _populate_required_runtime_sources(tmp_path)
     _write_text(tmp_path / "shared" / "platform_runtime.py")
