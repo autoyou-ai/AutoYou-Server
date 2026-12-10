@@ -1,0 +1,215 @@
+# Copyright (c) 2026 OpenStorey LLC. All rights reserved.
+# Licensed under the AutoYou Source-Available License.
+# AI/ML training use prohibited without written authorization; see LICENSE.
+
+"""Install native engines in writable runtime storage, including packaged apps."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import tempfile
+import urllib.request
+import zipfile
+
+SD15_MODEL = {
+    "browser_download_url": "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/451f4fe16113bff5a5d2269ed5ad43b0592e9a14/v1-5-pruned-emaonly.safetensors",
+    "digest": "sha256:6ce0161689b3853acaa03779ec93eafe75a02f4ced659bee03f50797806fa2fa",
+    "size": 4265146304,
+}
+
+
+def select_sdcpp_asset(assets: list[dict], system: str, machine: str) -> dict | None:
+    arch = "arm64" if machine.lower() in {"arm64", "aarch64"} else "x64" if machine.lower() in {"x86_64", "amd64", "x64"} else ""
+    if not arch:
+        return None
+    for asset in assets:
+        name = str(asset.get("name") or "").lower()
+        if not name.endswith(".zip") or any(key in name for key in ("cuda", "rocm", "vulkan", "cudart")):
+            continue
+        if system == "Windows" and f"win-cpu-{arch}" in name:
+            return asset
+        if system == "Darwin" and "darwin" in name and arch in name:
+            return asset
+        # Generic Linux assets target an Ubuntu/glibc version. Building locally
+        # avoids assuming that version on WSL, ARM boards, or container images.
+    return None
+
+
+def download_release_asset(asset: dict, destination: Path, repo: str) -> None:
+    url = str(asset.get("browser_download_url") or "")
+    digest = str(asset.get("digest") or "")
+    model = repo == "hf:stable-diffusion-v1-5/stable-diffusion-v1-5"
+    prefix = "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/" if model else "https://files.pythonhosted.org/packages/" if repo == "pypi:imageio-ffmpeg" else f"https://github.com/{repo}/releases/download/"
+    if not url.startswith(prefix) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise RuntimeError("The official release did not provide a valid URL and SHA-256 digest.")
+    size = int(asset.get("size") or 0)
+    if not 0 < size <= (8 if model else 1) * 1024**3:
+        raise RuntimeError("The native engine release has an unexpected download size.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(destination.parent).free < size * (1 if model else 3) + 256 * 1024**2:
+        raise RuntimeError("Not enough free space for the engine download and extraction. Free space or choose another runtime storage location.")
+    hasher = hashlib.sha256()
+    received = 0
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "AutoYou"}), timeout=60) as response, destination.open("wb") as output:
+            while chunk := response.read(1024 * 1024):
+                received += len(chunk)
+                if received > size:
+                    raise RuntimeError("The engine download exceeded its declared size.")
+                hasher.update(chunk)
+                output.write(chunk)
+        if received != size or hasher.hexdigest() != digest.removeprefix("sha256:"):
+            raise RuntimeError("The native engine download failed SHA-256 verification.")
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+
+
+def install_portable_image_model(models_dir: Path) -> str:
+    """A single-file CPU-compatible baseline with its revision and hash pinned."""
+    filename = "v1-5-pruned-emaonly.safetensors"
+    destination = models_dir / filename
+    if destination.is_file():
+        with destination.open("rb") as existing:
+            if hashlib.file_digest(existing, "sha256").hexdigest() == SD15_MODEL["digest"].removeprefix("sha256:"):
+                return filename
+    staging = destination.with_suffix(".download")
+    download_release_asset(SD15_MODEL, staging, "hf:stable-diffusion-v1-5/stable-diffusion-v1-5")
+    os.replace(staging, destination)
+    return filename
+
+
+def extract_release(archive: Path, destination: Path) -> None:
+    root = destination.resolve()
+    with zipfile.ZipFile(archive) as package:
+        members = package.infolist()
+        if sum(member.file_size for member in members) > 2 * 1024**3:
+            raise RuntimeError("The engine archive is too large to extract.")
+        for member in members:
+            path = (destination / member.filename).resolve()
+            if root not in path.parents or "\\" in member.filename or ":" in member.filename or stat.S_ISLNK(member.external_attr >> 16):
+                raise RuntimeError("The engine archive contains an unsafe path or link.")
+        package.extractall(destination)
+        for member in members:
+            mode = member.external_attr >> 16
+            if mode & 0o111:
+                (destination / member.filename).chmod(0o755)
+
+
+def ffmpeg_wheel_tag(system: str, machine: str) -> str:
+    arm = machine.lower() in {"arm64", "aarch64"}
+    x64 = machine.lower() in {"x86_64", "amd64", "x64"}
+    if system == "Darwin" and (arm or x64):
+        return "macosx_12_0_arm64" if arm else "macosx_10_13_x86_64"
+    if system == "Windows":
+        if arm or x64 or machine.lower() in {"x86", "i386", "i686"}:
+            return "win_arm64" if arm else "win_amd64" if x64 else "win32"
+    if system == "Linux" and (arm or x64):
+        libc, version = platform.libc_ver()
+        if libc != "glibc" or tuple(int(n) for n in version.split(".")[:2]) < (2, 28):
+            raise RuntimeError("Install FFmpeg with this distribution's package manager; the portable download needs glibc 2.28 or newer.")
+        return "manylinux_2_28_aarch64" if arm else "manylinux_2_28_x86_64"
+    raise RuntimeError("Configure an FFmpeg executable for this operating system and CPU.")
+
+
+def install_ffmpeg(root: Path, run_step) -> Path:
+    """Extract the pinned platform binary; no host pip or Python install needed."""
+    tag = ffmpeg_wheel_tag(platform.system(), platform.machine())
+    request = urllib.request.Request("https://pypi.org/pypi/imageio-ffmpeg/0.8.2/json", headers={"User-Agent": "AutoYou"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        metadata = json.load(response)
+    wheel = next((entry for entry in metadata.get("urls", []) if entry["filename"].endswith(f"-{tag}.whl")), None)
+    if not wheel:
+        raise RuntimeError("No portable FFmpeg binary was found for this machine; configure a system FFmpeg executable.")
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="install-", dir=root) as temporary:
+        staging = Path(temporary)
+        archive = staging / "ffmpeg.whl"
+        download_release_asset({"browser_download_url": wheel["url"], "digest": "sha256:" + wheel["digests"]["sha256"], "size": wheel["size"]}, archive, "pypi:imageio-ffmpeg")
+        extract_release(archive, staging / "unpacked")
+        candidates = [path for path in (staging / "unpacked" / "imageio_ffmpeg" / "binaries").glob("ffmpeg*") if path.is_file()]
+        if len(candidates) != 1:
+            raise RuntimeError("The FFmpeg package did not contain one native executable.")
+        binary = root / "bin" / ("ffmpeg.exe" if platform.system() == "Windows" else "ffmpeg")
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(candidates[0], binary)
+        binary.chmod(0o755)
+        for license_file in (staging / "unpacked").rglob("*LICENSE*"):
+            if license_file.is_file():
+                destination = root / "licenses" / license_file.relative_to(staging / "unpacked")
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(license_file, destination)
+    run_step("Verifying video tools", [str(binary), "-version"], root)
+    return binary
+
+
+def install_native_engine(engine: str, root: Path, run_step) -> dict:
+    if engine == "draw_things" and not (platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}):
+        raise RuntimeError("Draw Things CLI requires Apple Silicon macOS. Choose stable-diffusion.cpp for portable CPU inference or a supported GPU engine.")
+    repo = "drawthingsai/draw-things-community" if engine == "draw_things" else "leejet/stable-diffusion.cpp"
+    root.mkdir(parents=True, exist_ok=True)
+    request = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest", headers={"User-Agent": "AutoYou"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        release = json.load(response)
+    assets = release.get("assets") or []
+    if engine == "draw_things":
+        asset = next((item for item in assets if item.get("name") == "draw-things-cli"), None)
+    else:
+        asset = select_sdcpp_asset(assets, platform.system(), platform.machine())
+    if asset:
+        with tempfile.TemporaryDirectory(prefix="install-", dir=root) as temporary:
+            staging = Path(temporary)
+            archive = staging / "download"
+            download_release_asset(asset, archive, repo)
+            if engine == "draw_things":
+                binary = root / "bin" / "draw-things-cli"
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                archive.chmod(0o755)
+                os.replace(archive, binary)
+            else:
+                unpacked = staging / "unpacked"
+                extract_release(archive, unpacked)
+                binary_name = "sd-cli.exe" if platform.system() == "Windows" else "sd-cli"
+                candidates = list(unpacked.rglob(binary_name))
+                if len(candidates) != 1:
+                    raise RuntimeError("The official engine archive did not contain one sd-cli executable.")
+                relative = candidates[0].relative_to(unpacked)
+                shutil.copytree(unpacked, root / "bin", dirs_exist_ok=True)
+                binary = root / "bin" / relative
+                binary.chmod(0o755)
+    elif engine == "sdcpp":
+        missing = [tool for tool in ("git", "cmake") if not shutil.which(tool)]
+        if missing:
+            raise RuntimeError("Native CPU/GPU engine setup needs " + ", ".join(missing) + " and a C++ build toolchain. Install these prerequisites and retry.")
+        source = root / "source"
+        if not (source / "CMakeLists.txt").is_file():
+            run_step("Cloning stable-diffusion.cpp", [shutil.which("git"), "clone", "--depth", "1", "--recursive", f"https://github.com/{repo}.git", str(source)], root)
+        build = root / "build"
+        flags = ["-DSD_BUILD_EXAMPLES=ON", "-DCMAKE_BUILD_TYPE=Release"]
+        if platform.system() == "Darwin":
+            flags.append("-DSD_METAL=ON")
+        elif shutil.which("nvcc"):
+            flags.append("-DSD_CUDA=ON")
+        elif shutil.which("hipcc"):
+            flags.append("-DSD_HIPBLAS=ON")
+        elif os.getenv("VULKAN_SDK") or shutil.which("glslc"):
+            flags.append("-DSD_VULKAN=ON")
+        run_step("Configuring native inference", [shutil.which("cmake"), "-S", str(source), "-B", str(build), *flags], root)
+        run_step("Building native inference", [shutil.which("cmake"), "--build", str(build), "--config", "Release", "--parallel", "2"], root)
+        candidates = list(build.rglob("sd-cli.exe" if platform.system() == "Windows" else "sd-cli"))
+        if not candidates:
+            raise RuntimeError("The native engine build did not produce sd-cli.")
+        binary = candidates[0]
+    else:
+        raise RuntimeError("The official release did not contain the selected native engine.")
+    run_step("Verifying native engine", [str(binary), "--help"], root)
+    models = root / "models"
+    models.mkdir(exist_ok=True)
+    return {f"{engine}_cli": str(binary), f"{engine}_models_dir": str(models), "engine": engine}

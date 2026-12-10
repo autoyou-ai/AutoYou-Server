@@ -2,6 +2,7 @@
 import hashlib
 import json
 import sqlite3
+from shared.sqlite_connection import sqlite_connection
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -22,14 +23,14 @@ def load():
     file = _path()
     if not file.is_file():
         return {}
-    with sqlite3.connect(file) as db:
+    with sqlite_connection(file) as db:
         return {row[0]: (row[1], bool(row[2])) for row in db.execute("SELECT id,title,hidden FROM track_edits")}
 
 
 def change(track, path, base_revision, title=None, hide=False):
     file = _path()
     file.parent.mkdir(exist_ok=True, parents=True)
-    with sqlite3.connect(file) as db:
+    with sqlite_connection(file) as db:
         db.execute("CREATE TABLE IF NOT EXISTS track_edits(id TEXT PRIMARY KEY,title TEXT,hidden INTEGER NOT NULL DEFAULT 0)")
         db.execute("BEGIN IMMEDIATE")
         old = db.execute("SELECT title,hidden FROM track_edits WHERE id=?", (track["id"],)).fetchone()

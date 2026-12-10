@@ -17,11 +17,12 @@ import logging
 import os
 import re
 import sqlite3
+from contextlib import contextmanager
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 from urllib.parse import parse_qsl, urlsplit
 
 from fastapi import Request
@@ -245,7 +246,18 @@ class HTTPRequestCaptureStore:
             except OSError:
                 pass
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        # Commit or roll back like ``with sqlite3.connect()``, then close: that form leaves
+        # the file open until garbage collection, which ran a busy server out of descriptors.
+        connection = self._open_connection()
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    def _open_connection(self) -> sqlite3.Connection:
         if not secure_storage_enabled():
             enable_secure_storage_from_environment()
             if not secure_storage_enabled() and sealed_envelope_kind(self.path) is not None:

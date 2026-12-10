@@ -187,12 +187,11 @@ def _detect_amd_details() -> Dict[str, Any]:
     try:
         from shared import torch_wheel_selection as tws
 
-        detected_gpu = tws.detect_gpu()
-        if getattr(detected_gpu, "vendor", "") == "amd":
-            for arch in getattr(detected_gpu, "rocm_archs", ()) or ():
-                if arch and arch not in targets:
-                    targets.append(arch)
-            name = str(getattr(detected_gpu, "name", "") or "").strip()
+        for detected_gpu in tws.detect_gpus_cached().of("amd"):
+            arch = detected_gpu.arch
+            if arch and arch not in targets:
+                targets.append(arch)
+            name = str(detected_gpu.name or "").strip()
             if name and name not in gpu_names:
                 gpu_names.append(name)
     except Exception:
@@ -300,40 +299,15 @@ def detect_hardware_capabilities(wan_runtime: Optional[Dict[str, Any]] = None) -
 
 def build_gpu_torch_install_command(venv_python: Path, *, prefer_rocm_targets: Optional[List[str]] = None) -> List[str]:
     """Build the best PyTorch pip install command for CUDA (including DGX Spark/Blackwell) or AMD ROCm."""
-    try:
-        from shared import torch_wheel_selection as tws
+    from shared import torch_wheel_selection as tws
 
-        plan = tws.plan_torch_install(
-            target_version=tws.DEFAULT_TORCH_VERSION,
-            include_audio_vision=True,
-        )
-        if plan and getattr(plan, "pip_args", None):
-            return [str(venv_python), "-m", "pip", "install", *list(plan.pip_args)]
-    except Exception:
-        pass
-
-    system = platform.system()
-    machine = platform.machine().lower()
-    nvidia = _detect_nvidia_details()
-    amd_targets = list(prefer_rocm_targets or _detect_amd_details().get("targets") or [])
-
-    if amd_targets and not nvidia["present"]:
-        targets = ",".join("device-" + t for t in amd_targets)
-        return [
-            str(venv_python), "-m", "pip", "install",
-            f"torch[{targets}]==2.13.0+rocm10.0.0",
-            f"torchvision[{targets}]==0.28.0+rocm10.0.0",
-            "torchaudio==2.11.0.2+rocm10.0.0",
-            "--index-url", "https://stable.repo.amd.com/rocm/whl-next/",
-        ]
-    if nvidia["present"]:
-        # CUDA 13.0 for Blackwell / DGX Spark ARM64 and modern drivers; fallback cu126.
-        variant = "cu130" if (nvidia.get("dgx_spark") or machine in {"aarch64", "arm64"}) else "cu126"
-        return [
-            str(venv_python), "-m", "pip", "install",
-            "torch", "torchvision", "torchaudio",
-            "--index-url", f"https://download.pytorch.org/whl/{variant}",
-        ]
+    plan = tws.select_torch_plan(
+        tws.detect_gpus_cached(),
+        request=os.getenv(tws.TORCH_BACKEND_ENV),
+        rocm_arch=",".join(prefer_rocm_targets) if prefer_rocm_targets else os.getenv("AUTOYOU_TORCH_ROCM_ARCH"),
+    )
+    if plan.action == "install":
+        return [str(venv_python), "-m", "pip", *plan.pip_args()]
     return [str(venv_python), "-m", "pip", "install", "torch", "torchvision", "torchaudio"]
 
 
@@ -484,15 +458,24 @@ def discover_sdcpp_installation(config: Optional[Dict[str, Any]] = None) -> Dict
             found = str(p)
             break
     models_dir = str(cfg.get("sdcpp_models_dir") or _media_data_dir() / "sdcpp" / "models")
+    image_model = str(cfg.get("sdcpp_image_model") or "")
+    video_model = str(cfg.get("sdcpp_video_model") or "")
+    def model_found(model):
+        return bool(model and (Path(model).expanduser().is_file() or (Path(models_dir) / model).is_file()))
+    video_ready = model_found(video_model) and all(model_found(str(cfg.get(key) or "")) for key in ("sdcpp_video_vae", "sdcpp_video_text_encoder"))
     return {
         "engine": "sdcpp",
         "supported": True,
-        "ready": bool(found),
+        "ready": bool(found and (model_found(image_model) or video_ready)),
+        "image_ready": bool(found and model_found(image_model)),
+        "video_ready": bool(found and video_ready),
         "cli": found,
         "models_dir": models_dir,
-        "install_supported": False,
+        "install_supported": platform.system() in {"Windows", "Darwin", "Linux"},
         "guidance": (
             f"stable-diffusion.cpp ready at {found} (GGML C/C++ zero-PyTorch runtime)."
+            if found and (model_found(image_model) or video_ready) else
+            "sd-cli is installed. Approve the baseline image model download with Install, or configure an existing model."
             if found else
             "Optional lightweight C/C++ GGML backend (CUDA/ROCm/Vulkan/Metal/CPU). Install sd-cli from stable-diffusion.cpp releases and set its path in Configuration."
         ),
@@ -513,7 +496,10 @@ def all_engines_status(
     comfy = discover_comfyui_installation(config)
     mlx = discover_mlx_installation(config)
     sdcpp = discover_sdcpp_installation(config)
-    dt = dict(draw_things_status or {})
+    if draw_things_status is None:
+        from .media_generation_tool import draw_things_environment_status
+        draw_things_status = draw_things_environment_status(config)
+    dt = dict(draw_things_status)
     wan_ready = bool((wan_runtime or {}).get("ready"))
     wan_summary = {
         "engine": "wan2gp",
@@ -541,14 +527,43 @@ def all_engines_status(
                 "engine": "draw_things",
                 "supported": bool(dt.get("supported")),
                 "ready": bool(dt.get("ready")),
+                "image_ready": bool(dt.get("image_ready")),
+                "video_ready": bool(dt.get("video_ready")),
                 "cli": dt.get("cli", ""),
                 "models_dir": dt.get("models_dir", ""),
-                "install_supported": False,
+                "install_supported": bool(dt.get("supported")),
                 "guidance": dt.get("guidance", "Draw Things CLI requires Apple Silicon macOS."),
             },
             "sdcpp": sdcpp,
         },
     }
+
+
+def ready_fallback_engines(config: Dict[str, Any], media_type: str, failed_engine: str) -> list[str]:
+    """Only retry local inference on an installed backend that fits the task."""
+    from .media_generation_tool import draw_things_environment_status
+    statuses = {
+        "draw_things": draw_things_environment_status(config),
+        "comfyui": discover_comfyui_installation(config),
+        "mlx": discover_mlx_installation(config),
+        "sdcpp": discover_sdcpp_installation(config),
+    }
+    if (Path(str(config.get("app_dir") or "")) / "wgp.py").is_file():
+        statuses["wan2gp"] = probe_wan_runtime(config, _clean_external_env())
+    choices = []
+    for name, info in statuses.items():
+        if name == failed_engine or not info.get("ready"):
+            continue
+        if name == "comfyui" and media_type == "video" and not config.get("comfyui_video_workflow"):
+            continue
+        if name == "mlx" and not (info.get("mflux_cli") if media_type == "image" else info.get("mlx_video_available")):
+            continue
+        if name in {"sdcpp", "draw_things"}:
+            model = str(config.get(f"{name}_{media_type}_model") or "")
+            if not model or not (Path(model).expanduser().is_file() or (Path(str(info.get("models_dir") or "")) / model).is_file()):
+                continue
+        choices.append(name)
+    return choices
 
 
 def verify_media_factory_installation(config: Dict[str, Any], *, wan_env: Optional[Dict[str, Any]] = None, draw_things_status: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -598,9 +613,20 @@ def verify_media_factory_installation(config: Dict[str, Any], *, wan_env: Option
         },
     ]
     ready_engines = [name for name, info in snapshot["engines"].items() if info.get("ready")]
+    video_ready = bool(active_status.get("ready"))
+    if "video_ready" in active_status:
+        video_ready = bool(active_status["video_ready"])
+    if active in {"draw_things", "sdcpp"}:
+        model = str(config.get(f"{active}_video_model") or "")
+        video_ready = video_ready and bool(model and (Path(model).expanduser().is_file() or (Path(str(active_status.get("models_dir") or "")) / model).is_file()))
+    elif active == "mlx":
+        video_ready = video_ready and bool(active_status.get("mlx_video_available"))
+    elif active == "comfyui":
+        video_ready = video_ready and bool(config.get("comfyui_video_workflow"))
+    checks.append({"name": "video_model_ready", "ok": video_ready, "detail": "Video model is configured and available." if video_ready else "Complete video model and component setup in Hardware & Engines."})
     return {
         "ok": bool(storage_writable and active_status.get("ready")),
-        "long_video_ready": bool(storage_writable and active_status.get("ready") and hw.get("ffmpeg_available")),
+        "long_video_ready": bool(storage_writable and video_ready and hw.get("ffmpeg_available")),
         "active_engine": active,
         "ready_engines": ready_engines,
         "checks": checks,
@@ -677,7 +703,7 @@ def _run_managed_step(engine: str, step: str, command: List[str], cwd: Optional[
         command,
         cwd=cwd or _media_data_dir(),
         env=_clean_external_env(),
-        timeout=7200,
+        timeout=0,
         on_output=lambda _stream, text: _engine_install_log(engine, text.rstrip()),
     )
     if completed.returncode != 0:
@@ -707,15 +733,16 @@ def start_managed_engine_install(
     engine: str,
     *,
     on_config_update: Optional[Callable[[Dict[str, Any]], None]] = None,
+    download_models: bool = False,
 ) -> Dict[str, Any]:
-    """Start a background cross-platform install for ``comfyui`` or ``mlx``."""
+    """Start a background install in writable storage, also in compiled builds."""
     engine = str(engine or "").strip().lower()
-    if engine not in {"comfyui", "mlx"}:
+    if engine not in {"comfyui", "mlx", "draw_things", "sdcpp", "ffmpeg"}:
         return {"status": "unsupported", "message": f"Managed install for '{engine}' is handled separately or manually."}
 
-    if engine == "mlx":
+    if engine in {"mlx", "draw_things"}:
         if not (platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}):
-            return {"status": "unsupported", "message": "MLX engine requires Apple Silicon macOS (arm64)."}
+            return {"status": "unsupported", "message": f"{engine} requires Apple Silicon macOS (arm64)."}
 
     with _ENGINE_INSTALL_LOCK:
         cur = _ENGINE_INSTALL_STATES.get(engine, {})
@@ -737,6 +764,48 @@ def start_managed_engine_install(
 
     def _worker() -> None:
         try:
+            if engine == "ffmpeg":
+                from .engine_install import install_ffmpeg
+                from shared.media_generation_runtime import ffmpeg_runtime_dir
+                install_ffmpeg(ffmpeg_runtime_dir(), lambda step, command, cwd: _run_managed_step(engine, step, command, cwd))
+                _set_engine_install_state(engine, status="completed", step="done", finished_at=datetime.now(timezone.utc).isoformat())
+                return
+            if engine in {"draw_things", "sdcpp"}:
+                from .engine_install import install_native_engine
+                patch = install_native_engine(
+                    engine, _media_data_dir() / engine,
+                    lambda step, command, cwd: _run_managed_step(engine, step, command, cwd),
+                )
+                if engine == "draw_things" and download_models:
+                    from .media_generation_tool import get_wan2gp_config
+                    cfg = get_wan2gp_config()
+                    models_dir = str(cfg.get("draw_things_models_dir") or patch["draw_things_models_dir"])
+                    Path(models_dir).mkdir(parents=True, exist_ok=True)
+                    for media_type, default_model in (("image", "flux_2_klein_4b_q6p.ckpt"), ("video", "wan_v2.1_1.3b_480p_q8p.ckpt")):
+                        model = str(cfg.get(f"draw_things_{media_type}_model") or default_model)
+                        _run_managed_step(engine, f"Downloading the {media_type} model and its dependencies", [
+                            patch["draw_things_cli"], "models", "ensure", "--model", model,
+                            "--models-dir", models_dir,
+                        ], _media_data_dir())
+                        patch[f"draw_things_{media_type}_model"] = model
+                    patch.update(draw_things_models_dir=models_dir, allow_model_downloads=True)
+                elif engine == "sdcpp" and download_models:
+                    from .media_generation_tool import get_wan2gp_config
+                    from .engine_install import install_portable_image_model
+                    cfg = get_wan2gp_config()
+                    models_dir = Path(cfg.get("sdcpp_models_dir") or patch["sdcpp_models_dir"]).expanduser()
+                    models_dir.mkdir(parents=True, exist_ok=True)
+                    model = str(cfg.get("sdcpp_image_model") or "")
+                    if not model or model == "v1-5-pruned-emaonly.safetensors":
+                        _set_engine_install_state(engine, step="Downloading the portable image model (CreativeML OpenRAIL-M)")
+                        model = install_portable_image_model(models_dir)
+                    elif not (Path(model).expanduser().is_file() or (models_dir / model).is_file()):
+                        raise RuntimeError("The configured sd-cli image model is missing. Select an existing file, or clear it to install the baseline SD 1.5 model.")
+                    patch.update(sdcpp_models_dir=str(models_dir), sdcpp_image_model=model)
+                if on_config_update:
+                    on_config_update(patch)
+                _set_engine_install_state(engine, status="completed", step="done", finished_at=datetime.now(timezone.utc).isoformat())
+                return
             py = _find_python_for_engine()
             if not py:
                 raise RuntimeError("Python 3.11/3.12 not found on PATH.")
@@ -936,8 +1005,8 @@ def execute_comfyui_generation(
     if on_progress:
         on_progress(f"ComfyUI queued prompt {prompt_id[:8]}...")
 
-    deadline = time.monotonic() + float(timeout)
-    while time.monotonic() < deadline:
+    deadline = time.monotonic() + float(timeout) if timeout > 0 else None
+    while deadline is None or time.monotonic() < deadline:
         hcode, hist = _http_json(f"{base_url}/history/{urllib.parse.quote(prompt_id)}", timeout=15.0)
         if 200 <= hcode < 300 and isinstance(hist, dict) and prompt_id in hist:
             entry = hist[prompt_id]
@@ -1037,7 +1106,7 @@ def execute_mlx_generation(
     completed = run_owned_media_process(
         cmd,
         cwd=work_dir,
-        env=_clean_external_env(),
+        env={**_clean_external_env(), **({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"} if not config.get("allow_model_downloads") else {})},
         timeout=timeout,
         work_dir=work_dir,
         on_output=on_output,
@@ -1093,7 +1162,7 @@ def execute_sdcpp_generation(
     out_path = output_dir / f"autoyou_sdcpp_{stamp}{ext}"
     cmd = [
         cli,
-        "--model", str(model_path),
+        "--diffusion-model" if media_type == "video" else "--model", str(model_path),
         "-p", prompt,
         "-o", str(out_path),
         "-W", str(width),
@@ -1102,16 +1171,28 @@ def execute_sdcpp_generation(
     ]
     if negative_prompt:
         cmd += ["-n", negative_prompt]
-    if seed >= 0:
-        cmd += ["-s", str(seed)]
+    cmd += ["-s", str(seed)]
     if reference_image_path and Path(reference_image_path).is_file():
         cmd += ["-i", str(reference_image_path)]
-    if media_type == "video" and frames:
-        cmd += ["--video-frames", str(int(frames))]
+    if media_type == "video":
+        cmd += ["-M", "vid_gen", "--fps", str(int(config.get("video_fps") or 16))]
+        for key, option in (("sdcpp_video_vae", "--vae"), ("sdcpp_video_text_encoder", "--t5xxl")):
+            component = Path(str(config.get(key) or "")).expanduser()
+            if not component.is_file():
+                component = Path(status["models_dir"]) / str(config.get(key) or "")
+            if not component.is_file():
+                raise RuntimeError("Select the Wan video model's matching VAE and UMT5 text encoder in Hardware & Engines.")
+            cmd += [option, str(component)]
+        if frames:
+            cmd += ["--video-frames", str(int(frames))]
+    env = _clean_external_env()
+    ffmpeg = find_ffmpeg_executables().get("ffmpeg")
+    if ffmpeg:
+        env["SD_FFMPEG_PATH"] = str(ffmpeg)
     completed = run_owned_media_process(
         cmd,
         cwd=work_dir,
-        env=_clean_external_env(),
+        env=env,
         timeout=timeout,
         work_dir=work_dir,
         on_output=on_output,

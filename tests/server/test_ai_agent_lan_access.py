@@ -42,7 +42,7 @@ from routers.ai_agent import (
 __debug_provenance_m__ = "AUTOYOU-PROVENANCE-M-of-e1c32dda49404ab32e87ba39"
 
 
-_TOTP_SECRET = "JBSWY3DPEHPK3PXP"  # arbitrary valid base32 test secret
+_TOTP_SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"  # arbitrary valid base32 test secret
 
 
 # ---------------------------------------------------------------------------

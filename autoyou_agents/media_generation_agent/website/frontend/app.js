@@ -122,6 +122,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const hwRamVal = document.getElementById("hw-ram-val");
   const hwProfileVal = document.getElementById("hw-profile-val");
   const hwFfmpegVal = document.getElementById("hw-ffmpeg-val");
+  const installVideoTools = document.getElementById("install-video-tools");
 
   const settingsForm = document.getElementById("settings-form");
   const settingsEngine = document.getElementById("settings-engine");
@@ -154,6 +155,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const settingsDrawThingsModels = document.getElementById("settings-draw-things-models");
   const settingsDrawThingsImageModel = document.getElementById("settings-draw-things-image-model");
   const settingsDrawThingsVideoModel = document.getElementById("settings-draw-things-video-model");
+  const settingsSdcppImageModel = document.getElementById("settings-sdcpp-image-model");
+  const settingsSdcppVideoModel = document.getElementById("settings-sdcpp-video-model");
+  const settingsSdcppVideoVae = document.getElementById("settings-sdcpp-video-vae");
+  const settingsSdcppVideoEncoder = document.getElementById("settings-sdcpp-video-encoder");
   const settingsComfyuiUrl = document.getElementById("settings-comfyui-url");
   const settingsComfyuiDir = document.getElementById("settings-comfyui-dir");
   const settingsMfluxCli = document.getElementById("settings-mflux-cli");
@@ -181,6 +186,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let galleryFilter = "all";
   let configData = {};
   let engineReady = false;
+  let engineCapabilities = {};
   let pollingInterval = null;
   let factoryPollInterval = null;
   let envInstallPollTimer = null;
@@ -202,6 +208,7 @@ document.addEventListener("DOMContentLoaded", () => {
     comfyui: "ComfyUI",
     mlx: "Apple MLX",
     draw_things: "Draw Things",
+    ffmpeg: "FFmpeg video tools",
     sdcpp: "stable-diffusion.cpp",
   };
 
@@ -289,6 +296,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (mediaTypeSelect.value === "image") {
       const model = drawThings
         ? (configData.draw_things_image_model || "flux_2_klein_4b_q6p.ckpt")
+        : engine === "sdcpp" ? (configData.sdcpp_image_model || "")
         : (isMlx ? (configData.mlx_image_model || "schnell") : (configData.image_model_type || "flux_schnell"));
       modelTypeSelect.value = model;
       setSelectIfPossible(modelTypeSelect, model);
@@ -304,12 +312,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const model = drawThings
       ? (configData.draw_things_video_model || "")
+      : engine === "sdcpp" ? (configData.sdcpp_video_model || "")
       : (isMlx ? (configData.mlx_video_model || "Lightricks/LTX-2") : (configData.model_type || "ltx2_distilled_gguf_q4_k_m"));
     modelTypeSelect.value = model;
     setSelectIfPossible(modelTypeSelect, model);
     setSelectIfPossible(
       resolutionSelect,
-      drawThings ? (configData.draw_things_resolution || "768x512") : (configData.resolution || "416x240")
+      drawThings ? (configData.draw_things_resolution || "512x320") : (configData.resolution || "416x240")
     );
     setNumberInput(numStepsInput, configData.num_inference_steps, 8);
     setNumberInput(videoLengthInput, configData.video_length, 49);
@@ -486,7 +495,10 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  mediaTypeSelect.addEventListener("change", applyGenerationDefaultsForMediaType);
+  mediaTypeSelect.addEventListener("change", () => {
+    applyGenerationDefaultsForMediaType();
+    updateGenerationAvailability();
+  });
 
   // ── MULTIMODAL UPLOAD HELPER ──
   function readFileAsBase64(file) {
@@ -622,6 +634,27 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // ── CORE LOADS & CONNECTION DIAGNOSTICS ──
+  function generationReady() {
+    return engineReady && engineCapabilities[`${mediaTypeSelect.value}_ready`] !== false;
+  }
+
+  function updateGenerationAvailability() {
+    const ready = generationReady();
+    const button = document.getElementById("generate-submit-btn");
+    button.disabled = !ready;
+    button.title = ready ? "" : "Complete local engine setup in Hardware & Engines.";
+    if (engineReady) {
+      const engine = configData.engine || "wan2gp";
+      statusDot.className = `status-dot ${ready ? "green" : "red"}`;
+      statusLabel.textContent = `${ENGINE_LABELS[engine] || engine}: ${ready ? "Ready" : "Setup needed"}`;
+      const model = mediaTypeSelect.value === "image"
+        ? (engine === "draw_things" ? configData.draw_things_image_model : engine === "sdcpp" ? configData.sdcpp_image_model : configData.image_model_type)
+        : (engine === "draw_things" ? configData.draw_things_video_model : engine === "sdcpp" ? configData.sdcpp_video_model : configData.model_type);
+      statusDetail.textContent = ready ? `Default model: ${model || "auto"}.`
+        : `Download or select a ${mediaTypeSelect.value} model in Hardware & Engines.`;
+    }
+  }
+
   async function checkSystemConnection() {
     try {
       const res = await apiFetch(`${API_BASE}/api/config`);
@@ -629,6 +662,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (data.success) {
         configData = data.config || {};
         engineReady = data.connected === true;
+        engineCapabilities = (data.diagnostic && (data.diagnostic.draw_things || data.diagnostic.sdcpp)) || {};
         applyGenerationDefaultsForMediaType();
 
         if (sidebarLlmBadge && data.active_llm) {
@@ -637,17 +671,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
         const engine = configData.engine || "wan2gp";
         const engineName = ENGINE_LABELS[engine] || engine;
-        const generateButton = document.getElementById("generate-submit-btn");
-        generateButton.disabled = !data.connected;
-        generateButton.title = data.connected ? "" : "Complete local engine setup in Hardware & Engines.";
-
         if (data.connected) {
-          statusDot.className = "status-dot green";
-          statusLabel.textContent = `${engineName}: Ready`;
-          const model = mediaTypeSelect.value === "image"
-            ? (engine === "draw_things" ? configData.draw_things_image_model : configData.image_model_type)
-            : (engine === "draw_things" ? configData.draw_things_video_model : configData.model_type);
-          statusDetail.textContent = `Default model: ${model || "auto"}.`;
           const rt = data.diagnostic && data.diagnostic.runtime;
           if (sidebarHwPill && rt && rt.device) {
             const vramGb = rt.memory_bytes ? `${Math.round(rt.memory_bytes / (1024 ** 3))}GB VRAM` : "";
@@ -659,9 +683,9 @@ document.addEventListener("DOMContentLoaded", () => {
           statusLabel.textContent = `${engineName}: Offline`;
           let failReason = "Local engine is not ready.";
           if (engine === "draw_things") {
-            failReason = data.diagnostic.draw_things_cli_found
+            failReason = (data.diagnostic.draw_things && data.diagnostic.draw_things.guidance) || (data.diagnostic.draw_things_cli_found
               ? "Draw Things CLI found, but Apple Silicon macOS is required."
-              : "Draw Things CLI was not found; check Hardware & Engines.";
+              : "Draw Things CLI was not found; check Hardware & Engines.");
           } else if (engine === "comfyui") {
             failReason = (data.diagnostic.comfyui && data.diagnostic.comfyui.guidance) || "ComfyUI not reachable.";
           } else if (engine === "mlx") {
@@ -677,6 +701,7 @@ document.addEventListener("DOMContentLoaded", () => {
           }
           statusDetail.textContent = `${failReason} Check Hardware & Engines.`;
         }
+        updateGenerationAvailability();
       }
     } catch (e) {
       engineReady = false;
@@ -797,7 +822,7 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (_) {
       alert("Unexpected connection error: Could not reach the local generator.");
     } finally {
-      submitBtn.disabled = !engineReady;
+      submitBtn.disabled = !generationReady();
       submitBtn.innerHTML = "<span>🚀</span> Kick off Generation";
     }
   });
@@ -1634,6 +1659,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (hwRamVal) hwRamVal.textContent = hw.system_ram_gb ? `${hw.system_ram_gb} GB (${hw.available_ram_gb || "?"} GB free)` : "N/A";
     if (hwProfileVal) hwProfileVal.textContent = profile.label || `Profile ${profile.profile || "auto"}`;
     if (hwFfmpegVal) hwFfmpegVal.textContent = hw.ffmpeg_available ? "✅ Ready" : "⚠️ Missing";
+    installVideoTools?.classList.toggle("hidden", Boolean(hw.ffmpeg_available));
 
     if (!engineMatrix) return;
     const engines = data.engines || {};
@@ -1645,7 +1671,7 @@ document.addEventListener("DOMContentLoaded", () => {
       card.className = "engine-card" + (key === active ? " active-engine" : "");
       const statusText = info.ready ? "Ready" : (info.supported ? "Not Ready" : "Unsupported OS");
       const statusClass = info.ready ? "ready" : (info.supported ? "paused" : "offline");
-      const canInstall = Boolean(info.install_supported) && !info.ready && ["wan2gp", "comfyui", "mlx"].includes(key);
+      const canInstall = Boolean(info.install_supported) && (!info.ready || info.image_ready === false || (key === "draw_things" && info.video_ready === false));
 
       card.innerHTML = `
         <div class="engine-card-head">
@@ -1678,7 +1704,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const drawThings = env.draw_things || {};
       envPlatformLine.textContent = drawThings.ready
         ? `Apple Silicon macOS — Draw Things CLI is ready at ${drawThings.cli}.`
-        : (drawThings.supported ? "Apple Silicon macOS — Draw Things CLI was not found." : "Draw Things local inference requires Apple Silicon macOS.");
+        : (drawThings.guidance || "Draw Things local inference requires Apple Silicon macOS.");
       envGuidanceLine.textContent = drawThings.models_dir_exists
         ? `Local model store: ${drawThings.models_dir}.`
         : "No model store was detected yet; configure an existing Draw Things models folder.";
@@ -1744,14 +1770,16 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   async function triggerEngineInstall(engine) {
-    if (!confirm(`Install ${ENGINE_LABELS[engine] || engine} on this machine? This downloads local AI dependencies and may take several minutes.`)) return;
+    const modelDownload = engine === "draw_things" ? " and the configured image and video models with their dependencies (several GB)"
+      : engine === "sdcpp" ? " and the SD 1.5 image model if none is configured (4.3 GB, CreativeML OpenRAIL-M license)" : "";
+    if (!confirm(`Install ${ENGINE_LABELS[engine] || engine} on this machine? This downloads local AI dependencies${modelDownload} and may take several minutes.`)) return;
     activeInstallEngine = engine;
     envActionResult.textContent = `Starting ${engine} install…`;
     try {
       const res = await apiFetch(`${API_BASE}/api/engines/install`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ engine }),
+        body: JSON.stringify({ engine, download_models: ["draw_things", "sdcpp"].includes(engine) }),
       });
       const data = await res.json();
       envActionResult.textContent = data.message || data.error || "";
@@ -1760,6 +1788,7 @@ document.addEventListener("DOMContentLoaded", () => {
       envActionResult.textContent = "Install request failed: " + e.message;
     }
   }
+  installVideoTools?.addEventListener("click", () => triggerEngineInstall("ffmpeg"));
 
   envVerifyBtn?.addEventListener("click", async () => {
     envVerifyBtn.disabled = true;
@@ -1775,7 +1804,7 @@ document.addEventListener("DOMContentLoaded", () => {
         ).join("");
         envActionResult.textContent = v.long_video_ready
           ? "Media Factory verified: GPU engine + FFmpeg multi-scene assembly are ready!"
-          : (v.ok ? "Active engine ready; install FFmpeg for multi-scene video stitching." : "Verification found items that need attention below.");
+          : (v.ok ? "Active engine ready. Complete video model setup and FFmpeg installation for multi-scene video." : "Verification found items that need attention below.");
       }
     } catch (e) {
       envActionResult.textContent = "Verification error: " + e.message;
@@ -1815,7 +1844,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (settingsEditModel) settingsEditModel.value = configData.image_edit_model_type || "flux_dev_kontext";
     settingsMemoryProfile.value = String(configData.memory_profile || "auto");
     settingsResolution.value = settingsEngine.value === "draw_things"
-      ? (configData.draw_things_resolution || "768x512")
+      ? (configData.draw_things_resolution || "512x320")
       : (configData.resolution || "416x240");
     settingsImageResolution.value = settingsEngine.value === "draw_things"
       ? (configData.draw_things_image_resolution || "768x512")
@@ -1841,6 +1870,10 @@ document.addEventListener("DOMContentLoaded", () => {
     if (settingsMlxVideoModel) settingsMlxVideoModel.value = configData.mlx_video_module || "mlx_video.ltx_2.generate";
     if (settingsSdcppCli) settingsSdcppCli.value = configData.sdcpp_cli || "";
     if (settingsSdcppModels) settingsSdcppModels.value = configData.sdcpp_models_dir || "";
+    settingsSdcppImageModel.value = configData.sdcpp_image_model || "";
+    settingsSdcppVideoModel.value = configData.sdcpp_video_model || "";
+    settingsSdcppVideoVae.value = configData.sdcpp_video_vae || "";
+    settingsSdcppVideoEncoder.value = configData.sdcpp_video_text_encoder || "";
     syncEngineSettings();
   }
 
@@ -1901,6 +1934,10 @@ document.addEventListener("DOMContentLoaded", () => {
       mlx_video_module: settingsMlxVideoModel ? settingsMlxVideoModel.value.trim() : "mlx_video.ltx_2.generate",
       sdcpp_cli: settingsSdcppCli ? settingsSdcppCli.value.trim() : "",
       sdcpp_models_dir: settingsSdcppModels ? settingsSdcppModels.value.trim() : "",
+      sdcpp_image_model: settingsSdcppImageModel.value.trim(),
+      sdcpp_video_model: settingsSdcppVideoModel.value.trim(),
+      sdcpp_video_vae: settingsSdcppVideoVae.value.trim(),
+      sdcpp_video_text_encoder: settingsSdcppVideoEncoder.value.trim(),
     };
 
     try {

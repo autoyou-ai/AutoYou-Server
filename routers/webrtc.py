@@ -717,7 +717,8 @@ def register_routes(
       reply_target = data.get("reply_target") if isinstance(data.get("reply_target"), dict) else None
       if not message:
         return server.JSONResponse(status_code=400, content={"success": False, "error": "Missing 'message'"})
-      if not owner_key and not reply_target:
+      history_address = data.get("canonical_user_id") and data.get("external_session_id")
+      if not owner_key and not reply_target and not history_address:
         return server.JSONResponse(
           status_code=400,
           content={"success": False, "error": "Missing 'owner_key' or 'reply_target'"},
@@ -729,6 +730,11 @@ def register_routes(
       try:
         from shared import scheduler_service
 
+        extras = {}
+        if isinstance(data.get("metadata"), dict):
+          extras["metadata"] = data["metadata"]
+        if isinstance(data.get("context"), list):
+          extras["context"] = data["context"]
         result = await scheduler_service._queue_notification_for_delivery(
           message,
           owner_key=owner_key or None,
@@ -737,6 +743,7 @@ def register_routes(
           conversation_session_id=_text("conversation_session_id"),
           reply_target=reply_target,
           source=_text("source") or "follow_up",
+          **extras,
         )
       except Exception as e:
         server.LOGGER.error(f"Outbox follow-up failed: {e}")

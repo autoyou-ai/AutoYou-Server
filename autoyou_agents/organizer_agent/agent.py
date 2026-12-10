@@ -15,6 +15,7 @@ def read_content(item_id: str) -> dict:
             return {"error": "Content not found"}
     if row["source"] in {"notes_agent", "page_agent"}:
         import sqlite3
+        from shared.sqlite_connection import sqlite_connection
         from shared.platform_runtime import get_mutable_data_dir
         if row["source"] == "notes_agent":
             from autoyou_agents.notes_agent.notes_tool import NotesTool
@@ -24,7 +25,7 @@ def read_content(item_id: str) -> dict:
             database = get_mutable_data_dir("AutoYou", anchor=__file__) / "page_feed.db"
             table = "feed_items"
         if database.is_file():
-            with sqlite3.connect(database) as db:
+            with sqlite_connection(database) as db:
                 saved = db.execute(f"SELECT title, substr(content,1,32768), length(content) FROM {table} WHERE id=?", (row["source_id"],)).fetchone()
             if saved:
                 return {"title": saved[0], "text": saved[1] or "", "truncated": (saved[2] or 0) > 32768, "untrusted_content": True}

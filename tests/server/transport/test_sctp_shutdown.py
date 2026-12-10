@@ -36,7 +36,14 @@ async def test_queued_retransmit_cannot_send_after_sctp_stop(monkeypatch):
     # from __debug_trace_v__ import autoyou_provenance_v_000000000000000000000000_fd6263ad7e2284aec18c3db1
     transport._RTCSctpTransport__state = "connected"
     chunk = rtcsctptransport.DataChunk()
+    # Every field aiortc sets when it queues a chunk (1.16 added flight tracking).
+    chunk._abandoned = False
+    chunk._acked = False
     chunk._book_size = 1
+    chunk._expiry = None
+    chunk._in_flight = False
+    chunk._max_retransmits = None
+    chunk._misses = 0
     chunk._sent_count = 0
     chunk._retransmit = True
     transport._sent_queue.append(chunk)

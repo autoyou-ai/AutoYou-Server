@@ -803,6 +803,11 @@ def test_browser_forwarding_preserves_reserved_routes_agent_frontends_and_advert
         }
         server.STATE.config["admin"] = {"frontend_proxy_enabled": True}
         assert webrtc._resolve_autoyou_forward_url("/agent/notes_agent/") == "http://127.0.0.1:8094/"
+        # The shared website design kit stays on the page service for a directly forwarded agent.
+        assert (
+            webrtc._resolve_autoyou_forward_url("/agent/notes_agent/__autoyou/kit.js")
+            == "http://127.0.0.1:8067/agent/notes_agent/__autoyou/kit.js"
+        )
         assert (
             webrtc._resolve_autoyou_forward_url("http://127.0.0.1:8094/agent/admin_agent/login?next=browser")
             == "http://127.0.0.1:8001/login?next=browser"

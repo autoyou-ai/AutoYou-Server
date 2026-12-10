@@ -500,6 +500,7 @@ def api_get_config(request: Request) -> JSONResponse:
             diagnostic: Dict[str, Any] = {
                 "draw_things_cli_found": draw_status["cli_found"],
                 "models_dir_exists": draw_status["models_dir_exists"],
+                "draw_things": draw_status,
             }
         elif engine == "comfyui":
             comfy = media_engines.discover_comfyui_installation(config)
@@ -671,8 +672,15 @@ async def api_engines_install(request: Request) -> JSONResponse:
         engine = str((payload or {}).get("engine") or "wan2gp").strip().lower()
         if engine == "wan2gp":
             result = start_wan2gp_install()
-        elif engine in {"comfyui", "mlx"}:
-            result = media_engines.start_managed_engine_install(engine, on_config_update=save_wan2gp_config)
+        elif engine in {"comfyui", "mlx", "draw_things", "sdcpp", "ffmpeg"}:
+            def save_patch(patch):
+                config = get_wan2gp_config()
+                config.update(patch)
+                save_wan2gp_config(config)
+            result = media_engines.start_managed_engine_install(
+                engine, on_config_update=save_patch,
+                download_models=bool(payload.get("download_models")),
+            )
         else:
             return _json_response(
                 {"success": False, "error": f"Automated install is not supported for '{engine}'."},

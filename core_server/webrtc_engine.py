@@ -9989,6 +9989,15 @@ class WebRTCManager:
         # The prefix is stripped so the upstream server sees only /<rest>.
         import re as _re
         agent_prefix_match = _re.match(r'^/agent/([^/]+)(/.*)?$', path_only)
+        if (
+            agent_prefix_match
+            and not websocket
+            and (agent_prefix_match.group(2) or "").startswith("/__autoyou/")
+        ):
+            # The shared agent-website design kit lives in the page service,
+            # whichever way the agent's own pages are routed.
+            target_port = self._get_autoyou_page_service_port()
+            return f"{scheme}://127.0.0.1:{target_port}{path}"
         if agent_prefix_match:
             agent_name = _runtime.package_agent_name(agent_prefix_match.group(1))
             sub_path = agent_prefix_match.group(2) or "/"
@@ -10295,8 +10304,12 @@ class WebRTCManager:
             f'}})();</script>'
         )
         from shared.agent_otp_paste import OTP_PASTE_SCRIPT
+        from shared import agent_web_kit
 
-        shim_bytes = (shim + OTP_PASTE_SCRIPT).encode("utf-8")
+        kit = ""
+        if b"data-autoyou-kit" not in html_bytes[:16384] and agent_web_kit.wants_kit(html_bytes):
+            kit = agent_web_kit.injection(prefix)
+        shim_bytes = (shim + OTP_PASTE_SCRIPT + kit).encode("utf-8")
         lower = html_bytes[:4096].lower()
         head_open = lower.find(b"<head>")
         if head_open != -1:

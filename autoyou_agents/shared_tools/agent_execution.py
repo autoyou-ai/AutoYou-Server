@@ -32,6 +32,14 @@ class _Scope:
 _PARENT_SCOPE: ContextVar[_Scope | None] = ContextVar("autoyou_parent_agent_tool", default=None)
 
 
+def execution_invocation_id(context: Any) -> str:
+    """Use one incident owner across disposable nested specialist sessions."""
+    scope = _PARENT_SCOPE.get()
+    owner = scope.parent if scope is not None else context
+    invocation = getattr(owner, "_invocation_context", None)
+    return str(getattr(owner, "invocation_id", "") or getattr(invocation, "invocation_id", "") or "")
+
+
 def bound_session_event_cache(context: Any) -> None:
     """Bound the working event list; the owning session service retains history."""
     invocation = getattr(context, "_invocation_context", None)

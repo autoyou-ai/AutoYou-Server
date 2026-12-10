@@ -3529,6 +3529,8 @@ def _install_conversation_continuity_callbacks(agent_instance: Any) -> Any:
             prepend=False,
         )
         _install_model_fallback_callbacks(agent_instance)
+        from autoyou_agents.shared_tools.agent_recovery import install_agent_recovery
+        install_agent_recovery(agent_instance)
     except Exception as exc:
         logger.warning("Failed to install conversation continuity callbacks for %s: %s", agent_name, exc)
     return agent_instance
@@ -6231,6 +6233,8 @@ def _build_events_compaction_config() -> Optional[EventsCompactionConfig]:
 
 def _refresh_adk_app_binding(agent_instance: Agent) -> None:
     global app
+    from autoyou_agents.shared_tools.agent_recovery import install_agent_recovery
+    install_agent_recovery(agent_instance)
     compaction_config = _build_events_compaction_config()
     try:
         if "app" in globals() and isinstance(app, App):

@@ -21,6 +21,7 @@ import platform
 import re
 import shutil
 import sqlite3
+from contextlib import contextmanager
 import subprocess
 import sys
 import threading
@@ -32,7 +33,7 @@ import urllib.request
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 from shared.http_errors import internal_error_message
 from shared.path_safety import contained_path
@@ -149,7 +150,18 @@ def _open_loopback_data_collector(request: Any, *, timeout: float):
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
-def _connect() -> sqlite3.Connection:
+@contextmanager
+def _connect() -> Iterator[sqlite3.Connection]:
+    # Commit or roll back like ``with sqlite3.connect()``, then close: that form leaves
+    # the file open until garbage collection, which ran a busy server out of descriptors.
+    connection = _open_connection()
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+def _open_connection() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row

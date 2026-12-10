@@ -176,3 +176,46 @@ def migration_plan(destination):
             "known_bytes": sum(row["byte_size"] for row in rows),
             "unmeasured": sum(not row["byte_size"] for row in rows),
             "preserves_originals": True, "message": "Copy, verify SHA-256, then update library links. Originals and agent links stay available."}
+
+
+def release(path) -> int:
+    """Remove an owned file whose item was deleted, and its content object once nothing uses it.
+
+    A file outside AutoYou's managed folders, or a link, is never touched. The object
+    behind a reference stays while a live catalog row or another reference still points
+    at it, and whenever that can't be told for certain. Returns how many files went.
+    """
+    path = Path(path)
+    if path.is_symlink() or not path.is_file() or not owned(path):
+        return 0
+    try:
+        target = content_files.reference_target(path)
+    except (OSError, ValueError):
+        target = None
+    content_files.discard(path)
+    if target is None or _object_in_use(Path(target)):
+        return 1
+    content_files.discard(target)
+    return 2
+
+
+def _object_in_use(target: Path) -> bool:
+    digest = target.name
+    with ContentLibrary().connect() as db:
+        if db.execute("SELECT 1 FROM content WHERE deleted=0 AND (digest=? OR managed_path=?) LIMIT 1", (digest, str(target))).fetchone():
+            return True
+        identities = [row[0] for row in db.execute("SELECT DISTINCT identity FROM content_references WHERE digest=?", (digest,))]
+    for root in managed_roots():
+        for identity in identities:
+            candidate = root / identity
+            if not candidate.is_file():
+                continue
+            try:
+                found = content_files.reference_target(candidate)
+                if found is not None and Path(found).resolve() == target.resolve():
+                    return True
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                return True  # Can't tell: keep the object.
+    return False

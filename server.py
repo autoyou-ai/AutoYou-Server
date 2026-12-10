@@ -17926,6 +17926,10 @@ def _preview_totp_payload(*, value: Any, target: str) -> Dict[str, Any]:
     try:
         pyotp.TOTP(normalized_secret).now()
     except Exception as exc:
+        stripped = normalized_secret.rstrip("=")
+        if stripped and len(stripped) * 5 < 112 and set(stripped) <= set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"):
+            raise ValueError("This setup key is too short to be secure: it needs at least 23 characters. "
+                             "Generate a new setup on this computer instead.") from exc
         raise ValueError("Invalid TOTP secret. Expected a Base32 secret or otpauth:// URI.") from exc
 
     payload = _totp_payload(

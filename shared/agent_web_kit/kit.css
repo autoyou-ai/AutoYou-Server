@@ -1,0 +1,443 @@
+/*
+ * AutoYou Web Kit - the shared look of every agent website.
+ *
+ * Tokens follow the AutoYou iOS and Android apps (the Material scheme in
+ * clients/android/.../AutoYouTheme.kt), in light and dark. The page layer sits
+ * in a cascade layer, so a website's own styles always win: the kit fills the
+ * gaps (focus rings, touch targets, safe areas, form accents) and never fights
+ * a layout. Components (.ayk-*) render inside the kit's own shadow root.
+ */
+@layer autoyou-kit {
+  /*
+   * Two fixed palettes, --ay-l-* (light) and --ay-d-* (dark), for websites that switch
+   * light/dark themselves (data-theme): map each of your modes to one of them. The --ay-*
+   * tokens below follow the system appearance (or data-ay-theme) automatically.
+   * Every pairing listed here meets WCAG AA for body text.
+   */
+  :root {
+    --ay-l-accent: #0d67d8;
+    --ay-l-accent-strong: #0a52ad;
+    --ay-l-on-accent: #ffffff;
+    --ay-l-accent-soft: #d9e7ff;
+    --ay-l-on-accent-soft: #001c3a;
+    --ay-l-secondary: #0b7a86;
+    --ay-l-success: #24704f;
+    --ay-l-warning: #9a5800;
+    --ay-l-danger: #ba1a1a;
+    --ay-l-on-danger: #ffffff;
+    --ay-l-bg: #f4f7fb;
+    --ay-l-surface: #ffffff;
+    --ay-l-surface-2: #eef2f7;
+    --ay-l-surface-3: #e6edf5;
+    --ay-l-text: #131c24;
+    --ay-l-text-2: #3f4b58;
+    --ay-l-muted: #5a6877;
+    --ay-l-line: #c2cbd5;
+
+    --ay-d-accent: #9bc7ff;
+    --ay-d-accent-strong: #c2dcff;
+    --ay-d-on-accent: #00315e;
+    --ay-d-accent-soft: #004885;
+    --ay-d-on-accent-soft: #d9e7ff;
+    --ay-d-secondary: #7ed6df;
+    --ay-d-success: #a5d9bc;
+    --ay-d-warning: #ffb95c;
+    --ay-d-danger: #ffb4ab;
+    --ay-d-on-danger: #690005;
+    --ay-d-bg: #09111a;
+    --ay-d-surface: #101923;
+    --ay-d-surface-2: #1a2430;
+    --ay-d-surface-3: #243040;
+    --ay-d-text: #eaf2fb;
+    --ay-d-text-2: #c2cedb;
+    --ay-d-muted: #94a3b3;
+    --ay-d-line: #394551;
+
+    --ay-font: system-ui, -apple-system, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --ay-font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+    --ay-accent: var(--ay-l-accent);
+    --ay-on-accent: var(--ay-l-on-accent);
+    --ay-accent-soft: var(--ay-l-accent-soft);
+    --ay-on-accent-soft: var(--ay-l-on-accent-soft);
+    --ay-secondary: var(--ay-l-secondary);
+    --ay-success: var(--ay-l-success);
+    --ay-warning: var(--ay-l-warning);
+    --ay-danger: var(--ay-l-danger);
+    --ay-bg: var(--ay-l-bg);
+    --ay-surface: var(--ay-l-surface);
+    --ay-surface-2: var(--ay-l-surface-2);
+    --ay-text: var(--ay-l-text);
+    --ay-text-2: var(--ay-l-text-2);
+    --ay-line: var(--ay-l-line);
+    --ay-scrim: rgba(9, 17, 26, 0.48);
+    --ay-elev-1: 0 1px 2px rgba(19, 28, 36, 0.08), 0 2px 8px rgba(19, 28, 36, 0.06);
+    --ay-elev-2: 0 6px 24px rgba(19, 28, 36, 0.14);
+    --ay-radius-s: 10px;
+    --ay-radius-m: 14px;
+    --ay-radius-l: 20px;
+    --ay-radius-pill: 999px;
+    --ay-space-1: 4px;
+    --ay-space-2: 8px;
+    --ay-space-3: 12px;
+    --ay-space-4: 16px;
+    --ay-space-5: 24px;
+    --ay-touch: 44px;
+    --ay-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+    --ay-fast: 140ms;
+    --ay-slow: 280ms;
+    --ay-safe-top: env(safe-area-inset-top, 0px);
+    --ay-safe-bottom: env(safe-area-inset-bottom, 0px);
+    --ay-safe-left: env(safe-area-inset-left, 0px);
+    --ay-safe-right: env(safe-area-inset-right, 0px);
+    --ay-vh: 1vh;
+    --ay-keyboard: 0px;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-ay-theme="light"]) {
+      --ay-accent: var(--ay-d-accent);
+      --ay-on-accent: var(--ay-d-on-accent);
+      --ay-accent-soft: var(--ay-d-accent-soft);
+      --ay-on-accent-soft: var(--ay-d-on-accent-soft);
+      --ay-secondary: var(--ay-d-secondary);
+      --ay-success: var(--ay-d-success);
+      --ay-warning: var(--ay-d-warning);
+      --ay-danger: var(--ay-d-danger);
+      --ay-bg: var(--ay-d-bg);
+      --ay-surface: var(--ay-d-surface);
+      --ay-surface-2: var(--ay-d-surface-2);
+      --ay-text: var(--ay-d-text);
+      --ay-text-2: var(--ay-d-text-2);
+      --ay-line: var(--ay-d-line);
+      --ay-scrim: rgba(0, 0, 0, 0.6);
+      --ay-elev-1: 0 1px 2px rgba(0, 0, 0, 0.4), 0 2px 8px rgba(0, 0, 0, 0.3);
+      --ay-elev-2: 0 8px 28px rgba(0, 0, 0, 0.5);
+    }
+  }
+  :root[data-ay-theme="dark"] {
+    --ay-accent: var(--ay-d-accent);
+    --ay-on-accent: var(--ay-d-on-accent);
+    --ay-accent-soft: var(--ay-d-accent-soft);
+    --ay-on-accent-soft: var(--ay-d-on-accent-soft);
+    --ay-secondary: var(--ay-d-secondary);
+    --ay-success: var(--ay-d-success);
+    --ay-warning: var(--ay-d-warning);
+    --ay-danger: var(--ay-d-danger);
+    --ay-bg: var(--ay-d-bg);
+    --ay-surface: var(--ay-d-surface);
+    --ay-surface-2: var(--ay-d-surface-2);
+    --ay-text: var(--ay-d-text);
+    --ay-text-2: var(--ay-d-text-2);
+    --ay-line: var(--ay-d-line);
+    --ay-scrim: rgba(0, 0, 0, 0.6);
+    --ay-elev-1: 0 1px 2px rgba(0, 0, 0, 0.4), 0 2px 8px rgba(0, 0, 0, 0.3);
+    --ay-elev-2: 0 8px 28px rgba(0, 0, 0, 0.5);
+  }
+
+  /* Gentle base: only what every page benefits from. */
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+  input, select, textarea, progress, meter {
+    accent-color: var(--ay-accent);
+  }
+  :focus-visible {
+    outline: 2px solid var(--ay-accent);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--ay-accent) 32%, transparent);
+  }
+  img, video, canvas, svg {
+    max-width: 100%;
+  }
+  img, video {
+    height: auto;
+  }
+  pre, code, kbd, samp {
+    font-family: var(--ay-font-mono);
+  }
+  /* A finger needs room: comfortable targets on touch screens, untouched on desktops. */
+  @media (pointer: coarse) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="hidden"]),
+    select {
+      min-height: var(--ay-touch);
+      font-size: max(16px, 1em); /* Keeps iOS Safari from zooming into a focused field. */
+    }
+    textarea {
+      font-size: max(16px, 1em);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      scroll-behavior: auto !important;
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+  /* Poor connections and Data Saver: skip costly effects. */
+  :root[data-ay-net="slow"] *,
+  :root[data-ay-net="offline"] * {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+
+/* ---------------------------------------------------------------- components
+ * These selectors live inside the kit's shadow root (see kit.js), where page
+ * styles cannot reach them and they cannot reach the page.
+ */
+:host {
+  all: initial;
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2147483000;
+  font-family: var(--ay-font);
+  color: var(--ay-text);
+  contain: layout style;
+}
+
+.ayk-banner {
+  position: absolute;
+  top: calc(var(--ay-safe-top) + 8px);
+  left: 50%;
+  transform: translate(-50%, -140%);
+  max-width: min(92vw, 480px);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: var(--ay-radius-pill);
+  background: var(--ay-text);
+  color: var(--ay-surface);
+  font: 600 13px/1.3 var(--ay-font);
+  box-shadow: var(--ay-elev-2);
+  transition: transform var(--ay-slow) var(--ay-ease);
+  pointer-events: auto;
+}
+.ayk-banner[data-show] {
+  transform: translate(-50%, 0);
+}
+.ayk-banner[data-tone="ok"] {
+  background: var(--ay-success);
+  color: var(--ay-surface);
+}
+.ayk-banner .ayk-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+  animation: ayk-pulse 1.4s ease-in-out infinite;
+}
+
+.ayk-dock {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--ay-safe-bottom) + var(--ay-keyboard) + 14px);
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: center;
+  gap: 8px;
+  width: min(94vw, 420px);
+}
+:host([data-dock="top"]) .ayk-dock {
+  bottom: auto;
+  top: calc(var(--ay-safe-top) + 56px);
+  flex-direction: column;
+}
+
+.ayk-task {
+  --p: 0;
+  position: relative;
+  display: grid;
+  grid-template-columns: 28px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 14px 8px 10px;
+  border-radius: var(--ay-radius-l);
+  background: var(--ay-surface);
+  background: color-mix(in srgb, var(--ay-surface) 94%, transparent);
+  color: var(--ay-text);
+  border: 1px solid var(--ay-line);
+  box-shadow: var(--ay-elev-2);
+  -webkit-backdrop-filter: saturate(1.4) blur(14px);
+  backdrop-filter: saturate(1.4) blur(14px);
+  overflow: hidden;
+  pointer-events: auto;
+  animation: ayk-in var(--ay-slow) var(--ay-ease) both;
+}
+.ayk-task[data-leaving] {
+  animation: ayk-out 220ms var(--ay-ease) both;
+}
+.ayk-task::after {
+  /* The progress rail along the bottom edge. */
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 3px;
+  width: calc(var(--p) * 100%);
+  background: var(--ay-accent);
+  border-radius: 0 3px 3px 0;
+  transition: width var(--ay-slow) var(--ay-ease);
+}
+.ayk-task[data-indeterminate]::after {
+  width: 38%;
+  animation: ayk-slide 1.25s var(--ay-ease) infinite;
+}
+.ayk-task[data-state="done"]::after {
+  width: 100%;
+  background: var(--ay-success);
+  animation: none;
+}
+.ayk-task[data-state="failed"]::after {
+  width: 100%;
+  background: var(--ay-danger);
+  animation: none;
+}
+
+.ayk-icon {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--ay-accent-soft);
+  color: var(--ay-on-accent-soft);
+}
+.ayk-spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2.5px solid currentColor;
+  border-right-color: transparent;
+  animation: ayk-spin 0.8s linear infinite;
+}
+.ayk-task[data-state="done"] .ayk-icon {
+  background: var(--ay-success);
+  color: var(--ay-surface);
+}
+.ayk-task[data-state="failed"] .ayk-icon {
+  background: var(--ay-danger);
+  color: var(--ay-surface);
+}
+.ayk-icon svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ayk-icon svg path {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 24;
+  animation: ayk-draw 320ms var(--ay-ease) forwards;
+}
+
+.ayk-text {
+  min-width: 0;
+}
+.ayk-label {
+  font: 600 14px/1.25 var(--ay-font);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ayk-detail {
+  margin-top: 1px;
+  font: 500 12px/1.25 var(--ay-font);
+  color: var(--ay-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ayk-meta {
+  font: 600 12px/1 var(--ay-font);
+  color: var(--ay-text-2);
+  font-variant-numeric: tabular-nums;
+}
+.ayk-close {
+  all: unset;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 50%;
+  color: var(--ay-text-2);
+}
+.ayk-close:focus-visible {
+  outline: 2px solid var(--ay-accent);
+}
+
+.ayk-toast {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  padding: 10px 16px;
+  border-radius: var(--ay-radius-m);
+  background: var(--ay-text);
+  color: var(--ay-surface);
+  font: 600 13px/1.35 var(--ay-font);
+  box-shadow: var(--ay-elev-2);
+  pointer-events: auto;
+  animation: ayk-in var(--ay-slow) var(--ay-ease) both;
+}
+.ayk-toast[data-tone="error"] {
+  background: var(--ay-danger);
+  color: var(--ay-surface);
+}
+.ayk-toast[data-tone="ok"] {
+  background: var(--ay-success);
+  color: var(--ay-surface);
+}
+.ayk-toast[data-leaving] {
+  animation: ayk-out 220ms var(--ay-ease) both;
+}
+
+.ayk-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+@keyframes ayk-spin { to { transform: rotate(360deg); } }
+@keyframes ayk-pulse { 50% { opacity: 0.35; } }
+@keyframes ayk-slide { from { transform: translateX(-100%); } to { transform: translateX(270%); } }
+@keyframes ayk-draw { to { stroke-dashoffset: 0; } }
+@keyframes ayk-in { from { opacity: 0; transform: translateY(10px) scale(0.98); } to { opacity: 1; transform: none; } }
+@keyframes ayk-out { to { opacity: 0; transform: translateY(8px) scale(0.98); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .ayk-task, .ayk-toast, .ayk-banner { animation: none !important; transition: none !important; }
+  .ayk-spinner { animation-duration: 2.4s; }
+  .ayk-task[data-indeterminate]::after { animation: none; width: 100%; opacity: 0.45; }
+}
+:host([data-net="slow"]) .ayk-task,
+:host([data-net="offline"]) .ayk-task {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--ay-surface);
+}
+@media (forced-colors: active) {
+  .ayk-task, .ayk-toast, .ayk-banner { border: 1px solid CanvasText; }
+  .ayk-task::after { background: Highlight; }
+}

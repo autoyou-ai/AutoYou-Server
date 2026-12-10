@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import sqlite3
+from shared.sqlite_connection import sqlite_connection
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -178,7 +179,7 @@ class NotesTool:
         if not db_path.is_file():
             return (0, 0)
         try:
-            with sqlite3.connect(str(db_path)) as conn:
+            with sqlite_connection(str(db_path)) as conn:
                 notes_count = int(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
                 media_count = int(conn.execute("SELECT COUNT(*) FROM media_attachments").fetchone()[0])
             return (notes_count, media_count)
@@ -274,7 +275,7 @@ class NotesTool:
         imported_notes = 0
         primary_db_path = Path(self._db_path)
 
-        with sqlite3.connect(str(primary_db_path)) as dest_conn, sqlite3.connect(str(legacy_db_path)) as source_conn:
+        with sqlite_connection(str(primary_db_path)) as dest_conn, sqlite_connection(str(legacy_db_path)) as source_conn:
             dest_conn.row_factory = sqlite3.Row
             source_conn.row_factory = sqlite3.Row
 
@@ -505,7 +506,7 @@ class NotesTool:
         """
         self._ensure_storage_readable()
         try:
-            with sqlite3.connect(self._db_path) as conn:
+            with sqlite_connection(self._db_path) as conn:
                 # Media attachments table
                 conn.execute(
                     """
@@ -752,13 +753,13 @@ class NotesTool:
             query=query,
         )
         sql = "SELECT COUNT(*) FROM notes" + (" WHERE " + " AND ".join(where) if where else "")
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connection(self._db_path) as conn:
             row = conn.execute(sql, params).fetchone()
             return int(row[0] or 0) if row else 0
 
     def list_categories(self, limit: int = 50) -> list[Dict[str, Any]]:
         """Return non-empty categories with their note counts, most used first."""
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connection(self._db_path) as conn:
             rows = conn.execute(
                 """
                 SELECT category, COUNT(*) AS note_count
@@ -797,7 +798,7 @@ class NotesTool:
             tags_json = json.dumps(tags or [])
             meta_json = json.dumps(metadata or {})
             now = self._local_timestamp()
-            with sqlite3.connect(self._db_path) as conn:
+            with sqlite_connection(self._db_path) as conn:
                 cur = conn.execute(
                     """
                     INSERT INTO notes (
@@ -869,7 +870,7 @@ class NotesTool:
             + f" ORDER BY updated_at {direction}, id {direction} LIMIT ?"
         )
         params.append(lim)
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connection(self._db_path) as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.execute(sql, params)
             rows = cur.fetchall()
@@ -877,7 +878,7 @@ class NotesTool:
 
     def get_note(self, note_id: int) -> Optional[Dict[str, Any]]:
         """Retrieve a note by its identifier."""
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connection(self._db_path) as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.execute(
                 "SELECT n.*,s.key,s.revision FROM notes n JOIN note_sync s ON s.id=n.id WHERE n.id = ?",
@@ -916,7 +917,7 @@ class NotesTool:
         params.append(self._local_timestamp())
         params.append(int(note_id))
         sql = f"UPDATE notes SET {', '.join(sets)} WHERE id = ?"
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connection(self._db_path) as conn:
             cur = conn.execute(sql, params)
             changed = cur.rowcount > 0
             saved_title = conn.execute("SELECT title FROM notes WHERE id=?", (int(note_id),)).fetchone() if changed else None
@@ -933,7 +934,7 @@ class NotesTool:
         content: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Attach a saved media row to an existing note's metadata."""
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connection(self._db_path) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
             note = self._row_to_note(conn.execute("SELECT * FROM notes WHERE id=?", (note_id,)).fetchone())
@@ -983,14 +984,57 @@ class NotesTool:
         return {"success": True, "note_id": int(note_id), "media_id": attachment.get("id")}
 
     def delete_note(self, note_id: int) -> bool:
-        """Delete a note by its identifier."""
-        with sqlite3.connect(self._db_path) as conn:
+        """Delete a note, and the attachments only it used."""
+        with sqlite_connection(self._db_path) as conn:
+            row = conn.execute("SELECT metadata FROM notes WHERE id = ?", (int(note_id),)).fetchone()
             cur = conn.execute("DELETE FROM notes WHERE id = ?", (int(note_id),))
             changed = cur.rowcount > 0
+            orphans = self._attachments_only_in(conn, row[0] if row else None) if changed else []
+            conn.executemany("DELETE FROM media_attachments WHERE id = ?", [(media_id,) for media_id, _ in orphans])
         if changed:
+            media_root = Path(getattr(self, "_media_root", self._storage_dir / self._MEDIA_SUBDIR)).resolve()
+            for _, file_path in orphans:
+                target = Path(file_path)
+                # Only files this agent stored; a path outside its media folder is never removed.
+                try:
+                    if not target.is_symlink() and target.resolve().is_relative_to(media_root):
+                        target.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.warning("Could not remove a deleted note's attachment file", exc_info=True)
             from shared.content_library import forget_content
             forget_content("notes_agent", str(note_id))
         return changed
+
+    @staticmethod
+    def _attachment_ids(metadata_json: Optional[str]) -> set[int]:
+        try:
+            metadata = json.loads(metadata_json) if metadata_json else {}
+        except (TypeError, ValueError):
+            return set()
+        ids = set()
+        for item in (metadata.get("media_attachments") or []) if isinstance(metadata, dict) else []:
+            try:
+                ids.add(int(item.get("id")))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        return ids
+
+    def _attachments_only_in(self, conn: sqlite3.Connection, metadata_json: Optional[str]) -> list[tuple[int, str]]:
+        """Attachments of a deleted note that no other note and no chat message uses."""
+        ids = self._attachment_ids(metadata_json)
+        if not ids:
+            return []
+        for (other,) in conn.execute("SELECT metadata FROM notes WHERE metadata LIKE '%media_attachments%'"):
+            ids -= self._attachment_ids(other)
+            if not ids:
+                return []
+        marks = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT id, path FROM media_attachments WHERE id IN ({marks}) "
+            "AND COALESCE(session_id, '') = '' AND COALESCE(message_id, '') = ''",
+            tuple(ids),
+        ).fetchall()
+        return [(int(media_id), str(path or "")) for media_id, path in rows]
 
     # ----------------------------
     # Internal helpers
@@ -1092,7 +1136,7 @@ class NotesTool:
         meta_json = json.dumps(metadata or {})
         created_at = self._local_timestamp()
 
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connection(self._db_path) as conn:
             cur = conn.execute(
                 """
                 INSERT INTO media_attachments (
@@ -1193,7 +1237,7 @@ class NotesTool:
         meta_json = json.dumps(metadata or {})
         created_at = self._local_timestamp()
 
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connection(self._db_path) as conn:
             cur = conn.execute(
                 """
                 INSERT INTO media_attachments (

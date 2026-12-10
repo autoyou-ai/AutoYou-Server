@@ -85,3 +85,36 @@ def test_a_refusal_is_reported(monkeypatch):
     assert outbox.send_follow_up("Hello", _turn()) == {
         "status": "error", "message": "Missing 'owner_key' or 'reply_target'",
     }
+
+
+def test_local_admin_history_needs_no_webrtc_address(monkeypatch):
+    sent = _outbox(monkeypatch, {"success": True, "message": "Recorded in Chat & History."})
+    result = outbox.post_follow_up("Image generation failed.", target={
+        "canonical_user_id": "synthetic-admin", "external_session_id": "admin-chat-synthetic",
+    })
+    assert result["status"] == "success"
+    assert sent[0]["payload"]["external_session_id"] == "admin-chat-synthetic"
+
+
+def test_background_setup_failure_is_reported_and_delivery_is_retried(monkeypatch):
+    import threading
+    import time
+
+    class ImmediateThread:
+        def __init__(self, *, target, **kwargs):
+            self.target = target
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(threading, "Thread", ImmediateThread)
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(outbox, "follow_up_target", lambda context: {"canonical_user_id": "synthetic-admin", "external_session_id": "admin-chat-synthetic"})
+    deliveries = []
+    def deliver(message, **kwargs):
+        deliveries.append(message)
+        return {"status": "error" if len(deliveries) == 1 else "success"}
+    monkeypatch.setattr(outbox, "post_follow_up", deliver)
+    states = iter([{"status": "running"}, {"status": "failed", "error": "Synthetic dependency missing"}])
+    outbox.watch_background_operation(lambda: next(states), tool_context=None, label="Native engine setup", source="synthetic_setup")
+    assert len(deliveries) == 2
+    assert "failed" in deliveries[0] and "Synthetic dependency missing" in deliveries[0]

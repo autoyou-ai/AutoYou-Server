@@ -276,6 +276,7 @@ def test_create_browser_agent_builds():
 
 
 def test_langchain_and_mcp_surfaces():
+    pytest.importorskip("langchain_core", reason="auto-browser-langchain's LangChain extra isn't installed")
     tool = bt.build_langchain_browser_tool()
     assert tool is not None
     assert type(tool).__name__ == "AutoBrowserTool"
@@ -300,3 +301,14 @@ def test_browser_agent_registered_in_static_factory_and_registry():
     # browser_agent is an opt-in built-in: it must be declared in
     # DEFAULT_AGENT_INSTALL_STATES and reachable when compiled.
     assert "browser_agent" in BUILTIN_AGENT_PACKAGE_NAMES
+
+
+def test_langchain_builders_return_none_without_the_extra(monkeypatch):
+    class NeedsExtra:
+        def __init__(self, **_):
+            raise ImportError("synthetic: langchain-core missing")
+
+    monkeypatch.setattr(bt, "AutoBrowserTool", NeedsExtra)
+    monkeypatch.setattr(bt, "AutoBrowserNode", NeedsExtra)
+    assert bt.build_langchain_browser_tool() is None
+    assert bt.build_langchain_browser_node() is None

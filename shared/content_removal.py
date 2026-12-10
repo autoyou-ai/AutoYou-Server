@@ -77,8 +77,10 @@ def _voice(row):
 
 def _tv(row):
     from autoyou_agents.media_agent.website.backend.store import Store
-    # The TV library marks a title deleted; it never deletes the media folder behind it.
-    Store().update_item(str(row["source_id"]), {"status": "deleted"})
+    # The TV library marks a title deleted and removes only files it stored itself
+    # (uploads, artwork, browser versions); the person's media folders are never touched.
+    store = Store()
+    store.release_files(store.update_item(str(row["source_id"]), {"status": "deleted"}))
 
 
 ADAPTERS = {"notes_agent": _notes, "page_agent": _pages, "media_generation_agent": _media,

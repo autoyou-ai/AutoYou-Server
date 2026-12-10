@@ -119,6 +119,11 @@ def test_responsive_cards_stable_poll_render_and_private_proxy_photo(width, pref
             script = (REPO_ROOT / "assets/admin-ui.js").read_text(encoding="utf-8")
             script = script.replace("    boot();\n}());", "    window.__admin = {state, renderApp, refreshModelDownloads};\n    boot();\n}());")
             return route.fulfill(content_type="text/javascript", body=script)
+        if path.startswith("/__autoyou/"):
+            from shared import agent_web_kit
+
+            body, headers = agent_web_kit.asset(path.lstrip("/"))
+            return route.fulfill(content_type=headers["Content-Type"], body=body)
         if path == "/assets/admin-ui.css":
             return route.fulfill(content_type="text/css", body=(REPO_ROOT / path.lstrip("/")).read_text(encoding="utf-8"))
         if path.startswith("/assets/"):

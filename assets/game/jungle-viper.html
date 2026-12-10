@@ -110,6 +110,7 @@
   addEventListener('gamepadconnected', () => { if (!polling) { polling = true; requestAnimationFrame(poll); } });
 })();
 </script>
+  <meta name="autoyou-kit" content="no-tasks"><!-- Real-time screen: the shared kit styles it, but shows no task cards over play or control. -->
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <link rel="icon" href="data:,">
@@ -131,6 +132,26 @@
     #powers{display:inline-flex;align-items:center;padding:3px 10px;border-radius:999px;background:#18361ee6;border:1px solid #7ed95788;color:#ffd15c;letter-spacing:.04em;font-size:.72rem;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:min(46vw,280px)}
     #powers:empty{display:none}
     #stage,#mult,.loot,#motion-status{display:none!important}
+    .chips{position:absolute;top:46px;left:0;display:flex;align-items:center;gap:6px}
+    .chip{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;background:#0d1f12d9;border:1px solid var(--sub-border);color:#f1ffe8;font-size:.72rem;font-weight:900;letter-spacing:.05em;white-space:nowrap}
+    .chip[hidden]{display:none}
+    #combo-chip{color:var(--accent);border-color:var(--accent);position:relative;overflow:hidden;padding-bottom:5px}
+    #combo-chip i{position:absolute;left:0;right:0;bottom:0;height:3px;background:#ffffff22}
+    #combo-chip b{display:block;height:100%;width:100%;background:var(--accent);transition:width .12s linear}
+    #shield-chip[data-ready]{background:#7ed957;color:#0b240e;border-color:#b8f797}
+    #shield-pips{letter-spacing:.12em}
+    .howto{display:grid;gap:7px}
+    .howto>div{display:flex;align-items:center;gap:10px}
+    .howto .ico{flex:none;width:34px;height:34px;display:grid;place-items:center;border-radius:11px;background:#0005;font-size:1.15rem}
+    .legend{display:flex;flex-wrap:wrap;justify-content:center;gap:5px;margin:8px 0 2px}
+    .legend span{padding:3px 9px;border-radius:999px;border:1px solid currentColor;background:#0004;font-size:.7rem;font-weight:800;letter-spacing:.02em}
+    .swipe-hint{position:absolute;left:50%;bottom:calc(max(18px,env(safe-area-inset-bottom)) + 96px);transform:translateX(-50%);display:flex;align-items:center;gap:10px;padding:9px 16px;border-radius:999px;background:#0d1f12e6;border:1px solid var(--btn-border);color:#f1ffe8;font-weight:800;font-size:.85rem;pointer-events:none;z-index:3;transition:opacity .4s ease}
+    .swipe-hint[hidden]{display:none}
+    .swipe-hint[data-fade]{opacity:0}
+    .swipe-hint .hand{display:inline-block;font-size:1.3rem;animation:swipeHand 1.4s ease-in-out infinite}
+    @keyframes swipeHand{0%,100%{transform:translateX(-14px)}50%{transform:translateX(14px)}}
+    @media(prefers-reduced-motion:reduce){.swipe-hint .hand{animation:none}}
+    .dpad[hidden]{display:none}
     .corner{position:absolute;top:max(10px,env(safe-area-inset-top));right:max(14px,env(safe-area-inset-right));display:flex;gap:8px;z-index:4}
     .icon{width:44px;height:44px;padding:0;display:grid;place-items:center;border-radius:50%;background:var(--btn-bg);border-color:var(--btn-border)}
     .icon svg{width:22px;height:22px;fill:var(--btn-text)}
@@ -177,6 +198,7 @@
   <canvas id="game" aria-label="Snake game. Collect jungle fruit, chain combos, and combine power-ups."></canvas>
   <div class="hud">
     <div class="score">SCORE <strong id="score">0000</strong><small id="best">BEST 0000</small><small id="stage"></small><span id="mult">x1</span></div>
+    <div class="chips"><span id="shield-chip" class="chip" title="Leaf Shield: saves you from one crash">🍃 <span id="shield-pips">○○○○○</span></span><span id="combo-chip" class="chip" hidden>x2 COMBO<i><b id="combo-fill"></b></i></span></div>
     <div id="powers"></div>
     <div class="loot" hidden>
       <strong id="cores">0 CORES</strong>
@@ -194,6 +216,7 @@
     <button id="quit" class="icon" type="button" aria-label="Quit game"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.4 5 5 6.4 10.6 12 5 17.6 6.4 19l5.6-5.6 5.6 5.6 1.4-1.4-5.6-5.6L19 6.4 17.6 5 12 10.6z"/></svg></button>
   </div>
   <div id="feedback" role="status" aria-live="polite"></div>
+  <div class="swipe-hint" id="swipe-hint" hidden aria-hidden="true"><span class="hand">👆</span><span>Swipe to turn · Hold to sprint</span></div>
   <div id="motion-status" hidden></div>
   <div class="controls" id="controls" aria-label="Game controls">
     <div class="dpad">
@@ -208,7 +231,7 @@
   </div>
   <div class="overlay" id="overlay"><div class="panel">
     <h1 id="game-title">JUNGLE VIPER</h1>
-    <p id="message">Gather wild fruit, grow your snake, and stack totem power-ups.</p>
+    <p id="message">Eat fruit to grow. Avoid rocks and your tail.</p>
     <div class="theme-bar" role="group" aria-label="Theme selection">
       <button type="button" class="theme-chip" data-theme="jungle" aria-pressed="true">🌴 Jungle</button>
       <button type="button" class="theme-chip" data-theme="desert" aria-pressed="false">🏜️ Savanna</button>
@@ -216,16 +239,17 @@
       <button type="button" class="theme-chip" data-theme="arcade" aria-pressed="false">🕹️ Classic</button>
     </div>
     <div class="missions"><b id="rank">RANK 1 MISSIONS</b><span id="missions"></span></div>
-    <div class="rules">
-      <span class="green">● Wild Berries</span> grow your snake, build your <span class="green">Combo Streak</span>, and weave a <span class="cyan">Leaf Shield (8 fruits)</span>.<br>
-      <span class="gold">★ Golden Mangoes</span> pay 3x points and trigger <span class="gold">SUN FRENZY</span>!<br>
-      <b>Totem Power-Ups (Combine Any 2 for +2s Synergy Bonus):</b><br>
-      <span class="green">[M] Magnet Vine</span> pulls fruit &amp; nectar · <span class="cyan">[G] Camo Ghost</span> glides through tail, walls &amp; boulders<br>
-      <span class="blue">[T] Slow Breeze</span> slows pace &amp; locks combo · <span class="gold">[&gt;&gt;] Rock Smash</span> shatters boulders into nectar<br>
-      <span class="violet">[x2] Double Harvest</span> 2x all points · <span class="pink">[-4] Molt Shed</span> sheds 4 tail segments into bonus nectar!
+    <div class="rules howto">
+      <div><span class="ico" aria-hidden="true">👆</span><span><b>Swipe or drag</b> anywhere to turn. <b>Hold</b> to sprint.</span></div>
+      <div><span class="ico" aria-hidden="true">🍓</span><span><b>Eat fruit</b> to grow and score. Eat them quickly for a <span class="gold">combo</span>: x2, x3 and more.</span></div>
+      <div><span class="ico" aria-hidden="true">🍃</span><span>Every <b>5 fruits</b> grow a <span class="green">Leaf Shield</span> that saves you from one crash.</span></div>
+      <div><span class="ico" aria-hidden="true">🪨</span><span>Avoid <b>rocks</b> and your own <b>tail</b>. Golden <span class="gold">★ mangoes</span> are worth extra.</span></div>
+    </div>
+    <div class="legend" aria-label="Power-ups">
+      <span class="green">M Magnet</span><span class="cyan">G Ghost</span><span class="blue">T Slow</span><span class="gold">» Smash</span><span class="violet">x2 Double</span><span class="pink">-4 Shrink</span>
     </div>
     <button id="start" class="go" type="button">START RUN</button>
-    <div class="hint">Arrows / WASD / Swipe / D-Pad to steer. Space / Shift / BOOST to sprint.<br><span id="record-hint">Records stay on this device.</span> P pauses, O opens settings.</div>
+    <div class="hint">Swipe, drag, arrows or WASD to turn. Hold, Space or BOOST to sprint.<br><span id="record-hint">Records stay on this device.</span> P pauses, O opens settings.</div>
   </div></div>
   <div class="overlay settings" id="settings" hidden><div class="panel" role="dialog" aria-label="Settings">
     <h2>SETTINGS</h2>
@@ -233,11 +257,11 @@
       <div class="row"><span>Theme<small>World visual style</small></span><button id="theme" type="button">JUNGLE</button></div>
       <div class="row"><span>Music<small>Ambient adventure groove</small></span><button id="music" type="button" aria-pressed="true">ON</button></div>
       <div class="row"><span>Sound effects</span><button id="sfx" type="button" aria-pressed="true">ON</button></div>
-      <div class="row"><span>Arena borders<small>Solid walls or open wrap</small></span><button id="walls" type="button">SOLID</button></div>
+      <div class="row"><span>Arena borders<small>Open (easier) or solid walls</small></span><button id="walls" type="button">SOLID</button></div>
       <div class="row"><span>Tilt steering<small>Phone accelerometer</small></span><button id="tilt" type="button" aria-pressed="false">OFF</button></div>
       <div class="row"><span>Calibrate tilt<small>Hold the phone comfortably</small></span><button id="calibrate" type="button">CALIBRATE</button></div>
       <div class="row"><span>Vibration</span><button id="haptics" type="button" aria-pressed="true">ON</button></div>
-      <div class="row"><span>On-screen buttons</span><button id="buttons" type="button">AUTO</button></div>
+      <div class="row"><span>On-screen arrows<small>Auto hides them when swiping works</small></span><button id="buttons" type="button">AUTO</button></div>
       <div class="row"><span>Graphics<small id="quality-note">Adjusts to this device</small></span><button id="quality" type="button">AUTO</button></div>
       <div class="row" id="fullscreen-row"><span>Full screen</span><button id="fullscreen" type="button">TOGGLE</button></div>
       <div class="row"><span>High scores<small id="reset-note">Best score on this device</small></span><button id="reset-best" class="danger" type="button">DELETE</button></div>
@@ -261,7 +285,8 @@
     let snake = [], prevSnake = [], dir = {x: 1, y: 0}, turnQueue = [];
     let moveTimer = 0, moveInterval = 0.135, moveProgress = 0, growPending = 0;
     let boosting = false, boostEnergy = 1, elapsed = 0, sector = 0, cores = 0, maxLen = 4;
-    let streak = 0, comboTimer = 0, comboMax = 5.5, charge = 0, shield = false;
+    let streak = 0, comboTimer = 0, comboMax = 6.5, charge = 0, shield = false;
+    const SHIELD_FRUITS = 5; // Fruits that grow a Leaf Shield.
     let drive = 0, overdrive = 0, magnet = 0, ghost = 0, chrono = 0, surge = 0, doubled = 0, freeBoost = 0;
     let powerSpawnTimer = 4.5, novaSpawnTimer = 9, hazardSpawnTimer = 8;
     let foods = [], powerItems = [], hazards = [], ripples = [], particles = [], popups = [];
@@ -317,7 +342,7 @@
 
     // ---------- Settings ----------
     const THEME_ORDER = ['jungle', 'desert', 'ocean', 'arcade'];
-    const settings = {theme: 'jungle', music: true, sfx: true, walls: 'solid', tilt: false, haptics: true, buttons: 'auto', quality: 'auto'};
+    const settings = {theme: 'jungle', music: true, sfx: true, walls: 'wrap', tilt: false, haptics: true, buttons: 'auto', quality: 'auto'};
     function loadSettings() {
       try {
         const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
@@ -450,7 +475,7 @@
     }
 
     // ---------- Scoring & HUD ----------
-    const multiplier = () => Math.min(6, 1 + Math.floor(streak / 4));
+    const multiplier = () => Math.min(6, 1 + Math.floor(streak / 3));
     const bonus = () => (doubled > 0 ? 2 : 1) * (overdrive > 0 ? 2 : 1) * (boosting ? 1.5 : 1) * rankBonus();
     const points = base => Math.round(base * multiplier() * bonus());
 
@@ -486,6 +511,28 @@
       if (surge > 0) active.push(`SMASH ${Math.ceil(surge)}s`);
       if (doubled > 0) active.push(`x2 ${Math.ceil(doubled)}s`);
       setText('#powers', active.join(' · '));
+      const mult = multiplier();
+      const comboChip = document.querySelector('#combo-chip');
+      if (comboChip) {
+        const showCombo = mode === 'running' && mult > 1 && comboTimer > 0;
+        if (comboChip.hidden === showCombo) comboChip.hidden = !showCombo;
+        if (showCombo) {
+          if (comboChip.firstChild) {
+            const label = `x${mult} COMBO`;
+            if (hud.get('#combo-label') !== label) { hud.set('#combo-label', label); comboChip.firstChild.textContent = label; }
+          }
+          setWidth('#combo-fill', comboTimer / comboMax);
+        }
+      }
+      const shieldChip = document.querySelector('#shield-chip');
+      if (shieldChip) {
+        const ready = shield ? '1' : '';
+        if (hud.get('#shield-ready') !== ready) {
+          hud.set('#shield-ready', ready);
+          if (shield) shieldChip.setAttribute('data-ready', ''); else shieldChip.removeAttribute('data-ready');
+        }
+        setText('#shield-pips', shield ? 'SHIELD READY' : '\u25CF'.repeat(charge) + '\u25CB'.repeat(Math.max(0, SHIELD_FRUITS - charge)));
+      }
     }
 
     function resetMotion() {
@@ -734,7 +781,7 @@
               '--sub-bg': '#193820', '--sub-border': '#2f5e38'}
       },
       desert: {
-        key: 'desert', name: 'SAVANNA', title: 'SAVANNA VIPER',
+        key: 'desert', name: 'SAVANNA', title: 'JUNGLE VIPER',
         bg: ['#24160b', '#3b2412'], tileA: '#422c18', tileB: '#4a321c',
         frameOuter: '#8c4a19', border: '#f4a236', grid: '#78522b44',
         head: '#f7b733', body: '#d9822b', tail: '#9e5418', belly: '#ffe89e',
@@ -745,7 +792,7 @@
               '--sub-bg': '#3d2614', '--sub-border': '#704826'}
       },
       ocean: {
-        key: 'ocean', name: 'LAGOON', title: 'LAGOON VIPER',
+        key: 'ocean', name: 'LAGOON', title: 'JUNGLE VIPER',
         bg: ['#071c29', '#0d3145'], tileA: '#113a52', tileB: '#15435e',
         frameOuter: '#1c697d', border: '#48cae4', grid: '#28668444',
         head: '#56cfe1', body: '#2ec4b6', tail: '#1b8a99', belly: '#ffd166',
@@ -756,7 +803,7 @@
               '--sub-bg': '#11384f', '--sub-border': '#256080'}
       },
       arcade: {
-        key: 'arcade', name: 'CLASSIC', title: 'CLASSIC VIPER',
+        key: 'arcade', name: 'CLASSIC', title: 'JUNGLE VIPER',
         bg: ['#0c101c', '#151c30'], tileA: '#182036', tileB: '#1c253e',
         frameOuter: '#334166', border: '#64dfdf', grid: '#33416644',
         head: '#80ffdb', body: '#4ea8de', tail: '#5390d9', belly: '#ffd166',
@@ -774,7 +821,7 @@
       if (rootStyle && rootStyle.setProperty) {
         for (const [k, v] of Object.entries(t.css)) rootStyle.setProperty(k, v);
       }
-      setText('#game-title', t.title);
+      setText('#game-title', 'JUNGLE VIPER'); // One name, whichever world is chosen.
       document.querySelectorAll('.theme-chip').forEach(btn => {
         btn.setAttribute('aria-pressed', String(btn.dataset.theme === t.key));
       });
@@ -879,8 +926,8 @@
     // ---------- Layout & Strictly Non-Overlapping Arena Grid ----------
     function computeArena() {
       // Reserve ample space at top for the Score / Pause / Settings bar, and at bottom for touch D-Pad / Boost
-      const topPad = height <= 500 ? 64 : 74;
-      const botPad = controlsVisible() ? (height <= 500 ? 118 : 146) : 24;
+      const topPad = height <= 500 ? 76 : 88;
+      const botPad = controlsVisible() ? (dpadVisible() ? (height <= 500 ? 118 : 146) : (height <= 500 ? 84 : 100)) : 24;
       const sidePad = Math.max(16, width * 0.035);
       const availW = Math.max(120, width - sidePad * 2);
       const availH = Math.max(120, height - topPad - botPad);
@@ -977,7 +1024,7 @@
       if (!cell) return;
       // Avoid corners where player has only 1 exit
       if ((cell.x === 0 || cell.x === cols - 1) && (cell.y === 0 || cell.y === rows - 1)) return;
-      hazards.push({x: cell.x, y: cell.y, warmup: 2.8, life: 18, maxLife: 18});
+      hazards.push({x: cell.x, y: cell.y, warmup: 3.2, life: 18, maxLife: 18});
     }
 
     // ---------- Game Flow & Mechanics ----------
@@ -1066,7 +1113,7 @@
 
     function beginOrResume() {
       if (settingsOpen || mode === 'dying') return;
-      if (mode !== 'paused') { start(); return; }
+      if (mode !== 'paused') { start(); showSwipeHint(); return; }
       unlockAudio(); resetMotion(); last = 0; mode = 'running'; overlay.hidden = true;
     }
 
@@ -1094,7 +1141,7 @@
         run.novas++;
         const gained = points(120);
         score += gained; cores++; growPending += 2;
-        charge = Math.min(8, charge + 2);
+        charge = Math.min(SHIELD_FRUITS, charge + 2);
         addDrive(0.32);
         feedback(`GOLDEN MANGO +${gained}!`);
         sfxChord([659, 880, 1175, 1318], 0.045, 'triangle');
@@ -1113,7 +1160,7 @@
         run.cores++;
         const gained = points(35);
         score += gained; cores++; growPending += 1;
-        charge = Math.min(8, charge + 1);
+        charge = Math.min(SHIELD_FRUITS, charge + 1);
         addDrive(0.08);
         tone(660 + Math.min(12, streak) * 28, 0.12, 0.05, 'sine');
         emit(c.x, c.y, 14, '#7ed957', 160, 70);
@@ -1122,13 +1169,13 @@
         haptic(12);
       }
 
-      if (charge >= 8) {
+      if (charge >= SHIELD_FRUITS) {
         if (!shield) {
-          shield = true; charge = 8;
+          shield = true; charge = SHIELD_FRUITS;
           feedback('LEAF SHIELD READY - ONE CRASH PROTECTED');
           sfxChord([523, 659, 784], 0.05);
         } else {
-          charge = 8;
+          charge = SHIELD_FRUITS;
           const extra = points(100);
           score += extra;
           popup(`SHIELD BONUS +${extra}`, c.x, c.y - 26, '#7ed957');
@@ -1231,7 +1278,7 @@
       // Last-split-second turn forgiveness ("Coyote Grace") during live play
       if (!crashGraceUsed && last > 0 && turnQueue.length === 0) {
         crashGraceUsed = true;
-        crashGrace = 0.095;
+        crashGrace = 0.16;
         const c = cellCenter( snake[0]?.x ?? crashX, snake[0]?.y ?? crashY );
         emit(c.x, c.y, 8, '#ffd15c', 110, 40);
         tone(310, 0.06, 0.035, 'triangle');
@@ -1243,7 +1290,7 @@
 
     // ---------- Discrete Grid Step (with Smooth Interpolation) ----------
     function currentStepInterval() {
-      const base = Math.max(0.082, 0.142 - Math.min(cores, 45) * 0.0011 - sector * 0.0035);
+      const base = Math.max(0.09, 0.165 - Math.min(cores, 45) * 0.0012 - sector * 0.0035);
       const chronoFactor = chrono > 0 ? 1.32 : 1;
       const boostFactor = boosting ? 0.58 : 1;
       const hyperFactor = overdrive > 0 && !boosting ? 0.86 : 1;
@@ -1471,7 +1518,7 @@
         novaSpawnTimer = 11 + Math.random() * 5;
       }
       if ((hazardSpawnTimer -= dt) <= 0) {
-        if (cores >= 4) spawnHazard();
+        if (cores >= 8) spawnHazard();
         hazardSpawnTimer = Math.max(4.5, 8.5 - sector * 0.7);
       }
 
@@ -1548,8 +1595,14 @@
     // Continuous swipe steering: allows changing direction smoothly without lifting finger
     function swipeSteer(pointer, x, y, threshold) {
       const dx = x - pointer.x, dy = y - pointer.y;
-      if (Math.hypot(dx, dy) < threshold) return false;
+      const distance = Math.hypot(dx, dy);
+      if (distance < threshold) return false;
+      const major = Math.max(Math.abs(dx), Math.abs(dy)), minor = Math.min(Math.abs(dx), Math.abs(dy));
+      if (major < minor * 1.2 && distance < threshold * 3) return false; // Ambiguous diagonal: wait for a clearer line.
       pointer.x = x; pointer.y = y; pointer.used = true;
+      pointer.swiped = true;
+      clearTimeout(pointer.holdTimer);
+      hideSwipeHint();
       if (Math.abs(dx) >= Math.abs(dy)) manualAction(dx < 0 ? 'left' : 'right');
       else manualAction(dy < 0 ? 'up' : 'down');
       return true;
@@ -1562,6 +1615,11 @@
       if (!button) return;
       button.textContent = on ? 'ON' : 'OFF';
       button.setAttribute('aria-pressed', String(on));
+    }
+    function dpadVisible() {
+      if (settings.buttons !== 'auto') return settings.buttons === 'on';
+      const touch = 'ontouchstart' in window || (window.navigator?.maxTouchPoints || 0) > 0;
+      return streamedFromComputer || !touch;
     }
     function controlsVisible() {
       if (settings.buttons !== 'auto') return settings.buttons === 'on';
@@ -1587,6 +1645,8 @@
       document.querySelector('#buttons').textContent = settings.buttons.toUpperCase();
       document.querySelector('#quality').textContent = settings.quality.toUpperCase();
       document.querySelector('#controls').hidden = !controlsVisible();
+      const dpad = document.querySelector('.dpad');
+      if (dpad) dpad.hidden = !dpadVisible();
       setText('#quality-note', settings.quality === 'auto' ? `Auto: ${TIERS[tier].name.toLowerCase()} on this device` : `${TIERS[tier].name.toLowerCase()} detail`);
       setText('#reset-note', `Best score on this device: ${best}`);
       if (width >= 2 && height >= 2) computeArena();
@@ -1685,27 +1745,78 @@
       }
     });
 
+    const SWIPE_PX = 18, HOLD_MS = 260;
+    function releasePointer(id) {
+      const pointer = pointers.get(id);
+      pointers.delete(id);
+      if (!pointer) return null;
+      clearTimeout(pointer.holdTimer);
+      if (pointer.boosting) setBoost(false);
+      return pointer;
+    }
     canvas.addEventListener('pointerdown', event => {
       event.preventDefault();
       try { canvas.setPointerCapture(event.pointerId); } catch (_) {}
-      pointers.set(event.pointerId, {x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY, used: false});
+      const pointer = {x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY, used: false, swiped: false, boosting: false, holdTimer: 0};
+      pointers.set(event.pointerId, pointer);
+      addTrail(event.clientX, event.clientY);
+      // Hold a finger still to sprint; keep holding and drag to sprint while turning.
+      if (mode === 'running') {
+        pointer.holdTimer = setTimeout(() => {
+          if (pointers.get(event.pointerId) !== pointer || pointer.swiped || mode !== 'running') return;
+          pointer.used = true; pointer.boosting = true;
+          setBoost(true);
+          hideSwipeHint();
+        }, HOLD_MS);
+      }
     });
     canvas.addEventListener('pointermove', event => {
       const pointer = pointers.get(event.pointerId);
-      if (pointer) swipeSteer(pointer, event.clientX, event.clientY, 24);
+      if (!pointer) return;
+      addTrail(event.clientX, event.clientY);
+      swipeSteer(pointer, event.clientX, event.clientY, SWIPE_PX);
     });
     canvas.addEventListener('pointerup', event => {
-      const pointer = pointers.get(event.pointerId);
-      pointers.delete(event.pointerId);
+      const pointer = releasePointer(event.pointerId);
       if (!pointer) return;
-      swipeSteer(pointer, event.clientX, event.clientY, 24);
+      swipeSteer(pointer, event.clientX, event.clientY, SWIPE_PX);
       if (!pointer.used) {
         if (mode !== 'running') beginOrResume();
         else tapTurnToward(event.clientX, event.clientY);
       }
     });
-    canvas.addEventListener('pointercancel', event => pointers.delete(event.pointerId));
-    canvas.addEventListener('lostpointercapture', event => pointers.delete(event.pointerId));
+    canvas.addEventListener('pointercancel', event => releasePointer(event.pointerId));
+    canvas.addEventListener('lostpointercapture', event => releasePointer(event.pointerId));
+
+    // A first-run hint on touch screens: swipe to turn, hold to sprint.
+    const HINT_KEY = 'autoyou.jungle-viper.hints.v1';
+    let hintTimer = 0;
+    function showSwipeHint() {
+      const hint = document.querySelector('#swipe-hint');
+      if (!hint || dpadVisible()) return;
+      let shown = 0;
+      try { shown = Number(localStorage.getItem(HINT_KEY) || 0); } catch (_) {}
+      if (shown >= 3) return;
+      try { localStorage.setItem(HINT_KEY, String(shown + 1)); } catch (_) {}
+      hint.hidden = false; hint.removeAttribute('data-fade');
+      clearTimeout(hintTimer);
+      hintTimer = setTimeout(hideSwipeHint, 4200);
+    }
+    function hideSwipeHint() {
+      const hint = document.querySelector('#swipe-hint');
+      if (!hint || hint.hidden) return;
+      hint.setAttribute('data-fade', '');
+      clearTimeout(hintTimer);
+      hintTimer = setTimeout(() => { hint.hidden = true; }, 420);
+    }
+
+    // The finger's path glows briefly, so a swipe visibly "lands".
+    const trail = [];
+    function addTrail(x, y) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      trail.push({x, y, life: 0.35});
+      if (trail.length > 24) trail.shift();
+    }
 
     function tapTurnToward(clientX, clientY) {
       if (mode !== 'running' || !snake.length) return;
@@ -2391,6 +2502,42 @@
       }
     }
 
+    function drawTouchCues(dt) {
+      for (let i = trail.length - 1; i >= 0; i--) {
+        trail[i].life -= dt;
+        if (trail[i].life <= 0) trail.splice(i, 1);
+      }
+      if (trail.length) {
+        ctx.fillStyle = theme().accent;
+        for (const point of trail) {
+          ctx.globalAlpha = Math.max(0, point.life / 0.35) * 0.5;
+          ctx.beginPath();
+          ctx.arc(point.x, point.y, Math.max(4, cellSize * 0.22) * (0.6 + point.life), 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+      }
+      // The next queued turn, as a chevron just ahead of the head.
+      if (mode === 'running' && turnQueue.length && snake.length) {
+        const next = turnQueue[0];
+        const c = cellCenter(snake[0].x, snake[0].y);
+        const r = cellSize * 0.32;
+        const ax = c.x + next.x * cellSize * 0.95, ay = c.y + next.y * cellSize * 0.95;
+        ctx.save();
+        ctx.translate(ax, ay);
+        ctx.rotate(Math.atan2(next.y, next.x));
+        ctx.globalAlpha = 0.85;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = Math.max(2, cellSize * 0.12);
+        ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-r * 0.5, -r); ctx.lineTo(r * 0.5, 0); ctx.lineTo(-r * 0.5, r);
+        ctx.stroke();
+        ctx.restore();
+        ctx.globalAlpha = 1;
+      }
+    }
+
     function drawEffects() {
       const limit = Math.min(particles.length, TIERS[tier].particles);
       for (let i = 0; i < limit; i++) {
@@ -2438,6 +2585,7 @@
         drawPowerItems(time);
         drawSnake(time);
         drawEffects();
+        drawTouchCues(dt);
         ctx.restore();
 
         if (flash > 0) {

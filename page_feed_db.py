@@ -24,10 +24,10 @@ __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 
 import sqlite3
 import os
-from typing import List, Dict, Any, Optional, TypedDict, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple, TypedDict
 import uuid
 from datetime import datetime, timedelta
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import sys
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
@@ -162,7 +162,18 @@ class PageFeedDB:
             self.db_path = str(app_root / "page_feed.db")
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        # Commit or roll back like ``with sqlite3.connect()``, then close: that form leaves
+        # the file open until garbage collection, which ran a busy server out of descriptors.
+        connection = self._open_connection()
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    def _open_connection(self) -> sqlite3.Connection:
         """Create a SQLite connection."""
         con = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
         with suppress(Exception):

@@ -432,7 +432,12 @@ def create_app(data_dir: Path | None = None, *, otp_verifier=None) -> FastAPI:
             denied = deny(request, "delete")
             if denied is not None:
                 return denied
-        store.update_item(item_id, {"status": "deleted"}, request.query_params.get("base_revision"))
+        item = store.update_item(item_id, {"status": "deleted"}, request.query_params.get("base_revision"))
+        try:
+            await asyncio.to_thread(store.release_files, item)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("A deleted title's stored files were left in place", exc_info=True)
         return {"success": True}
 
     @application.post("/api/items/{item_id}/metadata")

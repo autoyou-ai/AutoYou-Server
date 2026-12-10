@@ -11,6 +11,7 @@ import os
 import json
 import logging
 import sqlite3
+from shared.sqlite_connection import sqlite_connection
 import threading
 import uuid
 import asyncio
@@ -159,7 +160,7 @@ class MemoryIntegratedSessionManager:
     def _init_mapping_database(self):
         """Initialize SQLite tables used for mappings and denormalized memory search."""
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.execute("""
@@ -509,7 +510,7 @@ class MemoryIntegratedSessionManager:
         if not record:
             return
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 conn.execute(
                     """
@@ -572,7 +573,7 @@ class MemoryIntegratedSessionManager:
         if not normalized_session_id or not normalized_user_id:
             return
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 conn.execute(
                     """
@@ -613,7 +614,7 @@ class MemoryIntegratedSessionManager:
             return
 
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 conn.execute(
                     """
@@ -681,7 +682,7 @@ class MemoryIntegratedSessionManager:
             return None
 
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 if normalized_user_id:
                     row = conn.execute(
@@ -742,7 +743,7 @@ class MemoryIntegratedSessionManager:
             return None
         normalized_title = self.normalize_conversation_title(title)
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 if normalized_title:
                     conn.execute(
@@ -770,7 +771,7 @@ class MemoryIntegratedSessionManager:
     def get_conversation_titles(self, user_id: Optional[str] = None) -> Dict[tuple, Dict[str, Any]]:
         titles: Dict[tuple, Dict[str, Any]] = {}
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 query = "SELECT user_id, session_id, title, source, updated_at FROM conversation_titles"
                 params: tuple = ()
@@ -808,7 +809,7 @@ class MemoryIntegratedSessionManager:
         if not record.get("media_id") or not record.get("storage_path"):
             return False
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 conn.execute(
                     f"INSERT OR REPLACE INTO conversation_media ({', '.join(self._MEDIA_COLUMNS)}) "
@@ -824,7 +825,7 @@ class MemoryIntegratedSessionManager:
     def _media_rows(self, where: str, params: tuple, limit: int = 0) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 query = f"SELECT {', '.join(self._MEDIA_COLUMNS)} FROM conversation_media WHERE {where} ORDER BY created_at ASC"
                 if limit > 0:
@@ -845,7 +846,7 @@ class MemoryIntegratedSessionManager:
     def conversation_media_summary(self) -> Dict[tuple, Dict[str, int]]:
         summary: Dict[tuple, Dict[str, int]] = {}
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 for row_user, row_session, row_kind, row_source, count in conn.execute(
                     "SELECT user_id, session_id, kind, source, COUNT(*) FROM conversation_media "
@@ -867,7 +868,7 @@ class MemoryIntegratedSessionManager:
         context, including the uploaded bytes, inside the ADK event.
         """
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 row = conn.execute(
                     "SELECT user_id, event_data FROM events WHERE id = ? LIMIT 1",
@@ -1161,7 +1162,7 @@ class MemoryIntegratedSessionManager:
     ) -> List[Dict[str, Any]]:
         """Search the denormalized memory_search table before falling back to blob scans."""
         results: List[Dict[str, Any]] = []
-        with sqlite3.connect(self.db_path, timeout=15.0) as db:
+        with sqlite_connection(self.db_path, timeout=15.0) as db:
             db.execute("PRAGMA busy_timeout = 3000")
             query = [
                 "SELECT event_id, user_id, session_id, external_session_id, event_type, timestamp_text, user_message, agent_response, content, sort_timestamp, metadata_json",
@@ -1272,7 +1273,7 @@ class MemoryIntegratedSessionManager:
         if not sid:
             return None
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 row = conn.execute(
                     "SELECT user_id FROM session_owners WHERE session_id=? ORDER BY updated_at DESC LIMIT 1",
@@ -1333,7 +1334,7 @@ class MemoryIntegratedSessionManager:
         user_values = (normalized_user_id,) if normalized_user_id else ()
 
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 external_placeholders = ", ".join("?" for _ in external_ids)
                 external_values = tuple(sorted(external_ids))
@@ -1554,7 +1555,7 @@ class MemoryIntegratedSessionManager:
                 for event in retained_events
                 if str(getattr(event, "id", "") or "").strip()
             }
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 if retained_ids:
                     placeholders = ", ".join("?" for _ in retained_ids)
@@ -1590,7 +1591,7 @@ class MemoryIntegratedSessionManager:
     def get_single_known_user_id(self) -> Optional[str]:
         """Return a user_id only when a single distinct one exists in AutoYou-owned local metadata."""
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 rows = conn.execute(
                     """
@@ -1733,7 +1734,7 @@ class MemoryIntegratedSessionManager:
             if cached := self._session_mapping_cache.get(external_session_id):
                 return cached
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 if user_id:
                     cursor = conn.execute(
@@ -1776,7 +1777,7 @@ class MemoryIntegratedSessionManager:
         with self._lock:
             self._session_mapping_cache[external_session_id] = internal_session_id
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 if user_id:
                     conn.execute(
                         "INSERT OR REPLACE INTO session_mappings (external_session_id, session_id, user_id, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
@@ -1796,7 +1797,7 @@ class MemoryIntegratedSessionManager:
             if external_session_id in self._session_mapping_cache:
                 del self._session_mapping_cache[external_session_id]
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("DELETE FROM session_mappings WHERE external_session_id = ?", (external_session_id,))
                 conn.commit()
         except Exception:
@@ -1809,7 +1810,7 @@ class MemoryIntegratedSessionManager:
     def preload_session_mappings(self) -> int:
         loaded = 0
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 rows = conn.execute("SELECT external_session_id, session_id FROM session_mappings").fetchall()
                 with self._lock:
                     for ext_id, internal_id in rows:
@@ -1830,7 +1831,7 @@ class MemoryIntegratedSessionManager:
             return cached
 
         try:
-            with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+            with sqlite_connection(self.db_path, timeout=15.0) as conn:
                 conn.execute("PRAGMA busy_timeout = 3000")
                 row = conn.execute(
                     "SELECT current_thread FROM conversation_threads WHERE owner_key = ?",
@@ -1861,7 +1862,7 @@ class MemoryIntegratedSessionManager:
             current_thread = self._conversation_thread_cache.get(normalized_owner_key)
             if not current_thread:
                 try:
-                    with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+                    with sqlite_connection(self.db_path, timeout=15.0) as conn:
                         conn.execute("PRAGMA busy_timeout = 3000")
                         row = conn.execute(
                             "SELECT current_thread FROM conversation_threads WHERE owner_key = ?",
@@ -1880,7 +1881,7 @@ class MemoryIntegratedSessionManager:
             self._conversation_thread_cache[normalized_owner_key] = next_thread
 
             try:
-                with sqlite3.connect(self.db_path, timeout=15.0) as conn:
+                with sqlite_connection(self.db_path, timeout=15.0) as conn:
                     conn.execute("PRAGMA busy_timeout = 3000")
                     conn.execute(
                         """

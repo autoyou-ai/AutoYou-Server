@@ -348,7 +348,7 @@ def test_media_generation_chat_tool_detaches_and_notifies_with_image(monkeypatch
 
     assert result["status"] == "started"
     assert result["media_type"] == "image"
-    assert "started" in result["message"].lower()
+    assert "queued" in result["message"].lower()
     assert result["delivery_target_available"] is True
     assert deliveries
     delivery = deliveries[0]
@@ -768,11 +768,15 @@ def test_wan2gp_environment_status_shape(monkeypatch) -> None:
 
 
 def test_default_generation_engine_tracks_host_gpu(monkeypatch) -> None:
+    from shared import torch_wheel_selection as wheels
+    monkeypatch.setattr(wheels, "detect_gpus_cached", lambda: wheels.GpuInventory("Darwin", "arm64"))
     monkeypatch.setattr(media_generation_tool.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(media_generation_tool.platform, "machine", lambda: "arm64")
     assert media_generation_tool._default_wan2gp_config()["engine"] == "draw_things"
 
     monkeypatch.setattr(media_generation_tool.platform, "system", lambda: "Linux")
+    assert media_generation_tool._default_wan2gp_config()["engine"] == "sdcpp"
+    monkeypatch.setattr(wheels, "detect_gpus_cached", lambda: wheels.GpuInventory("Linux", "x86_64", (wheels.GpuAdapter("nvidia", "Synthetic NVIDIA GPU"),)))
     assert media_generation_tool._default_wan2gp_config()["engine"] == "wan2gp"
 
 
