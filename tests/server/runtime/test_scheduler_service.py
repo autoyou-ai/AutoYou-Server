@@ -595,7 +595,7 @@ async def test_execute_direct_task_action_uses_cloud_notification_for_cloud_webr
     assert cloud_calls == [
         {
             "title": "AutoYou notification",
-            "body": "scheduled hello",
+            "body": "A new message is waiting on your computer.",
             "category": "scheduled_notification",
             "data": {
                 "source": "scheduled-task:task-cloud-fallback",
@@ -925,7 +925,7 @@ async def test_cloud_push_is_tried_before_anything_is_recorded(monkeypatch, tmp_
     result = await _queue_for_a_device_that_is_away(device)
 
     assert result["message"].startswith("Sent a push notification")
-    assert [call["body"] for call in cloud_calls] == ["synthetic reminder"]
+    assert [call["body"] for call in cloud_calls] == ["A new message is waiting on your computer."]
     [turn] = await _stored_turns(manager, device)
     assert turn["agent_response"] == "synthetic reminder"
     [queued] = scheduler_service.load_json(str(queue_path))
@@ -1386,6 +1386,8 @@ async def test_execute_direct_task_action_deduplicates_alias_webrtc_sessions(mon
         "notification_delivery_mode": "scheduled_notification",
         "notification_delivery_label": "scheduled_notification",
         "canonical_owner_key": "cloud:eq347mzf-matcf8u",
+        "original_message_id": fake_webrtc.calls[0]["metadata"]["original_message_id"],
+        "original_timestamp_s": fake_webrtc.calls[0]["metadata"]["original_timestamp_s"],
     }
     assert fake_webrtc.calls == [
         {

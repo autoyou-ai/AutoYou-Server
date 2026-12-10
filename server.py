@@ -7563,6 +7563,7 @@ async def _notify_cloud_client(
     body: str = "",
     category: str = "autoyou",
     data: Optional[Dict[str, Any]] = None,
+    offline_packet: Optional[Dict[str, Any]] = None,
 ) -> dict:
     """Send an owner notification through AutoYou Cloud.
 
@@ -7621,6 +7622,7 @@ async def _notify_cloud_client(
                     "body": notification_body,
                     "category": notification_category,
                     "data": notification_data,
+                    **({"offline_packet": offline_packet} if offline_packet is not None else {}),
                 },
                 timeout=_aiohttp.ClientTimeout(total=35),
             ) as resp:

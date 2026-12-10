@@ -1026,10 +1026,37 @@ async def _attempt_cloud_offline_notification_delivery(
 
     notification_id = str(notification.get("id") or "").strip()
     source = str(notification.get("source") or "scheduler").strip() or "scheduler"
+    owner_key = str(notification.get("owner_key") or (notification.get("reply_target") or {}).get("owner_key") or "").strip()
+    if not owner_key:
+        canonical_user = str(notification.get("canonical_user_id") or (notification.get("reply_target") or {}).get("canonical_user_id") or "")
+        if canonical_user.startswith("user::cloud:"):
+            owner_key = canonical_user.removeprefix("user::")
+    recipients = ((getattr(getattr(server, "STATE", None), "config", None) or {}).get("offline_chat_devices") or {}).values()
+    recipients = [row for row in recipients if row.get("owner_key") == owner_key]
+    if recipients:
+        from shared.offline_chat import seal
+        results = []
+        for recipient in recipients:
+            try:
+                metadata = _build_webrtc_notification_metadata(notification, notification.get("reply_target") or {})
+                metadata.setdefault("canonical_owner_key", recipient["owner_key"])
+                metadata.setdefault("conversation_session_id", recipient.get("conversation_session_id"))
+                metadata.setdefault("canonical_user_id", recipient.get("canonical_user_id"))
+                metadata["server_name"] = server.get_configured_server_name()
+                wire = server.create_chat_message(message=message, session_id=recipient["transport_id"],
+                    user_id=server.get_configured_server_name(), metadata=metadata)
+                wire.header.timestamp = metadata.get("original_timestamp_s") or wire.header.timestamp
+                result = await notify_cloud_client(title="AutoYou", body="A new message is ready.", category="offline_chat", offline_packet=seal(wire, recipient))
+                results.append(result)
+            except Exception as exc:
+                LOGGER.debug("Encrypted scheduler notification unavailable: %s", type(exc).__name__)
+        if any(row.get("stored") for row in results):
+            return {"status": "success", "message": "Encrypted message saved for offline delivery.", "cloud": {"stored": True}}
+        return {"status": "error", "message": "Encrypted notification will retry; the message remains queued."}
     try:
         result = await notify_cloud_client(
             title="AutoYou notification",
-            body=message,
+            body="A new message is waiting on your computer.",
             category="scheduled_notification",
             data={
                 "source": source,
@@ -1618,6 +1645,12 @@ def _build_webrtc_notification_metadata(
         "notification_delivery_mode": "scheduled_notification",
         "notification_delivery_label": "scheduled_notification",
     }
+    if notification.get("id"):
+        # All scheduler attempts and both transports represent this same immutable message.
+        metadata["original_message_id"] = str(uuid.uuid5(uuid.NAMESPACE_URL,
+            "autoyou-notification:" + str(notification.get("owner_key") or "") + ":" + str(notification["id"])))
+    if notification.get("created_at_s"):
+        metadata["original_timestamp_s"] = float(notification["created_at_s"])
 
     owner_key = str(notification.get("owner_key") or reply_target.get("owner_key") or "").strip()
     if owner_key:

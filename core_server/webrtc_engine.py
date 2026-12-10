@@ -1349,8 +1349,38 @@ class WebRTCManager:
             len(queue_ref),
             _runtime._WEBRTC_OFFLINE_QUEUE_TTL_SECONDS // 86400,
         )
-        self._schedule_offline_replies_nudge(normalized_session_id)
+        if not ((_runtime.STATE.config or {}).get("offline_chat_devices") or {}).get(normalized_session_id):
+            self._schedule_offline_replies_nudge(normalized_session_id)
+        if ((_runtime.STATE.config or {}).get("offline_chat_devices") or {}).get(normalized_session_id):
+            try:
+                _runtime.asyncio.get_running_loop().create_task(self._deliver_encrypted_offline_chat(normalized_session_id, message))
+            except RuntimeError:
+                pass
         return "buffered"
+
+    async def _deliver_encrypted_offline_chat(self, session_id: str, message: Any) -> None:
+        from shared.offline_chat import seal
+        recipient = ((_runtime.STATE.config or {}).get("offline_chat_devices") or {}).get(session_id)
+        if not recipient:
+            return
+        try:
+            identity = self._resolve_chat_identity(session_id)
+            if str(getattr(identity, "owner_key", "")) != recipient.get("owner_key"):
+                return
+            metadata = message.payload.setdefault("metadata", {})
+            metadata.setdefault("canonical_owner_key", recipient["owner_key"])
+            metadata.setdefault("canonical_user_id", getattr(identity, "canonical_user_id", ""))
+            if not metadata.get("conversation_session_id"):
+                metadata.update(_runtime._build_conversation_metadata(_runtime._resolve_conversation_identity(identity)))
+            metadata.setdefault("server_name", _runtime.get_configured_server_name())
+            packet = seal(message, recipient)
+            result = await _runtime._notify_cloud_client(title="AutoYou", body="A new message is ready.", category="offline_chat", offline_packet=packet)
+            if not result.get("stored"):
+                self._schedule_offline_replies_nudge(session_id)
+        except Exception as exc:
+            # WebRTC retains the original message if the encrypted delivery rail is unavailable.
+            _runtime.LOGGER.debug("Encrypted offline chat delivery unavailable: %s", type(exc).__name__)
+            self._schedule_offline_replies_nudge(session_id)
 
     def _schedule_offline_replies_nudge(self, session_id: str) -> None:
         """Fire-and-forget the cloud nudge; never blocks or fails the enqueue."""
@@ -8401,6 +8431,29 @@ class WebRTCManager:
         try:
             identity = self._room_bridge_trusted_owner(transport_id)
             owner_key = str(getattr(identity, "owner_key", ""))
+            if payload.get("action") == "offline_chat_register":
+                from shared.offline_chat import registration
+                if self.device_ownership_for_session(transport_id) != DEVICE_OWN:
+                    raise ValueError("Offline chat requires an owned device.")
+                record = registration(payload, owner_key=owner_key, transport_id=transport_id)
+                record.update(_runtime._build_conversation_metadata(_runtime._resolve_conversation_identity(identity)))
+                record["canonical_user_id"] = str(getattr(identity, "canonical_user_id", ""))
+                config = dict(_runtime.STATE.config or {})
+                devices = dict(config.get("offline_chat_devices") or {})
+                # A reconnect may change its relay ID; one device/key still has one registration.
+                devices = {key: value for key, value in devices.items() if value.get("key_id") != record["key_id"]}
+                if len(devices) >= 128:
+                    raise ValueError("Remove an old offline chat device before adding another.")
+                devices[self._resolve_voice_chat_session_id(transport_id)] = record
+                config["offline_chat_devices"] = devices
+                _runtime.STATE.config = await _runtime.asyncio.to_thread(_runtime._save_and_reload_state_config, config)
+                response = {"request_id": request_id, "result": {"kind": "offline_chat_registered", "key_id": record["key_id"], "owner_key": owner_key}}
+                await manager.send_message(SharedDataChannelMessage(
+                    header=SharedMessageHeader(message_id=str(_runtime.uuid.uuid4()), message_type=SharedMessageType.PAIRING_CONTROL,
+                        timestamp=_runtime.time.time(), session_id=transport_id), payload=response))
+                for queued in self._offline_pending_messages.get(self._resolve_voice_chat_session_id(transport_id), []):
+                    _runtime.asyncio.create_task(self._deliver_encrypted_offline_chat(self._resolve_voice_chat_session_id(transport_id), queued["message"]))
+                return
             if owner_key.startswith("liveqr:") or getattr(identity, "transport", "") == "liveqr":
                 raise ValueError("Ask the computer owner to help connect another device")
             if getattr(identity, "transport", "") == "cloud" and self.device_ownership_for_session(transport_id) != DEVICE_OWN:
