@@ -396,7 +396,9 @@ class DockerRunner:
         try:
             details = self._engine_command(version)
         except BuildError:
-            launcher = self._desktop_launcher(transport) if start_engine and not dedicated_socket else None
+            # Package tests use temporary AppData. Starting Docker there creates a separate disk.
+            can_start_desktop = start_engine and not (dedicated_socket or os.getenv("AUTOYOU_TEST_ROOT"))
+            launcher = self._desktop_launcher(transport) if can_start_desktop else None
             if not launcher:
                 raise
             details = self._wait_for_desktop(launcher, version)

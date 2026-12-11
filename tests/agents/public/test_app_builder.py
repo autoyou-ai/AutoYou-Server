@@ -1053,6 +1053,7 @@ def test_wsl_uses_windows_docker_when_its_default_socket_is_missing(tmp_path, mo
         return 0, "linux 29.7.2"
 
     monkeypatch.setattr(runner, "run_command", command)
+    monkeypatch.delenv("AUTOYOU_TEST_ROOT", raising=False)
     engine = DockerRunner("1" * 24, start_engine=True)
     assert engine.wsl_windows_cli
     assert engine.cli == [windows_cli, "--context", "desktop-linux"]
@@ -1115,6 +1116,7 @@ def test_desktop_start_waits_for_the_selected_engine(monkeypatch, platform, tran
         return 0, ""
 
     monkeypatch.setattr(runtime, "run_command", command)
+    monkeypatch.delenv("AUTOYOU_TEST_ROOT", raising=False)
     if ready:
         assert DockerRunner("1" * 24, start_engine=start_engine).cli == selected
         assert probes == [0, 0, 1]
@@ -1128,6 +1130,24 @@ def test_desktop_start_waits_for_the_selected_engine(monkeypatch, platform, tran
     if expected and state == "stopped":
         expected.append(["start", "--detach"])
     assert desktop_calls == expected
+
+
+def test_isolated_package_does_not_start_docker_desktop(tmp_path, monkeypatch):
+    host = "npipe:////./pipe/dockerDesktopLinuxEngine"
+    monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(tmp_path))
+    for name in ("DOCKER_CONTEXT", runtime.DOCKER_SOCKET_ENV, runtime.PREVIEW_NETWORK_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DOCKER_HOST", host)
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(runtime, "docker_executable", lambda: "docker.exe")
+
+    def command(argv, **_):
+        assert argv[:4] == ["docker.exe", "--host", host, "version"]
+        return 1, "Engine unavailable"
+
+    monkeypatch.setattr(runtime, "run_command", command)
+    with pytest.raises(runtime.RuntimeUnavailable, match="Docker is unavailable"):
+        DockerRunner("1" * 24, start_engine=True)
 
 
 @pytest.mark.parametrize("configured_host", [None, "unix:///run/user/1000/docker.sock"])
