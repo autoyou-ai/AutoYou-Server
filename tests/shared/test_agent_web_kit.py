@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import gzip
 import json
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -177,3 +178,30 @@ def test_kit_shows_live_task_cards_offline_banner_and_job_progress(width):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
         browser.close()
     assert errors == []
+
+
+def test_kit_palettes_meet_wcag_aa_for_text():
+    import re
+
+    css = (Path(agent_web_kit.__file__).parent / "kit.css").read_text(encoding="utf-8")
+    palette = dict(re.findall(r"--(ay-[ld]-[a-z0-9-]+):\s*(#[0-9a-fA-F]{6})", css))
+
+    def luminance(hex_color: str) -> float:
+        channels = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    def ratio(a: str, b: str) -> float:
+        hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+        return (hi + 0.05) / (lo + 0.05)
+
+    failing = []
+    for mode in "ld":
+        tone = lambda name: palette[f"ay-{mode}-{name}"]
+        pairs = [(fg, bg) for fg in ("text", "text-2", "muted", "accent", "success", "warning", "danger")
+                 for bg in ("bg", "surface", "surface-2", "surface-3")]
+        pairs += [("on-accent", "accent"), ("on-accent", "accent-strong"),
+                  ("on-accent-soft", "accent-soft"), ("on-danger", "danger")]
+        failing += [(mode, fg, bg, round(ratio(tone(fg), tone(bg)), 2))
+                    for fg, bg in pairs if ratio(tone(fg), tone(bg)) < 4.5]
+    assert not failing

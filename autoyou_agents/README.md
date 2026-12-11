@@ -167,7 +167,10 @@ phone apps' WebRTC link), which adds the AutoYou Web Kit from [`shared/agent_web
 
 - **Look.** `--ay-*` design tokens matching the iOS and Android apps, in light and dark, plus focus
   rings, comfortable touch targets and form accents. The page rules sit in a cascade layer, so
-  anything a website styles itself wins.
+  anything a website styles itself wins. `--ay-*` follow the device's appearance; a website with
+  its own light/dark switch maps each mode to the fixed palettes `--ay-l-*` (light) and `--ay-d-*`
+  (dark), and the kit's own cards follow the site's `data-theme`. Every pairing in those palettes
+  meets WCAG AA; put text on an accent in `--ay-*-on-accent`, never plain white.
 - **Fit.** `data-ay-host` (`ios-app`, `android-app`, `desktop-app`, `browser`), `data-ay-browser`,
   `data-ay-size` (`compact`, `medium`, `expanded`), and `--ay-vh` / `--ay-keyboard` from the visual
   viewport, for layouts that fit any webview or browser.
