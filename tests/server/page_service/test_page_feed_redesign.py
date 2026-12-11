@@ -415,3 +415,12 @@ def test_feed_catalog_and_get_item(feed):
 
     # Test 404 on missing item
     assert client.get("/api/feed/item/999999").status_code == 404
+
+
+def test_feed_item_lookup_ignores_stale_memory_when_database_is_available(feed):
+    service, client = feed
+    item = service.db.insert("article", "https://example.test/removed", title="Removed item")
+    service.feed_items.append(item)
+    assert service.db.delete(item["id"])
+
+    assert client.get(f"/api/feed/item/{item['id']}").status_code == 404

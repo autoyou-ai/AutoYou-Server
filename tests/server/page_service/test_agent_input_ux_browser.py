@@ -1,4 +1,5 @@
 """Browser regressions using isolated TestClient routes, never a live server."""
+from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 from pathlib import Path
 
@@ -94,6 +95,38 @@ def test_page_inline_youtube_edit_and_gallery(browser, tmp_path, monkeypatch):
     page.screenshot(path=str(tmp_path / "page-gallery.png"))
     assert not errors, errors
     context.close()
+
+
+def test_page_link_opens_post_outside_feed_window(browser, tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(tmp_path))
+    service = PageFeedService()
+    monkeypatch.setattr(service, "_window_days", lambda: 7)
+    app = FastAPI()
+    service.register_routes(app)
+    client = TestClient(app)
+    payload = post_payload([photo(client)])
+    payload.update(title="Older saved photo", content="Caption from the saved post")
+    item_id = client.post("/api/feed", json=payload).json()["item"]["id"]
+    with service.db._connect() as db:
+        older = (datetime.now() - timedelta(days=30)).isoformat()
+        db.execute("UPDATE feed_items SET added_at=? WHERE id=?", (older, item_id))
+    recent_id = service.db.insert("article", "https://example.test/recent", title="Recent item")["id"]
+
+    with browser.new_context() as context:
+        page = context.new_page()
+        mounted = FastAPI()
+        mounted.mount("/agent/page_agent", app)
+        serve(page, TestClient(mounted))
+        page.goto(f"http://agent.test/agent/page_agent/#item-{item_id}")
+        expect(page.locator("#item-sheet")).to_have_class("sheet-shell open")
+        expect(page.locator("#item-title")).to_have_text("Older saved photo")
+        expect(page.locator("#item-content")).to_contain_text("Caption from the saved post")
+        expect(page.locator("#item-content .gallery-slide")).to_have_count(1)
+        expect(page.locator(f'.feed-item[data-item-id="{recent_id}"]')).to_have_count(1)
+        expect(page.locator(f'.feed-item[data-item-id="{item_id}"]')).to_have_count(0)
+
+        page.goto("http://agent.test/agent/page_agent/?range=all#item-999999")
+        expect(page.locator("#toast")).to_have_text("This item could not be found in Pages.")
 
 
 @pytest.mark.parametrize("width", [390, 820, 1440])

@@ -34,6 +34,7 @@
     error: "",
     ...DEFAULT_FILTERS,
     activeItemId: null,
+    linkedItem: null,
     lastTrigger: null,
     requestToken: 0,
     renderedListHtml: null,
@@ -924,6 +925,7 @@
       stopMedia(shell);
       $("item-content").innerHTML = "";
       state.activeItemId = null;
+      state.linkedItem = null;
       document.querySelectorAll(".feed-row.is-active").forEach((row) => row.classList.remove("is-active"));
       state.renderedListHtml = null;
       state.sheetMedia = true;
@@ -995,6 +997,9 @@
     const inList = state.items.find((item) => Number(item.id) === numeric);
     if (inList) {
       return inList;
+    }
+    if (Number(state.linkedItem?.id) === numeric) {
+      return state.linkedItem;
     }
     const favourite = state.summary && state.summary.latest_favourite;
     return favourite && Number(favourite.id) === numeric ? favourite : null;
@@ -1354,6 +1359,7 @@
     const numeric = Number(id);
     const apply = (item) => (item && Number(item.id) === numeric ? Object.assign(item, changes) : item);
     state.items.forEach(apply);
+    apply(state.linkedItem);
     if (state.summary) {
       apply(state.summary.latest_favourite);
     }
@@ -3225,18 +3231,30 @@
     window.addEventListener("popstate", onPopState);
   }
 
-  // A Page link ending in #item-<id> opens that item in the viewer.
-  function openReelFromHash() {
-    const match = /^#item-(\d+)$/.exec(window.location.hash || "");
-    if (!match) {
+  // My Content links can point beyond the loaded feed or outside its filters.
+  async function openLinkedItem() {
+    const hash = window.location.hash;
+    const match = /^#item-(\d+)$/.exec(hash);
+    const id = Number(match?.[1]);
+    if (!Number.isSafeInteger(id) || id < 1) {
       return;
+    }
+    if (!state.items.some((item) => Number(item.id) === id)) {
+      const result = await sendJson(`./api/feed/item/${id}`, "GET");
+      if (window.location.hash !== hash || reel.open || openSheets().length) {
+        return;
+      }
+      const item = result.payload?.item;
+      if (!result.ok || Number(item?.id) !== id) {
+        toast(result.status === 404 ? "This item could not be found in Pages." : "Could not open this item. Try reloading the page.");
+        return;
+      }
+      state.linkedItem = item;
     }
     try {
       window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}`);
     } catch (_) {}
-    if (state.items.some((item) => Number(item.id) === Number(match[1]))) {
-      openReel(match[1], $("play-feed"));
-    }
+    openReel(id, $("play-feed"));
   }
 
   // ── Embed sizing ───────────────────────────────
@@ -3661,7 +3679,7 @@
     setupReel();
     setupInfiniteScroll();
     renderAll();
-    openReelFromHash();
+    void openLinkedItem();
     if (hasUrlFilters) {
       void loadPage({ reset: true });
     } else {

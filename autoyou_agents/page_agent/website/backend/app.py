@@ -2464,9 +2464,10 @@ class PageFeedService:
                         }
                         presented["attachments"] = [{**att_entry, "view": self._present_item(att_entry, {"filename": att_name, "size": att_size})}]
                     return JSONResponse({"item": presented})
-            for i in self.feed_items:
-                if i.get("id") == item_id:
-                    return JSONResponse({"item": i})
+            else:
+                for i in self.feed_items:
+                    if i.get("id") == item_id:
+                        return JSONResponse({"item": i})
             return JSONResponse({"error": "Item not found"}, status_code=404)
 
         @app.get("/api/feed/page")
