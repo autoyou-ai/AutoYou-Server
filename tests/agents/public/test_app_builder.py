@@ -2,6 +2,7 @@ import asyncio
 import base64
 from contextlib import asynccontextmanager, contextmanager
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -188,6 +189,51 @@ async def test_browser_assets_preserve_integrity_and_relative_stylesheet_depende
 ])
 def test_browser_asset_download_scope(address):
     assert browser_assets.parse_asset(address) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("location", "allowed"), [
+    ("/docsify@5.1.0/lib/docsify.min.js", True),
+    ("https://cdn.jsdelivr.net/npm/docsify@5.1.0/lib/docsify.min.js", False),
+    ("/docsify@5.1.0/lib/themes/vue.css", False),
+])
+async def test_browser_assets_cache_versioned_cdn_redirects(tmp_path, monkeypatch, location, allowed):
+    asset = "https://unpkg.com/docsify/lib/docsify.min.js"
+    document = '<script src="//unpkg.com/docsify/lib/docsify.min.js"></script>'
+    workspace = tmp_path / "workspace"
+    project = tmp_path / "project"
+    workspace.mkdir()
+    project.mkdir()
+    requests = []
+    payload = b"window.fixtureReady = true;"
+
+    @asynccontextmanager
+    async def https(**_options):
+        @asynccontextmanager
+        async def get(url):
+            requests.append(url)
+
+            async def chunks(_size):
+                yield payload
+
+            if url == asset:
+                yield public_https.Response(302, {"Location": location}, None, chunks)
+            else:
+                yield public_https.Response(200, {"Content-Type": "text/javascript"}, len(payload), chunks)
+
+        yield get
+
+    monkeypatch.setattr(browser_assets, "open_public_https", https)
+    await browser_assets.prepare_browser_assets(workspace, project, entry_html=document)
+    cache = workspace / browser_assets.ASSET_DIRECTORY
+    rewritten = browser_assets.rewrite_browser_assets(document, "/preview/", cache)
+    if allowed:
+        assert requests == [asset, "https://unpkg.com" + location]
+        assert browser_assets.parse_asset(asset).available_file(cache).read_bytes() == payload
+        assert rewritten == '<script src="/preview/__autoyou_assets/unpkg.com/docsify/lib/docsify.min.js"></script>'
+    else:
+        assert requests == [asset]
+        assert rewritten == document
 
 
 @pytest.mark.parametrize(("url", "archive"), [
@@ -1627,15 +1673,22 @@ def test_saved_static_site_uses_the_protected_preview_without_docker(tmp_path, m
         assert client.delete(path).json() == {"removed": True}
 
 
+def repository_archive(wrapper, commit, files):
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as package:
+        package.comment = commit.encode("ascii")
+        for path, value in files.items():
+            package.writestr(f"{wrapper}/{path}", value)
+    return output.getvalue()
+
+
+def lfs_pointer(payload):
+    return ("version https://git-lfs.github.com/spec/v1\n"
+            f"oid sha256:{hashlib.sha256(payload).hexdigest()}\nsize {len(payload)}\n").encode("ascii")
+
+
 @pytest.mark.parametrize("result", ["ready", "private-submodule", "wrong-revision"])
 def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, monkeypatch, result):
-    def archive(wrapper, commit, files):
-        output = io.BytesIO()
-        with zipfile.ZipFile(output, "w") as package:
-            package.comment = commit.encode("ascii")
-            for path, value in files.items():
-                package.writestr(f"{wrapper}/{path}", value)
-        return output.getvalue()
 
     root_commit, module_commit, nested_commit = "a" * 40, "b" * 40, "c" * 40
     root_url = "https://codeload.github.com/example/site/zip/HEAD"
@@ -1646,18 +1699,21 @@ def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, mo
     module_url = module_base + f"/archive.zip?sha={module_commit}"
     module_tree = module_base + f"/tree?ref={module_commit}&per_page=100&page="
     nested_url = f"https://codeload.github.com/example/shared/zip/{nested_commit}"
-    root = archive("site", root_commit, {
+    root = repository_archive("site", root_commit, {
         "README.md": "Open index.html.",
         "index.html": '<script src="/assets/vendor/extra/shared/message.js"></script><main>Fixture site</main>',
         ".gitmodules": '[submodule "widget"]\n\tpath = assets/vendor\n  url = git@gitlab.com:example/tools/widget.git\n',
         "assets/vendor/": "",
     })
-    module = archive("widget", module_commit, {
+    module = repository_archive("widget", module_commit, {
         "README.md": "Widget fixture",
         ".gitmodules": '[submodule "shared"]\n  path = "extra/shared"\n  url = https://github.com/example/shared.git\n',
     })
     payload = b"document.title = 'Pinned submodule fixture';"
-    nested = archive("shared", root_commit if result == "wrong-revision" else nested_commit, {"message.js": payload})
+    nested = repository_archive("shared", root_commit if result == "wrong-revision" else nested_commit, {
+        ".gitattributes": "*.js filter=lfs -text\n",
+        "message.js": lfs_pointer(payload),
+    })
     replies = {
         root_url: (404, {}, b""),
         root_api: (302, {"Location": root_download}, b""),
@@ -1674,6 +1730,8 @@ def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, mo
         ]).encode()),
         nested_url: (404, {}, b"") if result == "private-submodule" else (200, {}, nested),
     }
+    if result == "ready":
+        replies[f"https://media.githubusercontent.com/media/example/shared/{nested_commit}/message.js"] = (200, {}, payload)
     calls = []
 
     @asynccontextmanager
@@ -1723,6 +1781,91 @@ def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, mo
         assert not (manager.path(job_id) / "submodule-download.bin").exists()
         assert [url for url, _ in calls] == list(replies)
         assert {url for url, headers in calls if headers.get("Authorization")} == {root_api, root_tree}
+
+
+@pytest.mark.parametrize(("provider", "result"), [
+    ("github", "ready"), ("gitlab", "ready"), ("gitlab", "included"),
+    ("github", "wrong-hash"), ("github", "too-large"), ("github", "project-limit"),
+])
+def test_repository_import_verifies_tracked_git_lfs_objects(tmp_path, monkeypatch, provider, result):
+    commit = "e" * 40
+    payload = b"verified Git LFS data" * 500
+    pointer = lfs_pointer(payload)
+    if provider == "github":
+        link = "https://github.com/example/site"
+        download = "https://codeload.github.com/example/site/zip/HEAD"
+        object_url = f"https://media.githubusercontent.com/media/example/site/{commit}/docs/assets/sample%20data.bin"
+    else:
+        link = "https://gitlab.com/example/site"
+        api = "https://gitlab.com/api/v4/projects/example%2Fsite/repository"
+        download = api + "/archive.zip"
+        object_url = api + f"/files/docs%2Fassets%2Fsample%20data.bin/raw?ref={commit}&lfs=true"
+    archive = repository_archive("site", commit, {
+        ".gitattributes": "[attr]large filter=lfs -text\n/docs/assets/** large\n",
+        "docs/.nojekyll": "",
+        "docs/index.html": '<a href="/assets/sample%20data.bin">Download fixture</a>',
+        "docs/assets/.gitattributes": '"pointer example.bin" -filter\n',
+        "docs/assets/pointer example.bin": pointer,
+        "docs/assets/sample data.bin": payload if result == "included" else pointer,
+    })
+    if result == "project-limit":
+        monkeypatch.setattr(source, "MAX_SOURCE_BYTES", 4_000)
+    if result == "wrong-hash":
+        response_body = b"?" + payload[1:]
+    elif result == "too-large":
+        response_body = payload + b"!"
+    else:
+        response_body = payload
+    storage = "https://objects.example.invalid/fixture"
+    replies = {download: (200, {}, archive)}
+    if result not in {"included", "project-limit"}:
+        replies.update({object_url: (302, {"Location": storage}, b""), storage: (200, {}, response_body)})
+    calls = []
+
+    @asynccontextmanager
+    async def https(**_options):
+        @asynccontextmanager
+        async def get(url, headers=None):
+            calls.append((url, headers or {}))
+            status, response_headers, body = replies[url]
+
+            async def chunks(_limit):
+                yield body[:3]
+                yield body[3:]
+
+            yield public_https.Response(status, response_headers, None, chunks)
+
+        yield get
+
+    monkeypatch.setattr(source, "open_public_https", https)
+    monkeypatch.setenv(source.GITHUB_TOKEN_ENV, "synthetic-token")
+    monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
+    manager = builds.AppBuilds(tmp_path / "builds")
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        submission = client.post("/api/builds", json={"kind": "url", "source": link})
+        assert submission.status_code == 202
+        job_id = submission.json()["id"]
+        path = f"/api/builds/{job_id}"
+        if result in {"ready", "included"}:
+            assert wait_ready(client, path)["model_calls"] == 0
+            shell = client.get(f"/apps/{job_id}/")
+            preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
+            assert client.get(preview + "assets/sample%20data.bin").content == payload
+            assert client.get(preview + "assets/pointer%20example.bin").content == pointer
+            assert client.post(path + "/restart").status_code == 202
+            assert wait_ready(client, path)["model_calls"] == 0
+        else:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                job = client.get(path).json()
+                if job.get("phase") in {"failed", "ready"}:
+                    break
+                time.sleep(0.1)
+            assert job["phase"] == "failed" and "Git LFS object" in job["message"]
+            assert not (manager.path(job_id) / "snapshot.complete").exists()
+            assert client.get(f"/apps/{job_id}/").status_code == 404
+        assert not (manager.path(job_id) / "lfs-download.bin").exists()
+        assert calls == [(url, {}) for url in replies]
 
 
 @pytest.mark.parametrize("repair", ["revised", "invalid", "unavailable"])

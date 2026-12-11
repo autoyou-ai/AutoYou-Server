@@ -153,8 +153,8 @@ def _archive_credentials(url: str) -> tuple[str, str, dict[str, str]] | None:
     return None
 
 
-async def _fetch_archive(
-    get, url: str, output: Path, headers: dict[str, str] | None, max_bytes: int,
+async def fetch_download(
+    get, url: str, output: Path, headers: dict[str, str] | None, max_bytes: int, *, limit_message: str,
 ) -> int:
     for _ in range(5):
         https_url(url)
@@ -166,25 +166,26 @@ async def _fetch_archive(
             if response.status != 200:
                 return response.status
             if (response.content_length or 0) > max_bytes:
-                raise BuildError("The project archives exceed the 256 MB import limit.")
+                raise BuildError(limit_message)
             size = 0
             with output.open("xb") as stream:
                 async for part in response.chunks(256 * 1024):
                     size += len(part)
                     if size > max_bytes:
-                        raise BuildError("The project archives exceed the 256 MB import limit.")
+                        raise BuildError(limit_message)
                     stream.write(part)
             return response.status
-    raise BuildError("The archive URL redirected too many times.")
+    raise BuildError("The download URL redirected too many times.")
 
 
 async def download_archive(
     url: str, output: Path, *, allow_credentials: bool = True, max_bytes: int = MAX_SOURCE_BYTES,
 ) -> dict[str, str] | None:
     headers = None
+    limit_message = "The project archives exceed the 256 MB import limit."
     try:
         async with asyncio.timeout(180), open_public_https(max_bytes=max_bytes, seconds=180) as get:
-            status = await _fetch_archive(get, url, output, headers, max_bytes)
+            status = await fetch_download(get, url, output, headers, max_bytes, limit_message=limit_message)
             if allow_credentials and status in {401, 403, 404} and (credentials := _archive_credentials(url)):
                 endpoint, variable, headers = credentials
                 token = os.environ.get(variable, "").strip()
@@ -193,7 +194,7 @@ async def download_archive(
                 if not re.fullmatch(r"[!-~]{1,4096}", token):
                     raise BuildError(f"The server's {variable} value is invalid.")
                 headers["Authorization"] = f"Bearer {token}"
-                status = await _fetch_archive(get, endpoint, output, headers, max_bytes)
+                status = await fetch_download(get, endpoint, output, headers, max_bytes, limit_message=limit_message)
                 if status != 200:
                     raise BuildError(f"The repository or ref is unavailable (HTTP {status}). Check the link and the server token's repository access, or upload the checkout.")
             if status != 200:

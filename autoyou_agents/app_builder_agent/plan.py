@@ -973,7 +973,12 @@ def _detect_plan(source: Path) -> BuildPlan | None:
             pass
     if (source / "index.html").is_file():
         return BuildPlan("python", "static")
-    return _python_console_plan(source, metadata)
+    if plan := _python_console_plan(source, metadata):
+        return plan
+    docs = source / "docs"
+    if (docs / ".nojekyll").is_file() and (docs / "index.html").is_file():
+        return BuildPlan("python", "static", directory="docs")
+    return None
 
 
 def _ollama_model() -> str:

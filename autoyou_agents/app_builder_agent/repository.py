@@ -1,4 +1,4 @@
-"""Materialize the pinned submodules omitted from repository archives."""
+"""Materialize pinned submodules and Git LFS files omitted from repository archives."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 
 import aiohttp
 
-from . import source
+from . import git_lfs, source
 from .public_https import DownloadError
 from .source import BuildError, SourceTree
 
@@ -34,6 +34,13 @@ class Repository:
     def archive(self, commit: str) -> str:
         route = "commit" if self.host == "github.com" else "-/commit"
         return source.project_url(f"https://{self.host}/{self.path}/{route}/{commit}")[0]
+
+    def lfs_object(self, commit: str, path: str) -> str:
+        if self.host == "github.com":
+            return f"https://media.githubusercontent.com/media/{self.path}/{commit}/{quote(path)}"
+        project = quote(self.path, safe="")
+        file = quote(path, safe="")
+        return f"https://gitlab.com/api/v4/projects/{project}/repository/files/{file}/raw?ref={commit}&lfs=true"
 
 
 def _archive_repository(url: str) -> Repository | None:
@@ -159,7 +166,7 @@ def _commit_from_archive(archive: Path) -> str:
     with zipfile.ZipFile(archive) as package:
         comment = package.comment
     if not re.fullmatch(rb"[a-f0-9]{40}", comment):
-        raise BuildError("The repository archive does not identify its exact commit for submodule import.")
+        raise BuildError("The repository archive does not identify its exact commit for dependency import.")
     return comment.decode("ascii")
 
 
@@ -179,28 +186,68 @@ async def stage_project_url(url: str, archive: Path, destination: Path) -> None:
     tree = await asyncio.to_thread(source.extract_archive, archive, destination)
     repository = _archive_repository(url)
     root = source.project_root(destination)
-    if repository is None or not (root / ".gitmodules").is_file():
+    if repository is None:
         return
     try:
         async with asyncio.timeout(180):
-            commit = await asyncio.to_thread(_commit_from_archive, archive)
-            await _stage_submodules(tree, root, repository, commit, archive, headers)
+            await _stage_dependencies(tree, root, repository, archive, headers)
     except (aiohttp.ClientError, DownloadError, TimeoutError) as exc:
-        raise BuildError("Could not download the project's pinned submodules over HTTPS.") from exc
+        raise BuildError("Could not download the project's pinned dependencies over HTTPS.") from exc
     except (zipfile.BadZipFile, EOFError, RuntimeError, NotImplementedError) as exc:
         raise BuildError("Could not extract a pinned submodule archive.") from exc
 
 
-async def _stage_submodules(
-    tree: SourceTree, root: Path, repository: Repository, commit: str, archive: Path, headers: dict[str, str] | None,
+async def _stage_lfs(
+    tree: SourceTree, directory: Path, repository: Repository, commit: str, pointers: list[git_lfs.LFSPointer],
+    download: Path, remaining_bytes: int, headers: dict[str, str] | None,
+) -> int:
+    # GitHub's public media host does not receive repository credentials.
+    asset_headers = headers if repository.host == "gitlab.com" else None
+    async with source.open_public_https(max_bytes=remaining_bytes, seconds=180) as get:
+        for pointer in pointers:
+            name = pointer.path.relative_to(directory).as_posix()
+            project_size = tree.size - pointer.pointer_size + pointer.size
+            if pointer.size > remaining_bytes or project_size > source.MAX_SOURCE_BYTES:
+                raise BuildError(f"Git LFS object {name} exceeds the remaining 256 MB project import allowance.")
+            download.unlink(missing_ok=True)
+            try:
+                status = await source.fetch_download(
+                    get, repository.lfs_object(commit, name), download, asset_headers, pointer.size,
+                    limit_message="The Git LFS object exceeded its declared size.",
+                )
+                if status != 200:
+                    raise BuildError(f"The provider returned HTTP {status}. Upload an initialized checkout if the file is private or hosted elsewhere.")
+                await asyncio.to_thread(pointer.verify, download)
+                download.replace(pointer.path)
+                tree.size = project_size
+                remaining_bytes -= pointer.size
+            except BuildError as exc:
+                raise BuildError(f"Could not import Git LFS object {name}. {exc}") from exc
+            finally:
+                download.unlink(missing_ok=True)
+    return remaining_bytes
+
+
+async def _stage_dependencies(
+    tree: SourceTree, root: Path, repository: Repository, archive: Path, headers: dict[str, str] | None,
 ) -> None:
-    pending = [(root, repository, commit, 0, headers)]
+    pending = [(root, repository, "", 0, headers)]
     remaining_bytes = source.MAX_SOURCE_BYTES - archive.stat().st_size
     download = archive.with_name("submodule-download.bin")
     count = 0
     while pending:
         directory, parent, revision, depth, parent_headers = pending.pop()
         modules = await asyncio.to_thread(_submodules, directory / ".gitmodules")
+        pointers = await asyncio.to_thread(git_lfs.pointers, directory)
+        if not modules and not pointers:
+            continue
+        if not revision:
+            revision = await asyncio.to_thread(_commit_from_archive, archive)
+        if pointers:
+            remaining_bytes = await _stage_lfs(
+                tree, directory, parent, revision, pointers, archive.with_name("lfs-download.bin"),
+                remaining_bytes, parent_headers,
+            )
         if not modules:
             continue
         pins = await _pinned_submodules(parent, revision, set(modules), parent_headers)

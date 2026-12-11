@@ -25,6 +25,7 @@ MAX_ASSET_BYTES = 2 * 1024 * 1024
 MAX_ASSET_COUNT = 24
 MAX_ASSET_REQUESTS = 32
 MAX_ASSET_CACHE_BYTES = 12 * 1024 * 1024
+ASSET_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 CDN_PATHS = {
     "ajax.googleapis.com": "/ajax/libs/",
     "cdnjs.cloudflare.com": "/ajax/libs/",
@@ -280,20 +281,30 @@ async def _read_entry_document(entry_url: str, fingerprint: str) -> str:
 
 
 async def _download_asset(get, asset: BrowserAsset) -> bytes:
+    url = asset.url
     try:
-        async with get(asset.url) as response:
-            if (response.status != 200 or not _matches_content_type(asset, response.content_type)
-                    or (response.content_length or 0) > MAX_ASSET_BYTES
-                    or response.headers.get("Content-Encoding", "identity").lower() != "identity"):
-                return b""
-            content = bytearray()
-            async for chunk in response.chunks(64 * 1024):
-                if len(content) + len(chunk) > MAX_ASSET_BYTES:
+        for _ in range(4):
+            async with get(url) as response:
+                if response.status in ASSET_REDIRECT_STATUSES:
+                    location = response.headers.get("Location")
+                    redirect = parse_asset(urljoin(url, location)) if location else None
+                    if redirect is None or redirect.host != asset.host or redirect.media_type != asset.media_type:
+                        return b""
+                    url = redirect.url
+                    continue
+                if (response.status != 200 or not _matches_content_type(asset, response.content_type)
+                        or (response.content_length or 0) > MAX_ASSET_BYTES
+                        or response.headers.get("Content-Encoding", "identity").lower() != "identity"):
                     return b""
-                content.extend(chunk)
-            return bytes(content)
-    except (aiohttp.ClientError, OSError, TimeoutError):
-        return b""
+                content = bytearray()
+                async for chunk in response.chunks(64 * 1024):
+                    if len(content) + len(chunk) > MAX_ASSET_BYTES:
+                        return b""
+                    content.extend(chunk)
+                return bytes(content)
+    except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
+        pass
+    return b""
 
 
 async def prepare_browser_assets(workspace: Path, source: Path, entry_url: str = "", fingerprint: str = "",

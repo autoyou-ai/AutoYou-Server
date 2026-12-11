@@ -6,7 +6,9 @@ Paste a GitHub or GitLab URL for a repository, branch, tag, or commit. Use a lin
 
 Repository links include publicly accessible GitHub and GitLab submodules at their recorded commits, including nested submodules. Upload an initialized checkout for private submodules or submodules hosted elsewhere. The downloaded modules count toward the same 256 MB and 12,000-entry project limits.
 
-To import private repositories by link, set `AUTOYOU_APP_BUILDER_GITHUB_TOKEN` or `AUTOYOU_APP_BUILDER_GITLAB_TOKEN` in the AutoYou server process environment and restart the server. Use a token scoped to the repositories to import. GitHub requires **Contents: read** and GitLab requires a token with read API access. App Builder first attempts the public download. It sends the token only to the provider's repository archive endpoint and strips authentication from download redirects. A saved private checkout also works through folder or archive import.
+App Builder downloads tracked Git LFS files that the repository archive supplies as pointers. It checks their size and SHA-256 at the saved commit before building, and counts the files toward the same project limits. Upload a checkout with its assets initialized for private GitHub LFS objects or objects on a custom LFS host.
+
+To import private repositories by link, set `AUTOYOU_APP_BUILDER_GITHUB_TOKEN` or `AUTOYOU_APP_BUILDER_GITLAB_TOKEN` in the AutoYou server process environment and restart the server. Use a token scoped to the repositories to import. GitHub requires **Contents: read** and GitLab requires a token with read API access. App Builder first attempts the public download. It scopes authentication to the submitted repository's provider API and drops it on download redirects. A saved private checkout also works through folder or archive import.
 
 The job directory also contains the generated AutoYou agent package under `agent/`. Its launch tool resolves to the protected app on this computer. The generated Python comes from AutoYou's Agent Builder template. Once verified, an app also appears in the chat agent picker on owner devices with admin browser access. Selecting its command opens the app on the requesting paired device without a model call. Website Apps and the chat picker use the same protected launch path in packaged runtimes.
 
@@ -14,7 +16,7 @@ For a harness with access to the same AutoYou origin, import the [portable skill
 
 ## Supported projects
 
-- Static projects with an `index.html`, including GitLab Pages projects that publish an existing site. App Builder also supports Vite projects with a `build` script and `dist` output, and uses a Vite project's separate production server when its `start` script defines one.
+- Static projects with an `index.html`, including GitHub Pages projects with `docs/index.html` and `docs/.nojekyll` and GitLab Pages projects that publish an existing site. App Builder also supports Vite projects with a `build` script and `dist` output, and uses a Vite project's separate production server when its `start` script defines one.
 - Node 22, 24, and 26 HTTP apps with a `start` script. App Builder passes `HOST=0.0.0.0` and `PORT=8000` to the app.
 - Single-stage Python and Node Dockerfiles with a supported base image, local `COPY` instructions that keep project paths, supported package install and build commands, an exec-form start command, and one app port. A Compose file can set the build context, launch command, internal port, and managed PostgreSQL or Redis dependencies. App Builder uses its private network for the resulting workload.
 - Python 3.11, 3.12, and 3.13 Flask and ASGI apps. App Builder recognizes FastAPI's `pyproject.toml` entrypoint or one Uvicorn launch command documented in the README, including a local `--app-dir`. It selects the runtime from `.python-version` or compatible `requires-python` metadata when available.
