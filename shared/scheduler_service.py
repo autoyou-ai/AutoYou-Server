@@ -847,6 +847,18 @@ def _history_session_id_for_notification(
 
 
 async def _record_undelivered_notification_in_history(notification: Dict[str, Any], message: str) -> bool:
+    from shared.conversation_writes import conversation_write_lock
+
+    if notification.get("history_recorded_at_s"):
+        return True
+    lock = conversation_write_lock(notification.get("canonical_user_id") or "", notification.get("external_session_id") or "")
+    if lock.locked():
+        return False
+    async with lock:
+        return await _write_notification_history(notification, message)
+
+
+async def _write_notification_history(notification: Dict[str, Any], message: str) -> bool:
     """Keep a notification no device has received in the conversation it came from.
 
     This records; it does not deliver, and callers must not report it as
@@ -884,6 +896,17 @@ async def _record_undelivered_notification_in_history(notification: Dict[str, An
         )
         if not internal_session_id:
             return False
+        media_turn_id = str(notification.get("id") or "")
+        if notification.get("context"):
+            from shared.conversation_media_store import archive_attachment
+            from shared.media_messaging import extract_media_reply_attachments
+
+            for attachment in extract_media_reply_attachments(notification["context"], source="agent_follow_up"):
+                await asyncio.to_thread(
+                    archive_attachment, manager, attachment, user_id=canonical_user_id,
+                    session_id=external_session_id, turn_id=media_turn_id,
+                    role="assistant", source=str(notification.get("source") or "agent_follow_up"),
+                )
         recorded = await manager.add_session_event(
             user_id=canonical_user_id,
             session_id=internal_session_id,
@@ -891,6 +914,9 @@ async def _record_undelivered_notification_in_history(notification: Dict[str, An
             event_data={
                 "user_message": "",
                 "agent_response": text,
+                "media_turn_id": media_turn_id,
+                "context": notification.get("context") or [],
+                "response_metadata": notification.get("metadata") or {},
                 "timestamp": datetime.now().isoformat(),
                 # Not "source" or "client": Chat & History reads those from a
                 # conversation's newest turn to say who it is with.
@@ -909,7 +935,7 @@ async def _record_undelivered_notification_in_history(notification: Dict[str, An
         return False
     notification["history_recorded_at_s"] = time.time()
     LOGGER.info(
-        "Recorded undelivered notification %s in its conversation history; it stays queued",
+        "Recorded notification %s in its conversation history",
         notification.get("id") or "<unknown>",
     )
     return True
@@ -919,6 +945,14 @@ async def _attempt_queued_notification_delivery(notification: Dict[str, Any]) ->
     message = str(notification.get("message") or "").strip()
     if not message:
         return {"status": "error", "message": "Queued notification is missing a message."}
+
+    # Local admin chat has a persistent conversation, without a paired device.
+    if not notification.get("owner_key") and not notification.get("reply_target"):
+        recorded = await _record_undelivered_notification_in_history(notification, message)
+        return {
+            "status": "success" if recorded else "error",
+            "message": "Recorded in Chat & History." if recorded else "Conversation history is not available yet.",
+        }
 
     live_webrtc_targets, fallback_targets = _resolve_notification_targets(notification)
     errors: List[str] = []
@@ -1114,6 +1148,8 @@ def _build_outbound_notification(
     reply_target: Optional[Dict[str, Any]] = None,
     source: str = "scheduler",
     lock_reply_target: bool = False,
+    metadata: Optional[Dict[str, Any]] = None,
+    context: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     now = time.time()
     notification: Dict[str, Any] = {
@@ -1124,6 +1160,10 @@ def _build_outbound_notification(
         "attempt_count": 0,
         "source": str(source or "scheduler"),
     }
+    if metadata:
+        notification["metadata"] = dict(metadata)
+    if context:
+        notification["context"] = list(context)
 
     normalized_owner_key = str(owner_key or "").strip()
     if normalized_owner_key:
@@ -1423,7 +1463,8 @@ async def process_pending_notifications(*, force_ids: Optional[set[str]] = None)
                 if notification.get("cloud_notified_at_s")
                 else _get_outbound_notification_max_age_seconds()
             )
-            expired = now - created_at_s >= max_age_s
+            history_only = bool(notification.get("canonical_user_id") and notification.get("external_session_id") and not notification.get("owner_key") and not notification.get("reply_target"))
+            expired = not history_only and now - created_at_s >= max_age_s
             should_force = notification_id in normalized_force_ids
             should_process = should_force or next_attempt_at_s <= now
 
@@ -1546,6 +1587,8 @@ async def _queue_notification_for_delivery(
     reply_target: Optional[Dict[str, Any]] = None,
     source: str = "scheduler",
     lock_reply_target: bool = False,
+    metadata: Optional[Dict[str, Any]] = None,
+    context: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     notification = _build_outbound_notification(
         message,
@@ -1556,6 +1599,8 @@ async def _queue_notification_for_delivery(
         reply_target=reply_target,
         source=source,
         lock_reply_target=lock_reply_target,
+        metadata=metadata,
+        context=context,
     )
     if not notification.get("message"):
         return {"status": "error", "message": "Scheduled notification is missing a message."}
@@ -1640,6 +1685,7 @@ def _build_webrtc_notification_metadata(
     reply_target: Dict[str, Any],
 ) -> Dict[str, Any]:
     metadata: Dict[str, Any] = {
+        **(notification.get("metadata") or {}),
         "source": "scheduler",
         "is_notification": True,
         "notification_delivery_mode": "scheduled_notification",
@@ -1834,6 +1880,7 @@ async def _deliver_reply_target_message(
                     metadata=delivery_metadata,
                     user_id=server.get_configured_server_name(),
                     queue_if_undelivered=False,
+                    **({"context": notification["context"]} if notification and notification.get("context") else {}),
                 )
             except TypeError:
                 sent = await manager.send_chat_to_reply_target(
@@ -1841,6 +1888,7 @@ async def _deliver_reply_target_message(
                     normalized_message,
                     metadata=delivery_metadata,
                     user_id=server.get_configured_server_name(),
+                    **({"context": notification["context"]} if notification and notification.get("context") else {}),
                 )
             if not sent:
                 LOGGER.warning("_deliver_reply_target_message: send_chat_to_reply_target returned False for %s", redact_identifier(reply_target))

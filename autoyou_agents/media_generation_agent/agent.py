@@ -11,7 +11,9 @@ __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 
 
 import logging
+import json
 import mimetypes
+import os
 import re
 import threading
 from pathlib import Path
@@ -25,6 +27,9 @@ from .media_generation_tool import (
     list_history,
     get_history_item,
     save_history_item,
+    save_media_notification_target,
+    media_notification_sent,
+    pending_media_notifications,
     delete_history_item,
     update_history_status,
     redact_local_paths_for_display,
@@ -64,6 +69,9 @@ __debug_provenance_m__ = "AUTOYOU-PROVENANCE-M-of-7f353a72ebd3bb0a95003323"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+_LAST_GENERATION_KEY = "_autoyou_pending_media_generation_item_id"
+_NOTIFY_LOCK = threading.Lock()
+_NOTIFY_MONITOR_STARTED = False
 
 
 _GENERATION_ACTION_RE = re.compile(
@@ -103,6 +111,8 @@ def _looks_like_generation_request(user_text: str) -> bool:
 
 def _looks_like_complex_media_request(user_text: str, callback_context: Optional[Any] = None) -> bool:
     normalized = " ".join(str(user_text or "").split()).strip()
+    # Choosing saved defaults is still a one-shot request, not a settings edit.
+    normalized = re.sub(r"\b(?:use|with)\s+(?:the\s+)?(?:configured|default|current|saved)\s+(?:local\s+)?(?:(?:image|video)\s+)?(?:model|engine|settings|configuration)(?:\s+and\s+(?:settings|configuration))?\b", "", normalized, flags=re.I)
     if _COMPLEX_MEDIA_RE.search(normalized):
         return True
     if "attachments:" in normalized.lower():
@@ -280,55 +290,26 @@ def _inline_context_for_generated_media(result: Dict[str, Any], media_type: str)
 
 def _post_reply_target_message(
     *,
-    reply_target: Dict[str, Any],
+    reply_target: Optional[Dict[str, Any]],
     message: str,
     metadata: Optional[Dict[str, Any]] = None,
     context: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    try:
-        from autoyou_agents.admin_agent.agent import (
-            _dispatch_reply_target_message,
-            _get_internal_ai_agent_api_token,
-            _http,
-        )
-    except Exception as exc:
-        return {"status": "error", "message": f"Internal delivery helpers unavailable: {exc}"}
+    from autoyou_agents.shared_tools.outbox import post_follow_up
 
-    token = _get_internal_ai_agent_api_token()
-    if not token:
-        return {"status": "error", "message": "Internal AI agent API token is not available."}
-
-    normalized_target = normalize_reply_target(reply_target)
-    if not normalized_target:
-        return {"status": "error", "message": "No valid reply target is available."}
-
-    transport = str(normalized_target.get("transport") or "").strip().lower()
-    if transport != "webrtc":
-        return _dispatch_reply_target_message(
-            message=message,
-            reply_target=normalized_target,
-            context=context,
-            token=token,
-        )
-
-    payload: Dict[str, Any] = {
-        "message": str(message or "").strip(),
-        "metadata": dict(metadata or {}),
-        "context": list(context or []),
-    }
-    session_id = str(normalized_target.get("session_id") or "").strip()
-    owner_key = str(normalized_target.get("owner_key") or "").strip()
-    if session_id:
-        payload["session_id"] = session_id
-    if owner_key:
-        payload["owner_key"] = owner_key
-
-    return _http(
-        "POST",
-        "/api/webrtc/send",
-        payload,
-        timeout=60,
-        token=token,
+    saved = metadata or {}
+    return post_follow_up(
+        message,
+        target={
+            "owner_key": saved.get("canonical_owner_key"),
+            "canonical_user_id": saved.get("canonical_user_id"),
+            "external_session_id": saved.get("ai_agent_session_id"),
+            "conversation_session_id": saved.get("conversation_session_id"),
+            "reply_target": normalize_reply_target(reply_target),
+        },
+        source="media_generation_agent",
+        metadata=metadata,
+        context=context,
     )
 
 
@@ -384,7 +365,7 @@ def _notify_generation_finished(
     reply_target: Optional[Dict[str, Any]],
 ) -> None:
     normalized_target = normalize_reply_target(reply_target)
-    if not normalized_target:
+    if not normalized_target and not (canonical_user_id and canonical_session_id):
         logger.info("Media generation job %s finished without a saved reply target.", item_id)
         return
 
@@ -395,7 +376,7 @@ def _notify_generation_finished(
         message = f"Your {noun} is ready."
         if not context:
             file_path = str(result.get("file_path") or "").strip()
-            message = f"Your {noun} is ready: {file_path}" if file_path else message
+            message = f"Your {noun} is ready. Open Media Factory to view it." if file_path else message
         delivery_status = "completed"
     else:
         noun = "video" if media_type == "video" else "image"
@@ -413,18 +394,53 @@ def _notify_generation_finished(
         reply_target=normalized_target,
         status=delivery_status,
     )
-    delivery_result = _post_reply_target_message(
-        reply_target=normalized_target,
-        message=message,
-        metadata=metadata,
-        context=context,
-    )
+    with _NOTIFY_LOCK:
+        if media_notification_sent(item_id):
+            return
+        delivery_result = _post_reply_target_message(
+            reply_target=normalized_target,
+            message=message,
+            metadata=metadata,
+            context=context,
+        )
+        if delivery_result.get("status") == "success":
+            media_notification_sent(item_id, mark=True)
     if delivery_result.get("status") != "success":
         logger.warning(
             "Failed to deliver media generation notification for job %s: %s",
             item_id,
             delivery_result,
         )
+
+
+def flush_media_notifications() -> None:
+    """Retry undelivered results, including jobs interrupted by a server restart."""
+    for item in pending_media_notifications():
+        target = json.loads(item["target"])
+        result = {
+            "status": "success" if item["status"] == "completed" else "error",
+            "message": item.get("error_message"), "file_path": item.get("file_path"),
+            "file_name": item.get("file_name"),
+        }
+        _notify_generation_finished(result=result, media_type=item["media_type"], item_id=item["id"], **target)
+
+
+def _start_media_notification_monitor() -> None:
+    global _NOTIFY_MONITOR_STARTED
+    if os.getenv("AUTOYOU_TEST_ROOT") or _NOTIFY_MONITOR_STARTED:
+        return
+    _NOTIFY_MONITOR_STARTED = True
+
+    def monitor():
+        import time
+        while True:
+            time.sleep(15)
+            try:
+                flush_media_notifications()
+            except Exception:
+                logger.exception("Media result delivery will be retried")
+
+    threading.Thread(target=monitor, daemon=True, name="media-result-delivery").start()
 
 
 def _run_generation_job(
@@ -550,6 +566,14 @@ async def _media_before_model_callback(callback_context: Any, llm_request: Any) 
     user_text = _extract_text_from_llm_request(llm_request)
     if not user_text:
         return None
+
+    asks_status = re.search(r"\b(?:status|check|finished|ready|done|failed|working|processed)\b", user_text, re.I)
+    refers_to_media = _IMAGE_NOUN_RE.search(user_text) or _VIDEO_NOUN_RE.search(user_text) or re.search(r"\b(?:it|this|that|job|generation)\b", user_text, re.I)
+    if asks_status and refers_to_media and not _GENERATION_ACTION_RE.search(user_text):
+        item_id = getattr(callback_context, "state", {}).get(_LAST_GENERATION_KEY)
+        if item_id:
+            result = get_media_generation_status(int(item_id))
+            return create_text_llm_response(result["message"], custom_metadata={"response_author": AGENT_NAME, "media_generation": result})
 
     if _is_hardware_status_request(user_text):
         report = get_media_hardware_status()
@@ -700,6 +724,8 @@ def generate_media(
             settings=settings,
             status="queued",
         )
+        if tool_context is not None:
+            tool_context.state[_LAST_GENERATION_KEY] = item_id
 
         extra_kwargs: Dict[str, Any] = {}
         for k, v in (
@@ -717,6 +743,8 @@ def generate_media(
             extra_kwargs["edit_mode"] = True
 
         delivery = _delivery_kwargs(tool_context)
+        if delivery.get("reply_target") or (delivery.get("canonical_user_id") and delivery.get("canonical_session_id")):
+            save_media_notification_target(item_id, delivery)
         thread_kwargs: Dict[str, Any] = {
             "prompt": normalized_prompt,
             "media_type": normalized_media_type,
@@ -748,8 +776,8 @@ def generate_media(
             "used_input_video": bool(input_video_path),
             "used_input_audio": bool(input_audio_path),
             "message": (
-                f"{noun.title()} generation has started. "
-                f"I'll send the {noun} here when it is ready."
+                f"{noun.title()} job #{item_id} is queued for generation. "
+                "I'll report the result or any setup failure here."
             ),
             "delivery_target_available": bool(delivery["reply_target"]),
         }
@@ -1217,8 +1245,13 @@ def get_media_hardware_status() -> dict:
         return {"status": "error", "message": f"Hardware status check failed: {exc}"}
 
 
-def install_or_verify_media_engine(action: str = "verify", engine: str = "wan2gp") -> dict:
-    """Verify, auto-detect, or start a managed background install for Wan2GP, ComfyUI, or Apple MLX."""
+def install_or_verify_media_engine(action: str = "verify", engine: str = "wan2gp", download_models: bool = False, tool_context: Optional[Any] = None) -> dict:
+    """Verify or install a local engine. Request approval for downloads first.
+
+    download_models: Also download configured Draw Things image/video models and
+        dependencies, or the portable SD 1.5 image baseline (CreativeML OpenRAIL-M),
+        only after the user approves these several-GB downloads.
+    """
     try:
         norm_action = str(action or "verify").strip().lower()
         norm_engine = str(engine or "wan2gp").strip().lower()
@@ -1229,12 +1262,20 @@ def install_or_verify_media_engine(action: str = "verify", engine: str = "wan2gp
             return {"status": "success", "engines": media_engines.all_engines_status(cfg)["engines"]}
         if norm_action == "install":
             if norm_engine == "wan2gp":
-                return start_wan2gp_install()
-            def _save_patch(patch: Dict[str, Any]) -> None:
-                c = get_wan2gp_config()
-                c.update(patch)
-                save_wan2gp_config(c)
-            return media_engines.start_managed_engine_install(norm_engine, on_config_update=_save_patch)
+                result = start_wan2gp_install()
+                from .media_generation_tool import get_wan2gp_install_status
+                read_status = get_wan2gp_install_status
+            else:
+                def _save_patch(patch: Dict[str, Any]) -> None:
+                    c = get_wan2gp_config()
+                    c.update(patch)
+                    save_wan2gp_config(c)
+                result = media_engines.start_managed_engine_install(norm_engine, on_config_update=_save_patch, download_models=download_models)
+                read_status = lambda: media_engines.get_engine_install_status(norm_engine)
+            if tool_context is not None and result.get("status") in {"started", "already_running"}:
+                from autoyou_agents.shared_tools.outbox import watch_background_operation
+                watch_background_operation(read_status, tool_context=tool_context, label=f"{norm_engine} installation", source="media_engine_install")
+            return result
         return get_media_hardware_status()
     except Exception as exc:
         return {"status": "error", "message": f"Engine action failed: {exc}"}
@@ -1288,6 +1329,27 @@ def get_media_history(limit: Optional[int] = 10, media_type: Optional[str] = Non
         return {"status": "error", "message": f"Failed to load history: {str(e)}"}
 
 
+def get_media_generation_status(item_id: int) -> dict:
+    """Read the stored job before claiming generation is running or complete."""
+    from .media_generation_tool import reconcile_generation_history
+
+    reconcile_generation_history()
+    item = get_history_item(item_id)
+    if not item:
+        return {"status": "error", "message": f"Media job #{item_id} was not found."}
+    status = str(item.get("status") or "unknown")
+    if status == "completed":
+        if not Path(str(item.get("file_path") or "")).is_file():
+            return {"status": "error", "item_id": item_id, "message": f"Media job #{item_id} completed earlier, but its output file is no longer available."}
+        message = f"Media job #{item_id} completed. Open Media Factory to view the result."
+    elif status == "failed":
+        message = f"Media job #{item_id} failed: {_short_error_message(item.get('error_message'))}"
+    else:
+        progress = _short_error_message(item.get("progress_message"), limit=240) if item.get("progress_message") else ""
+        message = f"Media job #{item_id} is {status}. {progress}".strip()
+    return {"status": status, "item_id": item_id, "message": message}
+
+
 def get_media_item(item_id: int) -> dict:
     """Retrieve details of a specific past generation run."""
     try:
@@ -1301,6 +1363,7 @@ def get_media_item(item_id: int) -> dict:
 
 def create_media_generation_agent(model_config: Any) -> Agent:
     """Create the Media Factory agent with the provided active AutoYou chat model configuration."""
+    _start_media_notification_monitor()
     tools = [
         generate_media,
         modify_image,
@@ -1315,6 +1378,7 @@ def create_media_generation_agent(model_config: Any) -> Agent:
         install_or_verify_media_engine,
         get_media_history,
         get_media_item,
+        get_media_generation_status,
         get_current_datetime,
     ]
 

@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from shared.sqlite_connection import sqlite_connection
 import shutil
 import time
 from datetime import datetime
@@ -50,7 +51,7 @@ def install(db):
 
 
 def changes(tool, after, limit):
-    with sqlite3.connect(tool._db_path) as db:
+    with sqlite_connection(tool._db_path) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         clock = db.execute("SELECT library,version FROM note_sync_clock").fetchone()
@@ -83,7 +84,7 @@ def _record(db, key):
 
 
 def record(tool, key):
-    with sqlite3.connect(tool._db_path) as db:
+    with sqlite_connection(tool._db_path) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         return _record(db, key)
@@ -97,7 +98,7 @@ def stage(tool, key, digest, data, filename, offset, total):
     if data.startswith(FILE_HEADER) or (offset == 0 and data.startswith(REFERENCE)):
         raise ValueError("Reserved storage envelope")
     now = int(time.time())
-    with sqlite3.connect(tool._db_path) as db:
+    with sqlite_connection(tool._db_path) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE")
         # Only uncommitted uploads expire. Source attachments retain their own lifetime.
@@ -145,7 +146,7 @@ def stage(tool, key, digest, data, filename, offset, total):
 
 
 def save(tool, key, payload):
-    with sqlite3.connect(tool._db_path) as db:
+    with sqlite_connection(tool._db_path) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE")
         state = db.execute("SELECT * FROM note_sync WHERE key=?", (key,)).fetchone()
@@ -203,7 +204,7 @@ def save(tool, key, payload):
 
 
 def remove(tool, key, revision, pending_mutation=""):
-    with sqlite3.connect(tool._db_path) as db:
+    with sqlite_connection(tool._db_path) as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT id,revision,deleted,mutation FROM note_sync WHERE key=?", (key,)).fetchone()
         if not row:

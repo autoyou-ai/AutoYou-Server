@@ -704,7 +704,7 @@ def _synthetic_device(transport="webrtc", sender="device-synthetic"):
     )
 
 
-async def _conversation_with_history(tmp_path, device, *, record_messages=True):
+async def _conversation_with_history(tmp_path, device, *, record_messages=True, adk_session_service=None):
     """A real session manager over an in-memory ADK service, holding one conversation."""
     sessions = pytest.importorskip("google.adk.sessions")
     from session_utils import MemoryIntegratedSessionManager
@@ -712,7 +712,7 @@ async def _conversation_with_history(tmp_path, device, *, record_messages=True):
     manager = MemoryIntegratedSessionManager(
         db_path=str(tmp_path / "history" / "sessions.db"),
         record_messages=record_messages,
-        adk_session_service=sessions.InMemorySessionService(),
+        adk_session_service=adk_session_service or sessions.InMemorySessionService(),
         cognee_memory_enabled=False,
     )
     await manager.create_user_session(
@@ -760,6 +760,69 @@ async def _queue_for_a_device_that_is_away(device, message="synthetic reminder")
         reply_target={"transport": "webrtc", "owner_key": device.owner_key, "session_id": "offline-session"},
         source="scheduled-task:synthetic",
     )
+
+
+@pytest.mark.asyncio
+async def test_local_admin_follow_up_is_recorded_without_a_device_and_removed_from_queue(monkeypatch, tmp_path):
+    admin = SimpleNamespace(user_id="synthetic-admin", external_session_id="admin-chat-synthetic", adk_session_id="synthetic-adk-admin")
+    manager = await _conversation_with_history(tmp_path, admin)
+    queue = _runtime_with_devices_away(monkeypatch, tmp_path, session_manager=manager)
+    result = await scheduler_service._queue_notification_for_delivery(
+        "Image generation failed: synthetic dependency missing.",
+        canonical_user_id=admin.user_id, external_session_id=admin.external_session_id,
+        source="media_generation_agent",
+    )
+    assert result["status"] == "success"
+    assert result["message"] == "Recorded in Chat & History."
+    turns = await _stored_turns(manager, admin)
+    assert len(turns) == 1 and "generation failed" in turns[0]["agent_response"]
+    assert scheduler_service.load_json(str(queue)) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_follow_up_waits_for_the_ai_writer_and_flushes_when_the_turn_ends(monkeypatch, tmp_path, persistent):
+    from shared.conversation_writes import serialize_conversation_turn
+    from google.adk.events import Event
+    from google.adk.sessions import DatabaseSessionService
+
+    admin = SimpleNamespace(user_id="synthetic-admin", external_session_id="admin-chat-synthetic", adk_session_id="synthetic-adk-admin")
+    database_service = DatabaseSessionService(db_url=f"sqlite+aiosqlite:///{tmp_path / 'agent.db'}") if persistent else None
+    manager = await _conversation_with_history(tmp_path, admin, adk_session_service=database_service)
+    queue = _runtime_with_devices_away(monkeypatch, tmp_path, session_manager=manager)
+
+    @serialize_conversation_turn
+    async def running_turn(request):
+        writer = await manager.adk_session_service.get_session(app_name="autoyou_agents", user_id=request.user_id, session_id=admin.adk_session_id)
+        result = await scheduler_service._queue_notification_for_delivery("Synthetic tool failure", canonical_user_id=request.user_id, external_session_id=request.session_id)
+        assert result["queued"] is True
+        assert await _stored_turns(manager, admin) == []
+        assert len(scheduler_service.load_json(str(queue))) == 1
+        # Real ADK database services reject this append if the outbox advances
+        # the independent stored revision during the turn.
+        await manager.adk_session_service.append_event(writer, Event(author="synthetic_agent"))
+        return "synthetic completed turn"
+
+    try:
+        assert await running_turn(SimpleNamespace(user_id=admin.user_id, session_id=admin.external_session_id)) == "synthetic completed turn"
+        turns = [turn for turn in await _stored_turns(manager, admin) if isinstance(turn, dict) and turn.get("agent_response")]
+        assert len(turns) == 1 and turns[0]["agent_response"] == "Synthetic tool failure"
+        assert scheduler_service.load_json(str(queue)) == []
+    finally:
+        if database_service is not None:
+            await database_service.close()
+
+
+@pytest.mark.asyncio
+async def test_local_follow_up_does_not_expire_while_a_long_turn_is_running(monkeypatch, tmp_path):
+    admin = SimpleNamespace(user_id="synthetic-admin", external_session_id="admin-chat-synthetic", adk_session_id="synthetic-adk-admin")
+    manager = await _conversation_with_history(tmp_path, admin)
+    queue = _runtime_with_devices_away(monkeypatch, tmp_path, session_manager=manager)
+    notification = scheduler_service._build_outbound_notification("Synthetic long-task outcome", canonical_user_id=admin.user_id, external_session_id=admin.external_session_id)
+    notification["created_at_s"] = scheduler_service.time.time() - 86400
+    scheduler_service.save_json(str(queue), [notification])
+    await scheduler_service.process_pending_notifications()
+    assert (await _stored_turns(manager, admin))[0]["agent_response"] == "Synthetic long-task outcome"
 
 
 @pytest.mark.asyncio

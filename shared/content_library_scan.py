@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from shared.sqlite_connection import sqlite_connection
 
 from shared.content_library import ContentLibrary, managed_roots, output_roots, infer_kind
 from shared.platform_runtime import get_mutable_data_dir, get_service_data_dir
@@ -35,7 +36,7 @@ def refresh_existing(cancelled=lambda: False):
         try:
             # Existing databases only. The secure SQLite adapter transparently
             # handles sealed databases using the same active Maximus key.
-            with sqlite3.connect(path) as db:
+            with sqlite_connection(path) as db:
                 db.row_factory = sqlite3.Row
                 for row in db.execute(query):
                     href = f"/agent/{source}/"
@@ -62,7 +63,7 @@ def refresh_existing(cancelled=lambda: False):
         if not path.is_file():
             continue
         try:
-            with sqlite3.connect(path) as db:
+            with sqlite_connection(path) as db:
                 for identifier, filename, title in db.execute("SELECT id,filename,title FROM uploads WHERE complete=1"):
                     target = folder / (identifier + Path(filename).suffix.lower())
                     if target.is_file():
@@ -92,7 +93,7 @@ def scan_attachments(catalog=None, cancelled=lambda: False):
     for source, path in databases:
         if not path.is_file():
             continue
-        with sqlite3.connect(path) as db:
+        with sqlite_connection(path) as db:
             db.row_factory = sqlite3.Row
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             table = "notes" if source == "notes_agent" else "feed_items"

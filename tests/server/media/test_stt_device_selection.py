@@ -32,6 +32,8 @@ def test_speech_to_text_asks_ctranslate2_not_pytorch(monkeypatch):
 
 def test_auto_keeps_whisper_off_a_full_gpu(monkeypatch):
     monkeypatch.setattr(gpu_memory, "ctranslate2_cuda_available", lambda: True)
+    # A discrete GPU: on unified memory moving Whisper to the CPU frees nothing, so it stays put.
+    monkeypatch.setattr(gpu_memory, "detect_gpu_memory", lambda: None)
     monkeypatch.setattr(gpu_memory, "free_gpu_memory_bytes", lambda: 1 * GIB)
 
     assert audio_manager._stt_device_with_room("cuda", "auto", "large-v3") == "cpu"

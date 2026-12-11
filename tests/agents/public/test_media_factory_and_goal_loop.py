@@ -42,6 +42,16 @@ def _isolate_media_storage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> P
     return out_dir
 
 
+def test_long_video_failure_reaches_local_chat_even_when_stage_updates_are_disabled(monkeypatch):
+    delivered = []
+    monkeypatch.setattr(media_agent, "_post_reply_target_message", lambda **kwargs: delivered.append(kwargs))
+    config = goal_loop.MediaGoalConfig(project_id=17, canonical_user_id="synthetic-admin", canonical_session_id="admin-chat-synthetic", notify_on_stage=False)
+    goal_loop._notify_media_goal_progress(config, message="Synthetic render failure", status="failed")
+    assert delivered[0]["message"] == "Synthetic render failure"
+    assert delivered[0]["metadata"]["canonical_user_id"] == "synthetic-admin"
+    assert delivered[0]["metadata"]["ai_agent_session_id"] == "admin-chat-synthetic"
+
+
 # ── 1. Hardware Memory Profile & Cross-Platform Accelerator Tests ───────────
 
 
@@ -325,7 +335,8 @@ def test_multimodal_attachments_flow_into_media_agent_tools(monkeypatch: pytest.
     updated = media_agent.update_media_settings(video_duration_seconds=8.0, memory_profile="3.5")
     assert updated["status"] == "success"
     assert updated["settings"]["memory_profile"] == "3.5"
-    assert updated["settings"]["video_length"] >= 180
+    settings = updated["settings"]
+    assert (settings["video_length"] - 1) / settings["video_fps"] == pytest.approx(8.0, abs=1 / settings["video_fps"])
 
 
 def test_root_agent_media_factory_specialist_classifier():

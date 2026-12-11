@@ -125,7 +125,7 @@ def test_admin_totp_generate_pairing_secret_persists(monkeypatch):
 
 def test_legacy_totp_payload_has_no_external_qr_fallback(monkeypatch):
     monkeypatch.setattr(server, "_build_local_qr_data_url", lambda _: None)
-    payload = server._totp_payload(secret="JBSWY3DPEHPK3PXP", target="pairing")
+    payload = server._totp_payload(secret="JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", target="pairing")
     assert payload["qr_data_url"] is None
     assert "qr_url" not in payload
     assert payload["otpauth"].startswith("otpauth://totp/")
@@ -1326,3 +1326,11 @@ def test_admin_totp_controls_are_available_from_modern_security_screen(monkeypat
         assert "Admin Login 2FA Secret" not in js
     finally:
         _restore_state(original_state)
+
+
+def test_a_too_short_setup_key_says_so():
+    import pytest as _pytest
+    with _pytest.raises(ValueError, match="too short"):
+        server._preview_totp_payload(value="JBSWY3DPEHPK3PXP", target="pairing")
+    with _pytest.raises(ValueError, match="Invalid TOTP secret"):
+        server._preview_totp_payload(value="not base32 at all!", target="pairing")

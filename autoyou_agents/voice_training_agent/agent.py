@@ -227,7 +227,7 @@ def check_voice_clone_engine() -> dict:
     except Exception as e:
         return {"status": "error", "message": f"Failed to check the voice-clone runtime. {internal_error_message(e)}"}
 
-def start_voice_training(reference_clip_ids: str = "") -> dict:
+def start_voice_training(reference_clip_ids: str = "", tool_context: Optional[Any] = None) -> dict:
     """Build the owner's cloned voice in the background (Chatterbox zero-shot cloning).
 
     Requires recorded consent. AutoYou picks the clearest clips automatically
@@ -244,6 +244,9 @@ def start_voice_training(reference_clip_ids: str = "") -> dict:
         }
     success = train_model.start_training_async(reference_clip_ids=reference_clip_ids or None)
     if success:
+        if tool_context is not None:
+            from autoyou_agents.shared_tools.outbox import watch_background_operation
+            watch_background_operation(train_model.get_status, tool_context=tool_context, label="Voice build", source="voice_training_result")
         return {"status": "success", "message": "Building your cloned voice in the background."}
     else:
         return {"status": "error", "message": "A cloned voice build is already in progress."}

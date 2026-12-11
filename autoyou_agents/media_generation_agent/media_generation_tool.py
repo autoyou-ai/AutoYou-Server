@@ -14,13 +14,14 @@ import os
 import sys
 import re
 import json
+import math
 import sqlite3
 import subprocess
 import shutil
 import threading
 import platform
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any, Tuple
@@ -90,7 +91,8 @@ def redact_local_paths_for_display(value: Any) -> Any:
     """Redact absolute local filesystem paths before sending text to remote clients."""
     if not isinstance(value, str):
         return value
-    text = _WINDOWS_ABSOLUTE_PATH_RE.sub(_LOCAL_PATH_PLACEHOLDER, value)
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", value)
+    text = _WINDOWS_ABSOLUTE_PATH_RE.sub(_LOCAL_PATH_PLACEHOLDER, text)
     text = _POSIX_PRIVATE_PATH_RE.sub(_LOCAL_PATH_PLACEHOLDER, text)
     return text
 
@@ -148,6 +150,13 @@ def init_db() -> None:
                 error_message TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS media_notifications (
+                item_id INTEGER PRIMARY KEY,
+                target TEXT NOT NULL,
+                sent INTEGER NOT NULL DEFAULT 0
+            )
+        """)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(media_history)")}
         for name, kind in (
             ("progress_message", "TEXT"), ("updated_at", "TEXT"),
@@ -162,6 +171,33 @@ def init_db() -> None:
 
 # Initialize immediately when this module is loaded
 init_db()
+
+
+def save_media_notification_target(item_id: int, target: Dict[str, Any]) -> None:
+    """Keep background delivery intent in the same protected history store."""
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute("INSERT OR REPLACE INTO media_notifications(item_id,target,sent) VALUES (?,?,0)", (item_id, json.dumps(target)))
+        conn.commit()
+
+
+def media_notification_sent(item_id: int, *, mark: bool = False) -> bool:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        if mark:
+            conn.execute("UPDATE media_notifications SET sent=1 WHERE item_id=?", (item_id,))
+            conn.commit()
+        row = conn.execute("SELECT sent FROM media_notifications WHERE item_id=?", (item_id,)).fetchone()
+    return bool(row and row[0])
+
+
+def pending_media_notifications() -> List[Dict[str, Any]]:
+    reconcile_generation_history()
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT h.*, n.target FROM media_history h JOIN media_notifications n ON n.item_id=h.id "
+            "WHERE n.sent=0 AND h.status IN ('completed','failed') ORDER BY h.id LIMIT 50"
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 MANAGED_WAN2GP_ROOT = MEDIA_DATA_DIR / "wan2gp"
 MANAGED_WAN2GP_APP_DIR = MANAGED_WAN2GP_ROOT / "app"
@@ -291,15 +327,21 @@ def _platform_default_wan2gp_paths() -> Dict[str, str]:
 def _default_wan2gp_config() -> Dict[str, Any]:
     """Default settings for the standard Pinokio installation on this OS."""
     apple_silicon = platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}
+    from shared.torch_wheel_selection import detect_gpus_cached
+    hardware = detect_gpus_cached()
+    has_accelerator = bool(hardware.of("nvidia") or any(adapter.arch for adapter in hardware.of("amd")))
     return {
         **_platform_default_wan2gp_paths(),
-        "engine": "draw_things" if apple_silicon else "wan2gp",
+        "engine": "draw_things" if apple_silicon else "wan2gp" if has_accelerator and platform.system() != "Darwin" else "sdcpp",
         "memory_profile": "auto",
+        "allow_model_downloads": False,
+        "generation_timeout_seconds": 0,
+        "queue_timeout_seconds": 0,
         "draw_things_cli": "",
         "draw_things_models_dir": "",
-        "draw_things_video_model": "",
+        "draw_things_video_model": "wan_v2.1_1.3b_480p_q8p.ckpt",
         "draw_things_image_model": "flux_2_klein_4b_q6p.ckpt",
-        "draw_things_resolution": "768x512",
+        "draw_things_resolution": "512x320",
         "draw_things_image_resolution": "768x512",
         "comfyui_url": "http://127.0.0.1:8188",
         "comfyui_dir": "",
@@ -316,16 +358,18 @@ def _default_wan2gp_config() -> Dict[str, Any]:
         "sdcpp_models_dir": "",
         "sdcpp_image_model": "",
         "sdcpp_video_model": "",
+        "sdcpp_video_vae": "",
+        "sdcpp_video_text_encoder": "",
         "model_type": "ltx2_distilled_gguf_q4_k_m",
         "resolution": "416x240",
-        "num_inference_steps": 8,
+        "num_inference_steps": 24 if apple_silicon else 8,
         "video_length": 49,
-        "video_fps": 24,
+        "video_fps": 16 if apple_silicon else 24,
         "sliding_window_size": 121,
         "sliding_window_overlap": 17,
         "image_model_type": "flux_schnell",
         "image_edit_model_type": "flux_dev_kontext",
-        "image_resolution": "1280x720",
+        "image_resolution": "1280x720" if has_accelerator else "512x512",
         "image_num_inference_steps": 10,
         "seed": -1,
         "settings_version": 2.52,
@@ -346,6 +390,7 @@ def discover_draw_things_cli(configured_path: Optional[str] = None) -> Optional[
         shutil.which("draw-things-cli") or "",
         "/opt/homebrew/bin/draw-things-cli",
         "/usr/local/bin/draw-things-cli",
+        str(MEDIA_DATA_DIR / "draw_things" / "bin" / "draw-things-cli"),
     ]
     for candidate in candidates:
         path = Path(candidate).expanduser() if candidate else None
@@ -380,17 +425,27 @@ def draw_things_environment_status(config: Optional[Dict[str, Any]] = None) -> D
     supported = system == "Darwin" and machine in {"arm64", "aarch64"}
     cli_path = discover_draw_things_cli(str(config.get("draw_things_cli") or ""))
     models_dir = Path(str(config.get("draw_things_models_dir") or "").strip()).expanduser() if config.get("draw_things_models_dir") else _draw_things_default_models_dir()
+    image_model = str(config.get("draw_things_image_model") or "").strip()
+    model_found = bool(image_model and (models_dir / image_model).is_file())
+    video_model = str(config.get("draw_things_video_model") or "").strip()
+    video_model_found = bool(video_model and (models_dir / video_model).is_file())
+    runtime_ready = supported and bool(cli_path)
     return {
         "supported": supported,
         "cli_found": bool(cli_path),
         "cli": cli_path or str(config.get("draw_things_cli") or ""),
         "models_dir": str(models_dir),
         "models_dir_exists": models_dir.is_dir(),
-        "ready": supported and bool(cli_path),
+        "model_found": model_found,
+        "image_ready": runtime_ready and model_found,
+        "video_ready": runtime_ready and video_model_found,
+        "ready": runtime_ready and (model_found or video_model_found),
         "guidance": (
             "Draw Things CLI uses local Apple GPU inference. Install its CLI and select a downloaded model."
             if supported and not cli_path else
-            "Draw Things CLI is ready; generation is forced local and model downloads are disabled."
+            "Draw Things CLI is installed; approve model downloads with Install in Hardware & Engines."
+            if supported and not (model_found or video_model_found) else
+            "Draw Things CLI is installed. Image and video availability depend on their configured model downloads."
             if supported else
             "Draw Things local GPU inference requires Apple Silicon macOS."
         ),
@@ -503,6 +558,10 @@ def _machine_profile() -> Dict[str, Any]:
     machine = _platform.machine().lower()
     has_nvidia = bool(shutil.which("nvidia-smi"))
     amd_targets = []
+    from shared.torch_wheel_selection import detect_gpus_cached
+    hardware = detect_gpus_cached()
+    has_nvidia = has_nvidia or bool(hardware.of("nvidia"))
+    amd_targets.extend(adapter.arch for adapter in hardware.of("amd") if adapter.arch)
     clinfo = shutil.which("clinfo")
     if clinfo:
         try:
@@ -676,7 +735,7 @@ def _run_install_step(step: str, command: List[str], cwd: Optional[Path] = None)
     _install_log(f"{step}: {' '.join(command)}")
     completed = run_owned_media_process(
         command, cwd=cwd or PROJECT_ROOT,
-        env=_external_python_subprocess_env(), timeout=7200,
+        env=_external_python_subprocess_env(), timeout=0,
         on_output=lambda stream, text: _install_log(text.rstrip()),
     )
     if completed.stdout:
@@ -880,7 +939,7 @@ def _generation_slot(item_id: Optional[int], timeout: float):
         if handle.seek(0, os.SEEK_END) == 0:
             handle.write(b"\0")
             handle.flush()
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + timeout if timeout > 0 else None
         acquired = False
         try:
             while not acquired:
@@ -894,7 +953,7 @@ def _generation_slot(item_id: Optional[int], timeout: float):
                         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     acquired = True
                 except (BlockingIOError, OSError):
-                    if time.monotonic() >= deadline:
+                    if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError("Generation queue wait timed out. The local engine is busy.")
                     time.sleep(0.1)
             yield
@@ -1061,6 +1120,7 @@ def delete_history_item(item_id: int) -> bool:
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute("DELETE FROM media_history WHERE id = ?", (item_id,))
+        conn.execute("DELETE FROM media_notifications WHERE item_id = ?", (item_id,))
         conn.commit()
         from shared.content_library import forget_content
         forget_content("media_generation_agent", str(item_id))
@@ -1344,10 +1404,12 @@ def _draw_things_generation_command(
     frames: Optional[int],
     seed: int,
     models_dir: Optional[str] = None,
+    download_missing: bool = False,
 ) -> List[str]:
     width, height = _draw_things_dimensions(resolution)
     command = [
-        cli, "generate", "--local", "--offline", "--no-download-missing",
+        cli, "generate", "--local",
+        *(["--download-missing"] if download_missing else ["--offline", "--no-download-missing"]),
         "--model", model, "--prompt", prompt, "--output", str(output_path),
         "--steps", str(steps), "--width", str(width), "--height", str(height),
     ]
@@ -1766,9 +1828,9 @@ def generate_media_sync(
     """Run one bounded generation across any supported engine and finish its history state."""
     try:
         wan = get_wan2gp_config()
-        queue_timeout = float(wan.get("queue_timeout_seconds", 3600))
-        if not 0 < queue_timeout <= 86400:
-            raise ValueError("Queue timeout must be between 0 and 86400 seconds.")
+        queue_timeout = float(wan.get("queue_timeout_seconds", 0))
+        if not math.isfinite(queue_timeout) or queue_timeout < 0:
+            raise ValueError("Queue timeout must be nonnegative; 0 waits until the engine is available.")
         with _generation_slot(history_item_id, queue_timeout):
             if history_item_id:
                 update_history_status(history_item_id, "generating", progress_message="Checking the local generation engine.")
@@ -1784,9 +1846,10 @@ def generate_media_sync(
                         return raw_p
                     return str(_materialize_media_path(media_stack, p))
 
-                return _generate_media_sync_unlocked(
-                    prompt, media_type, model_type, resolution, steps, frames, seed,
-                    history_item_id, optimized_prompt,
+                call_kwargs = dict(
+                    prompt=prompt, media_type=media_type, model_type=model_type,
+                    resolution=resolution, steps=steps, frames=frames, seed=seed,
+                    history_item_id=history_item_id, optimized_prompt=optimized_prompt,
                     duration_seconds=duration_seconds,
                     fps=fps,
                     negative_prompt=negative_prompt,
@@ -1803,6 +1866,22 @@ def generate_media_sync(
                     llm_model_override=llm_model_override,
                     context_notes=context_notes,
                 )
+                result = _generate_media_sync_unlocked(**call_kwargs)
+                # Inference is safe to retry; explicit model/engine choices and
+                # multimodal edit semantics must not be silently substituted.
+                can_fallback = not any((engine_override, model_type, reference_image_path, end_image_path, input_video_path, input_audio_path, edit_mode))
+                if result.get("status") != "success" and can_fallback:
+                    from .engines import ready_fallback_engines
+                    attempts = [{"engine": wan.get("engine"), "message": result.get("message")}]
+                    for fallback in ready_fallback_engines(wan, _normalize_media_type(media_type), str(wan.get("engine") or "wan2gp")):
+                        if history_item_id:
+                            update_history_status(history_item_id, "generating", progress_message=f"Retrying with the installed {fallback} engine.")
+                        result = _generate_media_sync_unlocked(**{**call_kwargs, "engine_override": fallback})
+                        attempts.append({"engine": fallback, "message": result.get("message")})
+                        if result.get("status") == "success":
+                            break
+                    result["recovery_attempts"] = attempts
+                return result
     except Exception as exc:
         message = f"Media generation failed: {exc}"
         if history_item_id:
@@ -1939,6 +2018,17 @@ def _generate_media_sync_unlocked(
             update_history_status(history_item_id, "failed", err_msg)
         return {"status": "error", "message": err_msg}
 
+    if engine == "draw_things" and draw_status.get("model_found") is not None and not wan.get("allow_model_downloads"):
+        check_command = [draw_things_cli, "models", "ensure", "--offline", "--model", final_model_type]
+        if draw_things_models_dir:
+            check_command += ["--models-dir", draw_things_models_dir]
+        check = run_owned_media_process(check_command, cwd=MEDIA_DATA_DIR, env=_external_python_subprocess_env(), timeout=30)
+        if check.returncode != 0:
+            message = "The selected Draw Things model or its dependencies are missing. Use Install in Hardware & Engines to approve their download, then retry this job."
+            if history_item_id:
+                update_history_status(history_item_id, "failed", message)
+            return {"status": "error", "message": message, "install_required": True, "engine": engine}
+
     if history_item_id:
         update_history_status(history_item_id, "generating", progress_message="Preparing the visual prompt.")
     if optimized_prompt:
@@ -2021,7 +2111,7 @@ def _generate_media_sync_unlocked(
         work_dir.mkdir(parents=True, exist_ok=True)
         out_dir = work_dir / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
-        generation_timeout = float(wan.get("generation_timeout_seconds", 3600 if media_type == "image" else 7200))
+        generation_timeout = float(wan.get("generation_timeout_seconds", 0))
         try:
             def _progress_cb(msg: str) -> None:
                 if history_item_id:
@@ -2216,6 +2306,7 @@ def _generate_media_sync_unlocked(
                     final_frames,
                     final_seed,
                     draw_things_models_dir,
+                    download_missing=bool(wan.get("allow_model_downloads")),
                 )
                 attempt_settings_recorded["resolution"] = f"{width}x{height}"
             else:
@@ -2233,9 +2324,9 @@ def _generate_media_sync_unlocked(
                 attempt_config = dict(wan, _low_memory_retry=attempt_index > 0)
                 command = wan_generation_command(python, settings_path, output_dir, runtime, attempt_config)
 
-            generation_timeout = float(wan.get("generation_timeout_seconds", 3600 if media_type == "image" else 7200))
-            if not 0 < generation_timeout <= 86400:
-                raise ValueError("Generation timeout must be between 0 and 86400 seconds.")
+            generation_timeout = float(wan.get("generation_timeout_seconds", 0))
+            if not math.isfinite(generation_timeout) or generation_timeout < 0:
+                raise ValueError("Generation timeout must be nonnegative; 0 allows long-running generation.")
             last_progress_at = 0.0
 
             def record_progress(stream: str, text: str) -> None:
@@ -2247,10 +2338,15 @@ def _generate_media_sync_unlocked(
                         update_history_status(history_item_id, "generating", progress_message=lines[-1][-240:])
                         last_progress_at = now
 
+            def record_heartbeat(elapsed: float) -> None:
+                if history_item_id and time.monotonic() - last_progress_at >= 30:
+                    update_history_status(history_item_id, "generating", progress_message=f"The local engine worker is still running ({int(elapsed)} seconds); waiting for its next progress update.")
+
             completed = run_owned_media_process(
                 command, cwd=work_dir if engine == "draw_things" else app_dir,
                 env=_external_python_subprocess_env(), timeout=generation_timeout,
                 work_dir=work_dir, on_output=record_progress,
+                on_heartbeat=record_heartbeat,
                 on_started=(lambda pid: update_history_status(
                     history_item_id, "generating", worker_pid=pid,
                     progress_message="Loading the model and generating media.",

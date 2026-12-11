@@ -56,6 +56,7 @@ from shared.session_execution import (
     normalize_session_control_state,
     prepare_session_control_for_turn,
 )
+from shared.conversation_writes import serialize_conversation_turn
 from shared.adk_state import (
     AUTOYOU_CONVERSATION_SESSION_STATE_KEY,
     AUTOYOU_CONVERSATION_SESSION_USER_STATE_KEY,
@@ -3566,6 +3567,7 @@ class APIStatus(BaseModel):
     uptime_seconds: int = Field(0, description="Service uptime in seconds")
     timestamp: datetime = Field(default_factory=datetime.now, description="Status timestamp")
 
+@serialize_conversation_turn
 async def process_chat_message(
     request: ChatRequest, 
     ai_agent_url: str = None,

@@ -421,7 +421,8 @@
         modelJobs: null,
         speechJobs: null,
         pairingModal: null,
-        telegramSenders: null
+        telegramSenders: null,
+        chatFollowUps: null
     };
 
     var liveTimers = {
@@ -4878,6 +4879,74 @@
         }
     }
 
+    var chatFollowUpsLoading = false;
+    async function refreshChatFollowUps() {
+        var chat = state.chat;
+        if (chatFollowUpsLoading || document.hidden || state.screen !== "chat" || chat.view === "training"
+            || chat.loading || !chat.sessionId || chatConversationTurns(chat.userId, chat.sessionId).length || hasActiveTextSelection()) return;
+        var user = chat.userId, session = chat.sessionId;
+        chatFollowUpsLoading = true;
+        try {
+            var response = await requestJson("/api/chat/session?user_id=" + encodeURIComponent(user) + "&session_id=" + encodeURIComponent(session));
+            if (state.screen !== "chat" || chat.userId !== user || chat.sessionId !== session
+                || chatConversationTurns(user, session).length) return;
+            var messages = Array.isArray(response.messages) ? response.messages : [];
+            var files = Array.isArray(response.files) ? response.files : [];
+            if (JSON.stringify(messages) === JSON.stringify(chat.messages) && JSON.stringify(files) === JSON.stringify(chat.files)) return;
+            var previousMessages = chat.messages.map(chatMessageMarkup);
+            var previousFiles = chatFilesPanelMarkup();
+            var previousHeading = chatThreadHeadMarkup(getByPath(state.bootstrap, "admin.server_name", "AutoYou-Server"));
+            chat.messages = messages;
+            chat.files = files;
+            var messageMarkup = messages.map(chatMessageMarkup);
+            var fileMarkup = chatFilesPanelMarkup();
+            var transcript = root.querySelector('[data-role="chat-messages"]');
+            if (transcript) {
+                var scroller = transcript.closest(".ayu-chat-transcript");
+                var atBottom = scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+                var articles = transcript.querySelectorAll("article.ayu-chat-message");
+                var appendOnly = previousMessages.length && articles.length === previousMessages.length
+                    && previousMessages.every(function (markup, index) { return markup === messageMarkup[index]; });
+                if (appendOnly) {
+                    var panel = transcript.querySelector(".ayu-chat-files");
+                    if (previousFiles !== fileMarkup) {
+                        if (panel) panel.outerHTML = fileMarkup;
+                        else if (fileMarkup) transcript.insertAdjacentHTML("afterbegin", fileMarkup);
+                    }
+                    transcript.insertAdjacentHTML("beforeend", messageMarkup.slice(previousMessages.length).join(""));
+                } else {
+                    transcript.innerHTML = fileMarkup + messageMarkup.join("");
+                }
+                if (atBottom) scroller.scrollTop = scroller.scrollHeight;
+            }
+            var heading = root.querySelector(".ayu-chat-thread-head");
+            var headingMarkup = chatThreadHeadMarkup(getByPath(state.bootstrap, "admin.server_name", "AutoYou-Server"));
+            if (heading && !chat.renaming) heading.outerHTML = headingMarkup;
+            // Align only the regions patched above, so a later passive render
+            // does not remount the transcript and stop an existing player.
+            var previousTranscript = previousFiles + previousMessages.join("");
+            if (previousTranscript && renderState.markup && renderState.markup.indexOf(previousTranscript) !== -1) {
+                renderState.markup = renderState.markup.replace(previousTranscript, fileMarkup + messageMarkup.join(""));
+                if (!chat.renaming) renderState.markup = renderState.markup.replace(previousHeading, headingMarkup);
+            } else {
+                renderState.markup = null;
+            }
+        } catch (_) {
+            // A transient poll failure must leave the draft and transcript intact.
+        } finally {
+            chatFollowUpsLoading = false;
+        }
+    }
+
+    function syncChatFollowUpPolling() {
+        if (state.screen !== "chat") {
+            if (liveIntervals.chatFollowUps) window.clearInterval(liveIntervals.chatFollowUps);
+            liveIntervals.chatFollowUps = null;
+        } else if (!liveIntervals.chatFollowUps) {
+            liveIntervals.chatFollowUps = window.setInterval(refreshChatFollowUps, 3000);
+        }
+    }
+
     async function loadChatTrainingLibrary() {
         state.chat.view = "training";
         state.chat.renaming = false;
@@ -9269,7 +9338,7 @@
         ["learning", "Learning", ["education_agent"], /educat|learn|lesson|study|tutor|course/],
         ["web", "Web & publishing", ["internet_agent", "browser_agent", "proxy_agent", "hosting_agent"], /internet|web search|browser|scrap|proxy|hosting|publish/],
         ["ai", "AI models & training", ["model_picker_agent", "hermes_agent", "openclaw_agent", "fine_tuning_agent", "data_collector_agent"], /model|gateway|fine.?tun|dataset|training|llm/],
-        ["development", "Development", ["coding_agent", "pi_agent", "cli_agent", "claude_cli_agent", "codex_desktop_agent", "claude_desktop_agent", "antigravity_agent", "agent_builder_agent", "website_agent", "skills_agent", "build_prompt_agent", "prompts_agent"], /cod(e|ing)|cli|terminal|builder|scaffold|skill|prompt|developer|repo/],
+        ["development", "Development", ["coding_agent", "pi_agent", "cli_agent", "claude_cli_agent", "codex_desktop_agent", "claude_desktop_agent", "antigravity_agent", "agent_builder_agent", "app_builder_agent", "website_agent", "skills_agent", "build_prompt_agent", "prompts_agent"], /cod(e|ing)|cli|terminal|builder|scaffold|skill|prompt|developer|repo/],
         ["system", "System & security", ["admin_agent", "win_security_agent", "mac_security_agent"], /admin|security|firewall|server/],
         ["support", "Support & credits", ["donation_agent", "earnings_agent", "ads_watching_agent"], /donat|earning|credit|payout|advert/]
     ];
@@ -11881,6 +11950,7 @@
         syncBootSweepUi();
         syncCropper();
         syncTelegramSenderPolling();
+        syncChatFollowUpPolling();
         syncAdminProfileImage();
         if (state.screen === "guides") {
             ensureBootSweepScores(false).catch(function () {});
@@ -14367,6 +14437,7 @@
     document.addEventListener("visibilitychange", function () {
         if (document.hidden) return;
         if (state.screen === "interact") refreshInteract();
+        if (liveIntervals.chatFollowUps) refreshChatFollowUps();
         if (liveIntervals.modelJobs) refreshModelDownloads(true).catch(function () {});
         if (liveIntervals.speechJobs) refreshSpeechDownloads(true).catch(function () {});
         if (liveIntervals.telegramSenders && shouldPollTelegramSenders()) refreshTelegramSenders(false).catch(function () {});

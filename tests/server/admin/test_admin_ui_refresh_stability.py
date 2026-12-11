@@ -63,7 +63,7 @@ class _Stub:
         assert EXPOSE_MARKER in self.script, "The bundle no longer ends with boot(); update this test's hook"
         self.script = self.script.replace(
             EXPOSE_MARKER,
-            "    window.__admin = {state, renderApp, agentCategoryOf, AGENT_CATEGORIES};\n" + EXPOSE_MARKER,
+            "    window.__admin = {state, renderApp, agentCategoryOf, AGENT_CATEGORIES, refreshChatFollowUps};\n" + EXPOSE_MARKER,
         )
         self.picture = _jpeg()
         self.frame_requests: list[dict] = []
@@ -86,6 +86,8 @@ class _Stub:
             return route.fulfill(status=200, content_type="image/png", body=b"")
         if path == "/api/admin/bootstrap":
             return route.fulfill(status=200, content_type="application/json", body=self.bootstrap)
+        if path == "/api/chat/session":
+            return route.fulfill(json=getattr(self, "chat_response", {}))
         if path == "/api/screen-listen":
             if route.request.method == "POST":
                 body = route.request.post_data_json
@@ -171,6 +173,37 @@ def test_background_refresh_keeps_scroll_focus_and_selection(monkeypatch):
             page.evaluate("getSelection().removeAllRanges()")
             page.wait_for_function("window.__marker !== document.querySelector('.ayu-shell')")
             assert "Synthetic Again" in page.inner_text(".ayu-contextbar")
+        finally:
+            browser.close()
+    assert not failures, failures
+
+
+def test_chat_follow_up_preserves_the_player_composer_and_draft(monkeypatch):
+    stub = _Stub(_bootstrap_json(monkeypatch))
+    ready = {"role": "assistant", "content": "Synthetic video ready", "attachments": [{"kind": "video", "url": "/api/chat/media/synthetic-video", "available": True, "filename": "synthetic.mp4"}]}
+    stub.chat_response = {"messages": [ready, {"role": "assistant", "content": "Synthetic background failure"}], "files": []}
+    failures = []
+    with sync_api.sync_playwright() as playwright:
+        browser = _launch(playwright)
+        try:
+            page = _open(browser, stub, failures)
+            page.evaluate("""ready => {
+                const app = window.__admin;
+                app.state.screen = 'chat';
+                Object.assign(app.state.chat, {loaded: true, loading: false, userId: 'synthetic-admin', sessionId: 'synthetic-chat', messages: [ready], files: [], selected: {user_id: 'synthetic-admin', session_id: 'synthetic-chat', title: 'Synthetic chat'}});
+                app.renderApp();
+                window.__player = document.querySelector('.ayu-chat-video');
+                window.__composer = document.querySelector('[data-role="chat-input"]');
+                window.__composer.value = 'Synthetic unsent draft';
+                window.__composer.focus();
+            }""", ready)
+            page.evaluate("window.__admin.refreshChatFollowUps()")
+            assert "Synthetic background failure" in page.inner_text('[data-role="chat-messages"]')
+            assert page.evaluate("window.__player === document.querySelector('.ayu-chat-video')")
+            assert page.evaluate("window.__composer === document.activeElement")
+            assert page.input_value('[data-role="chat-input"]') == "Synthetic unsent draft"
+            page.evaluate("window.__composer.blur(); window.__admin.renderApp({passive: true});")
+            assert page.evaluate("window.__player === document.querySelector('.ayu-chat-video')")
         finally:
             browser.close()
     assert not failures, failures

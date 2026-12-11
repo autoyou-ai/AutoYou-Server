@@ -47,6 +47,20 @@ __debug_provenance_g__ = "AUTOYOU-PROVENANCE-G-annual-724f90e23ef0d72712883c98"
 
 LOGGER = logging.getLogger(__name__)
 
+
+def _watch_training_result(result: dict, tool_context: Any, *, goal: bool = False) -> dict:
+    if tool_context is not None and result.get("status") == "started":
+        from autoyou_agents.shared_tools.outbox import watch_background_operation
+
+        operation_id = result.get("goal_run_id") if goal else (result.get("job") or {}).get("id")
+        if operation_id:
+            def read_status():
+                status = _get_training_goal_status(operation_id) if goal else _get_training_job(operation_id)
+                return status.get("run" if goal else "job") or status
+
+            watch_background_operation(read_status, tool_context=tool_context, label="Fine-tuning goal" if goal else "Fine-tuning job", source="fine_tuning_result")
+    return result
+
 _START_TERMS_RE = re.compile(r"\b(start|run|launch|kick off|begin)\b.*\b(fine[- ]?tun|train|training)\b", re.IGNORECASE)
 _STATUS_TERMS_RE = re.compile(r"\b(status|progress|eta|log|done|complete|failed|running)\b.*\b(fine[- ]?tun|train|training|model)\b", re.IGNORECASE)
 _HALT_TERMS_RE = re.compile(r"\b(cancel|halt|stop|abort)\b.*\b(fine[- ]?tun|train|training|job)\b", re.IGNORECASE)
@@ -127,6 +141,7 @@ def start_fine_tuning_job(
     vision_max_pixels: Optional[int] = None,
     prepare_only: Optional[bool] = None,
     allow_cpu_training: Optional[bool] = None,
+    tool_context: Optional[Any] = None,
 ) -> dict:
     """Start a local persona fine-tuning job in the background.
 
@@ -157,7 +172,7 @@ def start_fine_tuning_job(
         config["prepare_only"] = bool(prepare_only)
     if allow_cpu_training is not None:
         config["allow_cpu_training"] = bool(allow_cpu_training)
-    return _start_training_job(dataset_id=dataset_id, model_name=model_name, title=title, config=config)
+    return _watch_training_result(_start_training_job(dataset_id=dataset_id, model_name=model_name, title=title, config=config), tool_context)
 
 
 def cancel_fine_tuning_job(job_id: str) -> dict:
@@ -196,6 +211,7 @@ def start_training_goal(
     max_hours: Optional[float] = None,
     install: bool = False,
     require_permissive_license: bool = False,
+    tool_context: Optional[Any] = None,
 ) -> dict:
     """Run a goal-driven training job: plan from the hardware, train, verify, repair, optionally install.
 
@@ -214,7 +230,7 @@ def start_training_goal(
         install: Install into Ollama after a verified run.
         require_permissive_license: Refuse a base model whose licence forbids redistribution.
     """
-    return _start_training_goal(
+    result = _start_training_goal(
         dataset_id,
         model_name=model_name,
         training_model_id=training_model_id,
@@ -224,6 +240,7 @@ def start_training_goal(
         install=bool(install),
         require_permissive_license=bool(require_permissive_license),
     )
+    return _watch_training_result(result, tool_context, goal=True)
 
 
 def get_training_goal(goal_run_id: str) -> dict:
@@ -241,9 +258,9 @@ def pause_training_goal(goal_run_id: str) -> dict:
     return _pause_training_goal(goal_run_id)
 
 
-def resume_training_goal(goal_run_id: str) -> dict:
+def resume_training_goal(goal_run_id: str, tool_context: Optional[Any] = None) -> dict:
     """Continue a paused, interrupted or failed goal from its first incomplete stage."""
-    return _resume_training_goal(goal_run_id)
+    return _watch_training_result(_resume_training_goal(goal_run_id), tool_context, goal=True)
 
 
 def cancel_training_goal(goal_run_id: str) -> dict:

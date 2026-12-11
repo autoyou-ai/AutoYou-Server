@@ -121,6 +121,29 @@ class Store:
         resolved = Path(path).resolve()
         return any(resolved.is_relative_to(root) for root in self.media_roots())
 
+    def release_files(self, item: dict) -> int:
+        """After a delete, remove what this library made for the item: an upload it stored,
+        its artwork and its browser versions. Media in the person's own folders stays."""
+        import shutil
+        removed = 0
+        path = item.get("file_path")
+        if path and self.owns_media(Path(path)):
+            with self.connect() as db:
+                shared = db.execute("SELECT 1 FROM items WHERE file_path=? AND status!='deleted' AND id!=? LIMIT 1",
+                                    (path, item["id"])).fetchone()
+            if not shared:
+                from shared.content_storage import release
+                removed += release(path)
+        artwork = self.artwork_dir / (item["id"] + ".jpg")
+        if artwork.is_file() and not artwork.is_symlink():
+            artwork.unlink()
+            removed += 1
+        renditions = self.root / "renditions" / item["id"]
+        if renditions.is_dir() and not renditions.is_symlink():
+            shutil.rmtree(renditions)
+            removed += 1
+        return removed
+
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=30)

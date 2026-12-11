@@ -1842,7 +1842,7 @@ def _notify_media_goal_progress(
     status: str,
     final_result: Optional[dict[str, Any]] = None,
 ) -> None:
-    if not config.reply_target:
+    if not config.reply_target and not (config.canonical_user_id and config.canonical_session_id):
         return
     try:
         from autoyou_agents.media_generation_agent import agent as media_agent
@@ -1859,7 +1859,7 @@ def _notify_media_goal_progress(
                 reply_target=config.reply_target,
             )
             return
-        if not config.notify_on_stage:
+        if not config.notify_on_stage and status not in {"failed", "error", "cancelled", "completed"}:
             return
         metadata = media_agent._build_delivery_metadata(
             media_type="video",

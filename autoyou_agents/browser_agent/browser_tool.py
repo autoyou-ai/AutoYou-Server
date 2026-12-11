@@ -732,11 +732,16 @@ def build_langchain_browser_tool(
     if AutoBrowserTool is None:
         logger.warning("auto-browser-langchain not available: %s", _LANGCHAIN_IMPORT_ERROR)
         return None
-    return AutoBrowserTool(
-        base_url=base_url or get_base_url(),
-        bearer_token=bearer_token if bearer_token is not None else get_bearer_token(),
-        timeout=timeout if timeout is not None else get_timeout(),
-    )
+    try:
+        return AutoBrowserTool(
+            base_url=base_url or get_base_url(),
+            bearer_token=bearer_token if bearer_token is not None else get_bearer_token(),
+            timeout=timeout if timeout is not None else get_timeout(),
+        )
+    except ImportError as exc:
+        # The package is installed without its LangChain extra (langchain-core).
+        logger.warning("auto-browser-langchain needs its LangChain extra: %s", exc)
+        return None
 
 
 def build_langchain_browser_node(
@@ -749,11 +754,16 @@ def build_langchain_browser_node(
     if AutoBrowserNode is None:
         logger.warning("auto-browser-langchain not available: %s", _LANGCHAIN_IMPORT_ERROR)
         return None
-    return AutoBrowserNode(
-        base_url=base_url or get_base_url(),
-        bearer_token=bearer_token if bearer_token is not None else get_bearer_token(),
-        timeout=timeout if timeout is not None else get_timeout(),
-    )
+    try:
+        return AutoBrowserNode(
+            base_url=base_url or get_base_url(),
+            bearer_token=bearer_token if bearer_token is not None else get_bearer_token(),
+            timeout=timeout if timeout is not None else get_timeout(),
+        )
+    except ImportError as exc:
+        # The package is installed without its LangChain extra (langchain-core).
+        logger.warning("auto-browser-langchain needs its LangChain extra: %s", exc)
+        return None
 
 
 def get_mcp_bridge_command() -> Dict[str, Any]:

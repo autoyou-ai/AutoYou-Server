@@ -8,31 +8,31 @@
 
 :root {
   color-scheme: dark;
-  --bg: #0b1220;
-  --surface: #121b2e;
-  --surface-2: #19243c;
-  --surface-3: #213050;
+  --bg: var(--ay-d-bg, #09111a);
+  --surface: var(--ay-d-surface, #101923);
+  --surface-2: var(--ay-d-surface-2, #1a2430);
+  --surface-3: var(--ay-d-surface-3, #243040);
   --line: rgba(148, 163, 184, 0.14);
-  --line-strong: rgba(148, 163, 184, 0.26);
-  --text: #eef2fa;
-  --text-2: #bac4d8;
-  --muted: #8d99b0;
-  --primary: #5b8cff;
-  --primary-strong: #7aa2ff;
-  --primary-soft: rgba(91, 140, 255, 0.16);
-  --primary-text: #93b3ff;
-  --on-primary: #06101f;
-  --success: #3ccb7f;
-  --danger: #ff6b7a;
-  --danger-soft: rgba(255, 107, 122, 0.14);
+  --line-strong: var(--ay-d-line, #394551);
+  --text: var(--ay-d-text, #eaf2fb);
+  --text-2: var(--ay-d-text-2, #c2cedb);
+  --muted: var(--ay-d-muted, #94a3b3);
+  --primary: var(--ay-d-accent, #9bc7ff);
+  --primary-strong: var(--ay-d-accent-strong, #c2dcff);
+  --primary-soft: rgba(155, 199, 255, 0.16);
+  --primary-text: var(--ay-d-accent, #9bc7ff);
+  --on-primary: var(--ay-d-on-accent, #00315e);
+  --success: var(--ay-d-success, #a5d9bc);
+  --danger: var(--ay-d-danger, #ffb4ab);
+  --danger-soft: rgba(255, 180, 171, 0.14);
   --shadow-card: 0 10px 28px rgba(0, 0, 0, 0.26);
   --shadow-pop: 0 20px 50px rgba(0, 0, 0, 0.48);
-  --focus-ring: 0 0 0 3px rgba(91, 140, 255, 0.4);
+  --focus-ring: 0 0 0 3px rgba(155, 199, 255, 0.45);
   --scrim: rgba(3, 7, 15, 0.6);
 
   /* Category accents: a soft tile colour and a strong foreground. */
-  --blue-bg: rgba(91, 140, 255, 0.17);
-  --blue-fg: #93b3ff;
+  --blue-bg: rgba(155, 199, 255, 0.16);
+  --blue-fg: var(--ay-d-accent, #9bc7ff);
   --purple-bg: rgba(151, 117, 250, 0.19);
   --purple-fg: #bca6ff;
   --green-bg: rgba(60, 203, 127, 0.16);
@@ -52,34 +52,35 @@
     "Helvetica Neue", Arial, sans-serif;
   --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable Display", "Segoe UI",
     Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --on-danger: var(--ay-d-on-danger, #690005);
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f4f6fb;
-  --surface: #ffffff;
-  --surface-2: #eef2f9;
-  --surface-3: #e3e9f4;
+  --bg: var(--ay-l-bg, #f4f7fb);
+  --surface: var(--ay-l-surface, #ffffff);
+  --surface-2: var(--ay-l-surface-2, #eef2f7);
+  --surface-3: var(--ay-l-surface-3, #e6edf5);
   --line: #e4e8f1;
-  --line-strong: #d2d9e7;
-  --text: #0e1a36;
-  --text-2: #46536f;
-  --muted: #5f6a83;
-  --primary: #2f6bf2;
-  --primary-strong: #1f57d6;
-  --primary-soft: #e8f0ff;
-  --primary-text: #2257d6;
-  --on-primary: #ffffff;
-  --success: #157a44;
-  --danger: #c62f3c;
+  --line-strong: var(--ay-l-line, #c2cbd5);
+  --text: var(--ay-l-text, #131c24);
+  --text-2: var(--ay-l-text-2, #3f4b58);
+  --muted: var(--ay-l-muted, #5a6877);
+  --primary: var(--ay-l-accent, #0d67d8);
+  --primary-strong: var(--ay-l-accent-strong, #0a52ad);
+  --primary-soft: var(--ay-l-accent-soft, #d9e7ff);
+  --primary-text: var(--ay-l-accent-strong, #0a52ad);
+  --on-primary: var(--ay-l-on-accent, #ffffff);
+  --success: var(--ay-l-success, #24704f);
+  --danger: var(--ay-l-danger, #ba1a1a);
   --danger-soft: #fdecee;
   --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.04), 0 6px 18px rgba(16, 24, 40, 0.05);
   --shadow-pop: 0 16px 40px rgba(16, 24, 40, 0.16);
-  --focus-ring: 0 0 0 3px rgba(47, 107, 242, 0.25);
+  --focus-ring: 0 0 0 3px rgba(13, 103, 216, 0.28);
   --scrim: rgba(15, 23, 42, 0.36);
 
-  --blue-bg: #eaf1ff;
-  --blue-fg: #2257d6;
+  --blue-bg: var(--ay-l-accent-soft, #d9e7ff);
+  --blue-fg: var(--ay-l-accent-strong, #0a52ad);
   --purple-bg: #f1ecff;
   --purple-fg: #6441d6;
   --green-bg: #e3f6eb;
@@ -92,6 +93,7 @@
   --rose-fg: #b52e50;
   --slate-bg: #eef1f6;
   --slate-fg: #56627c;
+  --on-danger: var(--ay-l-on-danger, #ffffff);
 }
 
 .accent-blue { --accent-bg: var(--blue-bg); --accent-fg: var(--blue-fg); }
@@ -765,7 +767,7 @@ a {
   border: 0;
   border-radius: 50%;
   background: var(--primary);
-  color: #ffffff;
+  color: var(--on-primary);
   box-shadow: 0 12px 26px color-mix(in srgb, var(--primary) 40%, transparent), 0 2px 6px rgba(16, 24, 40, 0.14);
   transition: transform 160ms ease, opacity 160ms ease, box-shadow 160ms ease;
 }
@@ -1493,7 +1495,7 @@ body.modal-open .fab {
 
 .button.danger {
   background: var(--danger);
-  color: #ffffff;
+  color: var(--on-danger, #ffffff);
 }
 
 .button:disabled {

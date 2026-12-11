@@ -156,6 +156,7 @@
                     <option value="qwen_image_edit_plus_20B">Qwen Image Edit Plus 20B</option>
                     <option value="flux_2_klein_4b_q6p.ckpt">FLUX.2 Klein 4B (Draw Things)</option>
                     <option value="ltx_2.3_22b_distilled_q6p.ckpt">LTX 2.3 22B (Draw Things)</option>
+                    <option value="wan_v2.1_1.3b_480p_q8p.ckpt">Wan 2.1 1.3B (Draw Things, lower memory)</option>
                   </select>
                 </div>
               </div>
@@ -593,7 +594,7 @@
             <div class="hw-stat"><span class="hw-stat-label">GPU VRAM</span><strong id="hw-vram-val">—</strong></div>
             <div class="hw-stat"><span class="hw-stat-label">System RAM</span><strong id="hw-ram-val">—</strong></div>
             <div class="hw-stat"><span class="hw-stat-label">Auto Memory Profile</span><strong id="hw-profile-val">—</strong></div>
-            <div class="hw-stat"><span class="hw-stat-label">FFmpeg Stitching</span><strong id="hw-ffmpeg-val">—</strong></div>
+            <div class="hw-stat"><span class="hw-stat-label">FFmpeg Stitching</span><strong id="hw-ffmpeg-val">—</strong><button type="button" id="install-video-tools" class="btn btn-secondary btn-sm hidden">Install video tools</button></div>
           </div>
 
           <p class="field-hint" id="env-platform-line">Checking this computer...</p>
@@ -686,6 +687,26 @@
                   <input type="text" id="settings-sdcpp-models" placeholder="Directory containing .gguf/.safetensors models">
                 </div>
               </div>
+              <div class="form-row">
+                <div class="form-group col">
+                  <label for="settings-sdcpp-image-model">Image Checkpoint</label>
+                  <input type="text" id="settings-sdcpp-image-model" placeholder="Install downloads SD 1.5 when blank">
+                </div>
+                <div class="form-group col">
+                  <label for="settings-sdcpp-video-model">Wan Video Diffusion Model</label>
+                  <input type="text" id="settings-sdcpp-video-model" placeholder="Downloaded Wan checkpoint">
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="form-group col">
+                  <label for="settings-sdcpp-video-vae">Wan Video VAE</label>
+                  <input type="text" id="settings-sdcpp-video-vae" placeholder="Matching Wan VAE file">
+                </div>
+                <div class="form-group col">
+                  <label for="settings-sdcpp-video-encoder">Wan Text Encoder</label>
+                  <input type="text" id="settings-sdcpp-video-encoder" placeholder="UMT5-XXL encoder file">
+                </div>
+              </div>
             </div>
 
             <div id="draw-things-settings" class="hidden">
@@ -706,10 +727,10 @@
                 </div>
                 <div class="form-group col">
                   <label for="settings-draw-things-video-model">Video Model ID</label>
-                  <input type="text" id="settings-draw-things-video-model" placeholder="Downloaded video model ID">
+                  <input type="text" id="settings-draw-things-video-model" placeholder="wan_v2.1_1.3b_480p_q8p.ckpt">
                 </div>
               </div>
-              <p class="field-hint">Model IDs are resolved locally; this integration does not download model weights.</p>
+                <p class="field-hint">Use Install above to approve downloading image and video models with their dependencies (several GB). Generation runs locally.</p>
             </div>
 
             <hr class="form-divider">

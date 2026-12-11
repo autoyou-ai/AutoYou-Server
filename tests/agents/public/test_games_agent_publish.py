@@ -423,3 +423,20 @@ assert.equal(quitCalled, 1);
 """, encoding="utf-8")
     result = subprocess.run([node, str(check_script), str(snake_path)], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_jungle_viper_keeps_one_name_and_easy_touch_controls():
+    import re
+
+    html = (game_studio._FRONTEND_DIR / "snake.html").read_text(encoding="utf-8")
+    # Every world keeps the one name; choosing Savanna or Lagoon no longer renames the game.
+    titles = set(re.findall(r"title: '([^']+)'", html))
+    assert titles == {"JUNGLE VIPER"}
+    assert "setText('#game-title', 'JUNGLE VIPER')" in html
+    # Easier defaults: open borders, a shield every five fruits.
+    assert "walls: 'wrap'" in html
+    assert "const SHIELD_FRUITS = 5;" in html
+    # Touch: drag to steer, hold to sprint, and the arrows step aside on touch screens.
+    assert "const SWIPE_PX = 18, HOLD_MS = 260;" in html
+    assert "function dpadVisible()" in html
+    assert 'id="swipe-hint"' in html and 'id="combo-chip"' in html and 'id="shield-chip"' in html

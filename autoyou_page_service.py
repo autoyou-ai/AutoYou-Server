@@ -664,7 +664,7 @@ class AutoYouPageService:
         return location
 
     @staticmethod
-    def _inject_agent_proxy_shim(html_bytes: bytes, agent_name: str) -> bytes:
+    def _inject_agent_proxy_shim(html_bytes: bytes, agent_name: str, content_security_policy: str = "") -> bytes:
         """Rewrite an HTML response so it works correctly when served through
         the /agent/<agent_name>/ proxy:
 
@@ -745,7 +745,12 @@ class AutoYouPageService:
         )
         from shared.agent_otp_paste import OTP_PASTE_SCRIPT
 
-        shim_bytes = (shim + OTP_PASTE_SCRIPT).encode("utf-8")
+        from shared import agent_web_kit
+
+        kit = ""
+        if b"data-autoyou-kit" not in html_bytes[:16384] and agent_web_kit.wants_kit(html_bytes, content_security_policy):
+            kit = agent_web_kit.injection(prefix)
+        shim_bytes = (shim + OTP_PASTE_SCRIPT + kit).encode("utf-8")
         lower = html_bytes[:4096].lower()
         head_open = lower.find(b"<head>")
         if head_open != -1:
@@ -755,6 +760,18 @@ class AutoYouPageService:
         if head_close != -1:
             return html_bytes[:head_close] + shim_bytes + html_bytes[head_close:]
         return shim_bytes + html_bytes
+
+    @staticmethod
+    def _agent_web_kit_response(request: Request, proxy_path: str) -> Response:
+        from shared import agent_web_kit
+
+        found = agent_web_kit.asset(proxy_path, str(request.headers.get("accept-encoding") or ""))
+        if found is None:
+            return PlainTextResponse("Not found", status_code=404, headers={"Cache-Control": "no-store"})
+        body, headers = found
+        if request.headers.get("if-none-match") == headers.get("ETag"):
+            return Response(status_code=304, headers={key: value for key, value in headers.items() if key in {"ETag", "Cache-Control", "Vary"}})
+        return Response(content=b"" if request.method.upper() == "HEAD" else body, headers=headers)
 
     def _proxy_response_headers(self, headers: Dict[str, str], agent_name: str) -> Dict[str, str]:
         blocked = {
@@ -1033,6 +1050,12 @@ class AutoYouPageService:
         agent_name: str,
         proxy_path: str,
     ) -> Response:
+        from shared import agent_web_kit
+
+        if agent_web_kit.is_asset_request(proxy_path) and request.method.upper() in {"GET", "HEAD"}:
+            # The shared design kit every agent page loads: static, same for every agent.
+            return self._agent_web_kit_response(request, proxy_path)
+
         frontend = self._frontend_registry_map().get(agent_name)
         if not frontend:
             return self._agent_website_fail_closed(
@@ -1129,7 +1152,11 @@ class AutoYouPageService:
 
         content = b"" if request.method.upper() == "HEAD" else upstream.content
         if content and "text/html" in content_type and not is_preview:
-            content = self._inject_agent_proxy_shim(content, agent_name)
+            content = self._inject_agent_proxy_shim(
+                content,
+                agent_name,
+                content_security_policy=str(upstream.headers.get("content-security-policy") or ""),
+            )
 
         response_headers = self._proxy_response_headers(dict(upstream.headers), agent_name)
         if request.method.upper() == "HEAD" and upstream.headers.get("content-length"):

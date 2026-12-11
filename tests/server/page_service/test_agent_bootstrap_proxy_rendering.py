@@ -16,6 +16,7 @@ from autoyou_agents.shared_tools import scheduler_mission_control as mission
 from autoyou_page_service import AutoYouPageService
 from core_server.webrtc_engine import WebRTCManager
 from shared.html_rendering import rewrite_agent_html_attributes
+from shared import agent_web_kit
 
 
 SAVED_TEXT = (
@@ -59,6 +60,13 @@ def read_bootstrap(shell, name):
 def proxied(shell, agent_name):
     shell = AutoYouPageService._inject_agent_proxy_shim(shell.encode(), agent_name)
     return WebRTCManager._inject_agent_proxy_shim(shell, "/agent/" + agent_name).decode()
+
+
+def shared_kit_asset(path, prefix):
+    """Serve the page host's shared assets separately from the agent backend."""
+    if path.startswith(prefix + "/" + agent_web_kit.ASSET_PREFIX):
+        return agent_web_kit.asset(path.removeprefix(prefix + "/"))
+    return None
 
 
 def test_proxy_rewrites_only_real_url_attributes_and_keeps_original_bytes():
@@ -211,6 +219,9 @@ def test_mobile_scheduler_loads_saved_markup_through_both_proxy_hops(engine, kin
             paths.append(path)
             if path == prefix + "/":
                 return route.fulfill(content_type="text/html", body=shell)
+            kit = shared_kit_asset(path, prefix)
+            if kit:
+                return route.fulfill(body=kit[0], headers=kit[1])
             if path.startswith(prefix + "/"):
                 response = client.get(path.removeprefix(prefix))
                 return route.fulfill(status=response.status_code, body=response.content,
@@ -264,6 +275,9 @@ def test_mobile_organizer_can_render_its_authenticator_gate(engine, monkeypatch)
             path = urlsplit(route.request.url).path
             if path == prefix + "/":
                 return route.fulfill(content_type="text/html", body=shell)
+            kit = shared_kit_asset(path, prefix)
+            if kit:
+                return route.fulfill(body=kit[0], headers=kit[1])
             if path.startswith(prefix + "/"):
                 response = client.get(path.removeprefix(prefix))
                 if path.startswith(prefix + "/api/content/assets/"):

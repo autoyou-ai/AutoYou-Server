@@ -160,6 +160,31 @@ and share a sign-in session across agents. The owner chooses which website every
 on, and can switch any agent's page off. See [agent web frontends](../docs/agent-framework/agent-web-frontends.mdx)
 and the [website gateway](../docs/api-reference/website-gateway.mdx).
 
+### Shared design kit
+
+Every agent page reaches the browser through the `/agent/<name>/` proxy (the page service, or the
+phone apps' WebRTC link), which adds the AutoYou Web Kit from [`shared/agent_web_kit/`](../shared/agent_web_kit/):
+
+- **Look.** `--ay-*` design tokens matching the iOS and Android apps, in light and dark, plus focus
+  rings, comfortable touch targets and form accents. The page rules sit in a cascade layer, so
+  anything a website styles itself wins. `--ay-*` follow the device's appearance; a website with
+  its own light/dark switch maps each mode to the fixed palettes `--ay-l-*` (light) and `--ay-d-*`
+  (dark), and the kit's own cards follow the site's `data-theme`. Every pairing in those palettes
+  meets WCAG AA; put text on an accent in `--ay-*-on-accent`, never plain white.
+- **Fit.** `data-ay-host` (`ios-app`, `android-app`, `desktop-app`, `browser`), `data-ay-browser`,
+  `data-ay-size` (`compact`, `medium`, `expanded`), and `--ay-vh` / `--ay-keyboard` from the visual
+  viewport, for layouts that fit any webview or browser.
+- **Connection.** An offline banner, `data-ay-net="slow"` on Data Saver or a poor link, one quiet
+  retry for a read lost in transit, and identical reads in flight at once share one request.
+- **Work in progress.** A request the person started that takes a moment gets a live card (named
+  after the button they pressed, with upload progress), and job status a page polls (`job_id` or
+  `task_id` with `status` / `progress`) becomes a progress card. Pages can also call
+  `AutoYouKit.task(label)`, `AutoYouKit.track(promise, label)` and `AutoYouKit.toast(text)`.
+
+The kit is served from `/agent/<name>/__autoyou/kit-<hash>.css|js` with a one-year immutable cache.
+A real-time page (game play, remote control) keeps the look but no task cards with
+`<meta name="autoyou-kit" content="no-tasks">`; `content="off"` opts out entirely.
+
 <a id="small-local-models"></a>
 
 ## How small local models stay accurate

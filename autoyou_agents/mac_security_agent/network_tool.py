@@ -17,6 +17,7 @@ import ipaddress
 import json
 import shutil
 import sqlite3
+from shared.sqlite_connection import sqlite_connection
 import subprocess
 import sys
 import time
@@ -481,7 +482,7 @@ class SnapshotStore:
     def __init__(self, path: Optional[Path] = None) -> None:
         self.path = Path(path or default_storage_path())
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as connection:
+        with sqlite_connection(self.path) as connection:
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS snapshots (
@@ -505,7 +506,7 @@ class SnapshotStore:
 
     def save(self, snapshot: dict[str, Any]) -> int:
         summary = snapshot.get("summary") if isinstance(snapshot.get("summary"), dict) else {}
-        with sqlite3.connect(self.path) as connection:
+        with sqlite_connection(self.path) as connection:
             cursor = connection.execute(
                 "INSERT INTO snapshots(collected_at, elevated, total_connections, payload) VALUES (?, ?, ?, ?)",
                 (
@@ -519,7 +520,7 @@ class SnapshotStore:
 
     def latest(self, limit: int = 10) -> list[dict[str, Any]]:
         bounded_limit = max(1, min(_int(limit, 10), 100))
-        with sqlite3.connect(self.path) as connection:
+        with sqlite_connection(self.path) as connection:
             rows = connection.execute(
                 "SELECT id, collected_at, elevated, total_connections FROM snapshots ORDER BY id DESC LIMIT ?",
                 (bounded_limit,),
@@ -536,7 +537,7 @@ class SnapshotStore:
 
     def process_history(self, limit: int = 24) -> list[dict[str, Any]]:
         bounded_limit = max(1, min(_int(limit, 24), 100))
-        with sqlite3.connect(self.path) as connection:
+        with sqlite_connection(self.path) as connection:
             rows = connection.execute(
                 "SELECT id, collected_at, payload FROM snapshots ORDER BY id DESC LIMIT ?",
                 (bounded_limit,),
@@ -586,7 +587,7 @@ class SnapshotStore:
         return sorted(history.values(), key=lambda item: (-item["current_total"], item["process_name"].lower()))
 
     def get_ip_enrichment(self, ip: str, max_age_seconds: int = 86400) -> Optional[dict[str, Any]]:
-        with sqlite3.connect(self.path) as connection:
+        with sqlite_connection(self.path) as connection:
             row = connection.execute(
                 "SELECT fetched_at, payload FROM ip_enrichment WHERE ip = ?",
                 (str(ip),),
@@ -600,7 +601,7 @@ class SnapshotStore:
         return payload if isinstance(payload, dict) else None
 
     def save_ip_enrichment(self, ip: str, payload: dict[str, Any]) -> None:
-        with sqlite3.connect(self.path) as connection:
+        with sqlite_connection(self.path) as connection:
             connection.execute(
                 "INSERT OR REPLACE INTO ip_enrichment(ip, fetched_at, payload) VALUES (?, ?, ?)",
                 (str(ip), time.time(), json.dumps(payload, separators=(",", ":"))),

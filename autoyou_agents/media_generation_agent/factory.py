@@ -313,6 +313,13 @@ def sanitize_project_for_api(project: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("error_message", "progress_message"):
         if key in out:
             out[key] = mgt.redact_local_paths_for_display(out[key])
+    context = out.get("embedded_context")
+    if isinstance(context, dict) and isinstance(context.get("archived_media"), dict):
+        # Archived attachments are named, never located, for clients.
+        out["embedded_context"] = {**context, "archived_media": {
+            kind: [f"[project file]/{Path(str(item)).name}" for item in paths if str(item).strip()]
+            for kind, paths in context["archived_media"].items() if isinstance(paths, list)
+        }}
     if isinstance(out.get("scenes"), list):
         safe_scenes = []
         for scene in out["scenes"]:

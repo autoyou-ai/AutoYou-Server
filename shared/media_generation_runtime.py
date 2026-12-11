@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import math
 import os
 import platform
 import queue
@@ -176,8 +177,14 @@ def run_owned_media_process(
     work_dir: Path | None = None,
     on_output: Callable[[str, str], None] | None = None,
     on_started: Callable[[int], None] | None = None,
+    on_heartbeat: Callable[[float], None] | None = None,
+    heartbeat_interval: float = 30,
 ) -> subprocess.CompletedProcess[str]:
     """Drain both pipes, retain bounded tails, and persist secure logs live."""
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("Process timeout must be nonnegative; 0 allows long-running work.")
+    if not math.isfinite(heartbeat_interval) or heartbeat_interval <= 0:
+        raise ValueError("Heartbeat interval must be positive.")
     if os.name != "nt":
         import psutil
     process = subprocess.Popen(
@@ -194,6 +201,7 @@ def run_owned_media_process(
     finished_streams: set[str] = set()
     readers: list[threading.Thread] = []
     started = time.monotonic()
+    last_heartbeat = started
     exit_seen: float | None = None
     timed_out = False
     cleanup_ok = True
@@ -241,7 +249,10 @@ def run_owned_media_process(
             readers.append(thread)
         while True:
             now = time.monotonic()
-            if now - started >= timeout and not has_exited():
+            if on_heartbeat and now - last_heartbeat >= heartbeat_interval and not has_exited():
+                on_heartbeat(now - started)
+                last_heartbeat = now
+            if timeout > 0 and now - started >= timeout and not has_exited():
                 timed_out = True
                 break
             if has_exited():
@@ -643,11 +654,17 @@ def wan_generation_command(python: Path, settings: Path, output: Path, runtime: 
 # ── Cross-platform FFmpeg discovery, probing, frame extraction, and assembly ──
 
 
+def ffmpeg_runtime_dir() -> Path:
+    from shared.platform_runtime import get_service_data_dir
+    return get_service_data_dir("media_generation_runtime", anchor=__file__) / "ffmpeg"
+
+
 def find_ffmpeg_executables(app_dir: Path | None = None) -> dict[str, str]:
     """Locate ``ffmpeg`` and ``ffprobe`` in source, compiled, WSL, macOS, and Docker runtimes."""
     suffix = ".exe" if os.name == "nt" else ""
     found: dict[str, str] = {"ffmpeg": "", "ffprobe": ""}
     search_dirs: list[Path] = []
+    search_dirs.append(ffmpeg_runtime_dir() / "bin")
     if app_dir:
         search_dirs.append(Path(app_dir) / "ffmpeg_bins")
     try:
@@ -858,7 +875,7 @@ def assemble_video_clips(
     resolution: str | None = None,
     fps: int = 24,
     app_dir: Path | None = None,
-    timeout: float = 3600.0,
+    timeout: float = 0,
 ) -> dict[str, Any]:
     """Assemble arbitrarily many rendered scenes into a single final MP4 using FFmpeg.
 
@@ -924,7 +941,7 @@ def assemble_video_clips(
                 cmd += ["-map", "0:v:0", "-map", "0:a:0"]
             cmd += ["-movflags", "+faststart", str(norm_path)]
             completed = run_owned_media_process(
-                cmd, cwd=tmp_dir, env=dict(os.environ), timeout=min(timeout, 900.0),
+                cmd, cwd=tmp_dir, env=dict(os.environ), timeout=min(timeout, 900.0) if timeout > 0 else 0,
             )
             if completed.returncode != 0 or not norm_path.is_file():
                 raise RuntimeError(f"FFmpeg normalization failed on scene {idx + 1}: {completed.stderr[-600:]}")

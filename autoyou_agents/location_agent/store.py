@@ -16,10 +16,11 @@ import math
 import hashlib
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import RLock
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from shared.platform_runtime import get_service_data_dir
 
@@ -98,7 +99,18 @@ class LocationStore:
                 """
             )
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        # Commit or roll back like ``with sqlite3.connect()``, then close: that form leaves
+        # the file open until garbage collection, which ran a busy server out of descriptors.
+        connection = self._open_connection()
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    def _open_connection(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=5000")

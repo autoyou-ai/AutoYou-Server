@@ -72,7 +72,13 @@ function apiFetch(url, options) {
     return fetch(url, merged);
 }
 
-function _getTheme() { try { return localStorage.getItem('autoyou.ui.theme') || 'dark'; } catch (_) { return 'dark'; } }
+function _systemTheme() { return (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'; }
+function _getTheme() {
+    try {
+        var saved = localStorage.getItem('autoyou.ui.theme');
+        return (saved === 'light' || saved === 'dark') ? saved : _systemTheme();
+    } catch (_) { return _systemTheme(); }
+}
 function _setTheme(t) {
     document.documentElement.dataset.theme = t;
     try { localStorage.setItem('autoyou.ui.theme', t); } catch (_) {}

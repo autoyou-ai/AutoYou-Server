@@ -447,8 +447,22 @@ def normalize_note_payload(
     if include_content:
         payload["content"] = content
     if include_metadata:
-        payload["metadata"] = metadata if isinstance(metadata, dict) else {}
+        payload["metadata"] = public_metadata(metadata)
     return payload
+
+
+def public_metadata(metadata: Any) -> Dict[str, Any]:
+    """Note metadata for clients: attachments keep their id, name, type and size, never where the file sits on this computer."""
+    if not isinstance(metadata, dict):
+        return {}
+    public = dict(metadata)
+    attachments = public.get("media_attachments")
+    if isinstance(attachments, list):
+        public["media_attachments"] = [
+            {key: value for key, value in item.items() if key != "path"} if isinstance(item, dict) else item
+            for item in attachments
+        ]
+    return public
 
 
 def _render_note_list_markup(notes: list[Dict[str, Any]], error: Optional[str] = None) -> str:

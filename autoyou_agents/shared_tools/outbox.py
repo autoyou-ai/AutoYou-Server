@@ -36,12 +36,17 @@ def follow_up_target(tool_context: Any) -> Dict[str, Any]:
         _extract_delivery_target,
         _extract_owner_key,
     )
-    from shared.session_execution import build_canonical_user_id
+    from shared.session_execution import SESSION_CONTROL_STATE_KEY, build_canonical_user_id, normalize_session_control_state
 
     owner_key = _extract_owner_key(tool_context)
+    state = getattr(tool_context, "state", {})
+    control = normalize_session_control_state(state.get(SESSION_CONTROL_STATE_KEY))
+    invocation = getattr(tool_context, "_invocation_context", None)
     target: Dict[str, Any] = {
         "owner_key": owner_key,
-        "canonical_user_id": build_canonical_user_id(owner_key) if owner_key else None,
+        "canonical_user_id": control.get("canonical_user_id") or (
+            build_canonical_user_id(owner_key) if owner_key else getattr(invocation, "user_id", None)
+        ),
         "external_session_id": _extract_canonical_session_id(tool_context),
         "conversation_session_id": _extract_conversation_session_id(tool_context),
         "reply_target": _extract_delivery_target(tool_context, owner_key),
@@ -55,13 +60,16 @@ def post_follow_up(
     tool_context: Any = None,
     target: Optional[Dict[str, Any]] = None,
     source: str = "follow_up",
+    metadata: Optional[Dict[str, Any]] = None,
+    context: Optional[list[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Hand a message to the server's outbox for this conversation."""
     text = str(message or "").strip()
     if not text:
         return {"status": "error", "message": "A follow-up needs a message."}
     destination = dict(target) if target is not None else follow_up_target(tool_context)
-    if not destination.get("owner_key") and not destination.get("reply_target"):
+    history_address = destination.get("canonical_user_id") and destination.get("external_session_id")
+    if not destination.get("owner_key") and not destination.get("reply_target") and not history_address:
         return {"status": "skipped", "message": "This conversation has no address to send a follow-up to."}
 
     from autoyou_agents.admin_agent.admin_tool import _get_internal_ai_agent_api_token, _http
@@ -69,10 +77,15 @@ def post_follow_up(
     token = _get_internal_ai_agent_api_token()
     if not token:
         return {"status": "error", "message": "The internal AI agent token is not available."}
+    payload = {"message": text[:_MAX_FOLLOW_UP_CHARS], "source": source, **destination}
+    if metadata:
+        payload["metadata"] = metadata
+    if context:
+        payload["context"] = context
     result = _http(
         "POST",
         OUTBOX_PATH,
-        {"message": text[:_MAX_FOLLOW_UP_CHARS], "source": source, **destination},
+        payload,
         timeout=30,
         token=token,
     )
@@ -98,3 +111,35 @@ def send_follow_up(message: str, tool_context: Any) -> Dict[str, Any]:
         message: The text to send, in the user's language.
     """
     return post_follow_up(message, tool_context=tool_context, source="send_follow_up")
+
+
+def watch_background_operation(status_reader: Any, *, tool_context: Any, label: str, source: str) -> None:
+    """Return a background tool's terminal outcome to its originating chat."""
+    import threading
+    import time
+
+    target = follow_up_target(tool_context)
+    if not (target.get("owner_key") or target.get("reply_target") or (target.get("canonical_user_id") and target.get("external_session_id"))):
+        return
+
+    def monitor():
+        message = ""
+        while True:
+            try:
+                if not message:
+                    result = status_reader()
+                    status = str(result.get("status") or "").lower()
+                    if status in {"completed", "success", "failed", "error", "cancelled", "interrupted", "paused"}:
+                        detail = str(result.get("error") or result.get("message") or "").strip()
+                        message = f"{label} {status}." + (f" {detail}" if detail else "")
+                if message:
+                    delivered = post_follow_up(message, target=target, source=source)
+                    if delivered.get("status") in {"success", "skipped"}:
+                        return
+            except Exception as exc:
+                from shared.http_errors import internal_error_message
+                if not message:
+                    message = f"{label} failed. {internal_error_message(exc)}"
+            time.sleep(5)
+
+    threading.Thread(target=monitor, daemon=True, name=f"agent-outcome-{source}").start()

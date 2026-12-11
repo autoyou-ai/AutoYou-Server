@@ -107,6 +107,8 @@ def test_organizer_root_and_old_bookmarks_load_one_screen_through_the_real_proxy
             values = dict(attrs)
             if tag == "base":
                 self.base = values["href"]
+            if "data-autoyou-kit" in values:
+                return  # The shared design kit every agent page loads; covered by test_agent_web_kit.py.
             if tag == "script" and values.get("src"):
                 self.assets.append(values["src"])
             if tag == "link" and values.get("rel") == "stylesheet":

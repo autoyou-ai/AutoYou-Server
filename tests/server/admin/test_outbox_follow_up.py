@@ -94,3 +94,18 @@ def test_the_outbox_refuses_callers_without_a_login_or_the_internal_token(monkey
 
     assert response.status_code == 401
     assert queued == []
+
+
+def test_local_admin_background_results_keep_history_and_attachments(monkeypatch):
+    monkeypatch.setattr(server, "_request_uses_ai_agent_internal_token", lambda request: True)
+    queued = _queue(monkeypatch, {"status": "success", "message": "Recorded in Chat & History."})
+    context = [{"attachments": [{"filename": "synthetic.png", "mimetype": "image/png", "data": "c3ludGhldGlj"}]}]
+    with TestClient(server.admin_app) as client:
+        response = client.post("/api/outbox/follow-up", headers=HEADERS, json={
+            "message": "Your image is ready.", "canonical_user_id": "synthetic-admin",
+            "external_session_id": "admin-chat-synthetic", "context": context,
+            "metadata": {"agent_name": "autoyou_media_generation_agent"},
+        })
+    assert response.status_code == 200
+    assert response.json()["success"] is True
+    assert queued[0]["context"] == context

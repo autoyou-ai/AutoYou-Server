@@ -2,56 +2,64 @@
 
 :root {
   color-scheme: dark;
-  --bg: #0b101b;
-  --bg2: #121a2b;
-  --bg3: #1b263b;
+  --bg: var(--ay-d-bg, #09111a);
+  --bg2: var(--ay-d-surface, #101923);
+  --bg3: var(--ay-d-surface-2, #1a2430);
   --border: rgba(148, 163, 184, 0.18);
-  --fg: #f1f5f9;
-  --fg2: #94a3b8;
-  --accent: #3b82f6;
-  --accent-hover: #60a5fa;
-  --accent-soft: rgba(59, 130, 246, 0.16);
-  --ok: #34d399;
+  --fg: var(--ay-d-text, #eaf2fb);
+  --fg2: var(--ay-d-muted, #94a3b3);
+  --accent: var(--ay-d-accent, #9bc7ff);
+  --accent-hover: var(--ay-d-accent-strong, #c2dcff);
+  --accent-soft: rgba(155, 199, 255, 0.16);
+  --ok: var(--ay-d-success, #a5d9bc);
   --ok-soft: rgba(52, 211, 153, 0.16);
-  --warn: #fbbf24;
+  --warn: var(--ay-d-warning, #ffb95c);
   --warn-soft: rgba(251, 191, 36, 0.16);
-  --danger: #f87171;
+  --danger: var(--ay-d-danger, #ffb4ab);
   --danger-soft: rgba(248, 113, 113, 0.16);
   --radius: 14px;
   --shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  --accent-text: var(--ay-d-accent, #9bc7ff);
+  --on-accent: var(--ay-d-on-accent, #00315e);
 }
 
 :root[data-board="notify"] {
-  --accent: #a855f7;
-  --accent-hover: #c084fc;
-  --accent-soft: rgba(168, 85, 247, 0.17);
+  --accent: #d0bcff;
+  --accent-hover: #e9ddff;
+  --accent-soft: rgba(208, 188, 255, 0.16);
+  --accent-text: #d0bcff;
+  --on-accent: #381e72;
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f4f6fb;
-  --bg2: #ffffff;
-  --bg3: #eef2f8;
+  --bg: var(--ay-l-bg, #f4f7fb);
+  --bg2: var(--ay-l-surface, #ffffff);
+  --bg3: var(--ay-l-surface-2, #eef2f7);
   --border: rgba(15, 23, 42, 0.11);
-  --fg: #0f172a;
-  --fg2: #475569;
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-soft: rgba(37, 99, 235, 0.11);
-  --ok: #059669;
+  --fg: var(--ay-l-text, #131c24);
+  --fg2: var(--ay-l-text-2, #3f4b58);
+  --accent: var(--ay-l-accent, #0d67d8);
+  --accent-hover: var(--ay-l-accent-strong, #0a52ad);
+  --accent-soft: rgba(13, 103, 216, 0.11);
+  --ok: var(--ay-l-success, #24704f);
   --ok-soft: rgba(5, 150, 105, 0.12);
-  --warn: #b45309;
+  --warn: var(--ay-l-warning, #9a5800);
   --warn-soft: rgba(217, 119, 6, 0.13);
-  --danger: #dc2626;
+  --danger: var(--ay-l-danger, #ba1a1a);
   --danger-soft: rgba(220, 38, 38, 0.11);
   --shadow: 0 10px 26px rgba(15, 23, 42, 0.08);
+  --accent-text: var(--ay-l-accent-strong, #0a52ad);
+  --on-accent: var(--ay-l-on-accent, #ffffff);
 }
 
 :root[data-theme="light"][data-board="notify"] {
   --accent: #7c3aed;
   --accent-hover: #6d28d9;
   --accent-soft: rgba(124, 58, 237, 0.11);
+  --accent-text: #6d28d9;
+  --on-accent: #ffffff;
 }
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -88,7 +96,7 @@ html, body {
 .topbar-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .brand-badge {
   width: 30px; height: 30px; border-radius: 9px;
-  background: var(--accent-soft); color: var(--accent);
+  background: var(--accent-soft); color: var(--accent-text);
   display: inline-flex; align-items: center; justify-content: center;
   font-size: 15px; flex-shrink: 0;
 }
@@ -105,8 +113,8 @@ html, body {
 .peer-pill {
   text-decoration: none; font-size: 12px; font-weight: 700;
   padding: 5px 10px; border-radius: 999px;
-  background: var(--accent-soft); color: var(--accent);
-  border: 1px solid rgba(99, 102, 241, 0.25); white-space: nowrap;
+  background: var(--accent-soft); color: var(--accent-text);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); white-space: nowrap;
 }
 .peer-pill:hover { filter: brightness(1.1); }
 
@@ -250,7 +258,8 @@ html, body {
   gap: 6px;
   white-space: nowrap;
 }
-.view-tab.active { background: var(--accent); color: #fff; }
+.view-tab.active { background: var(--accent); color: var(--on-accent); }
+.view-tab.active .tab-count { background: var(--on-accent); color: var(--accent-text); }
 .tab-count {
   font-size: 10.5px; padding: 1px 6px; border-radius: 999px;
   background: rgba(255, 255, 255, 0.14);
@@ -274,7 +283,7 @@ html, body {
   border: 1px solid var(--border); background: var(--bg2); color: var(--fg2);
   font-size: 12px; font-weight: 600; cursor: pointer;
 }
-.filter-chip.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.filter-chip.active { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent); }
 
 .item-list { display: flex; flex-direction: column; gap: 10px; }
 
@@ -388,7 +397,7 @@ html, body {
   height: 34px; border-radius: 9px; border: 1px solid var(--border);
   background: var(--bg3); color: var(--fg2); font-size: 12.5px; font-weight: 700; cursor: pointer;
 }
-.mode-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.mode-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 
 .preset-chips { display: flex; flex-wrap: wrap; gap: 5px; }
 .preset-chip {
@@ -409,7 +418,7 @@ html, body {
 }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn-sm { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
-.btn-primary { background: var(--accent); color: #fff; }
+.btn-primary { background: var(--accent); color: var(--on-accent); }
 .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
 .btn-ghost { background: var(--bg3); color: var(--fg); border-color: var(--border); }
 .btn-ghost:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }

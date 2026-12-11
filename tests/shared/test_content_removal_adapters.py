@@ -132,3 +132,42 @@ def test_every_removal_adapter_is_for_an_agent_that_the_index_knows(sandbox):
     from shared import content_agents, content_removal
     assert set(content_removal.ADAPTERS) <= set(content_agents.BUILTIN)
     assert all(content_agents.owns_data(source) for source in content_removal.ADAPTERS)
+
+
+def _stored_upload(name: str, payload: bytes):
+    """An upload in the TV library's own folder, organised into a content object the way the library does."""
+    from autoyou_agents.media_agent.website.backend.store import Store
+    from shared import content_files
+    from shared.content_storage import store_object
+    store = Store()
+    upload = store.media_dir / name
+    upload.write_bytes(payload)
+    stored = store_object(upload)
+    content_files.make_reference(upload, stored["managed_path"], stored["digest"])
+    item, _ = store.add_item(source_key="file:" + str(upload), title="Synthetic " + name, kind="movie", file_path=str(upload))
+    store.item(item["id"])
+    return store, item, upload, Path(stored["managed_path"])
+
+
+def test_a_tv_upload_goes_with_its_title_and_so_does_its_object(client, sandbox):
+    store, item, upload, stored = _stored_upload("upload.mp4", b"synthetic upload")
+    artwork = store.artwork_dir / (item["id"] + ".jpg")
+    artwork.write_bytes(b"synthetic artwork")
+    assert stored.is_file() and upload.read_bytes() != b"synthetic upload", "the upload is a reference to its object"
+    row, response = remove(client, "media_agent")
+    assert response.status_code == 200
+    assert not upload.exists() and not stored.exists() and not artwork.exists()
+
+
+def test_an_object_another_upload_still_uses_is_kept(client, sandbox):
+    from shared import content_files
+    store, first, first_upload, stored = _stored_upload("first.mp4", b"same synthetic bytes")
+    _, second, second_upload, second_stored = _stored_upload("second.mp4", b"same synthetic bytes")
+    assert stored == second_stored
+    response = client.delete(f"{PREFIX}/items/" + next(row["id"] for row in ContentLibrary().list(source="media_agent")["items"]
+                                                      if row["source_id"] == first["id"]),
+                             params={"expected_revision": next(row["revision"] for row in ContentLibrary().list(source="media_agent")["items"]
+                                                               if row["source_id"] == first["id"])})
+    assert response.status_code == 200
+    assert not first_upload.exists() and stored.is_file()
+    assert content_files.reference_target(second_upload) == stored

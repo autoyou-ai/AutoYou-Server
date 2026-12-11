@@ -6,7 +6,7 @@ import server
 
 
 def test_totp_dst_fallback_uses_only_utc(monkeypatch):
-    secret = "JBSWY3DPEHPK3PXP"
+    secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
     # Known ambiguous time from 2026-11-01 01:34:48 PDT (epoch 1793522088)
     utc_now = datetime.datetime.fromtimestamp(1793522088, datetime.timezone.utc)
     monkeypatch.setattr(server, "_totp_utc_now", lambda: utc_now)
