@@ -1124,6 +1124,7 @@ async def test_planner_reuses_the_chat_models_window_and_retains_diagnostics(tmp
         (tmp_path / name).write_text("Long fixture documentation. " * 500)
     (tmp_path / "README.md").write_text(
         "# Fixture app\n\n" + "Long fixture introduction. " * 500
+        + "\n\n## Setup\n\n```sh\npython scripts/initialize.py --label 'fixture ready'\n```"
         + "\n\n## Running locally\n\n```sh\npython scripts/fixture.py --port 8123\n```\n",
     )
     monkeypatch.setenv("OLLAMA_MODEL", "synthetic:3b")
@@ -1136,27 +1137,31 @@ async def test_planner_reuses_the_chat_models_window_and_retains_diagnostics(tmp
         return {"models": ["synthetic:27b", "synthetic:3b"]}
 
     command = ["python", "scripts/fixture.py", "--port", "8123"]
+    setup_command = ["python", "scripts/initialize.py", "--label", "fixture ready"]
+    setup_step = {"program": setup_command[0], "args": setup_command[1:]}
 
     async def chat(**request):
         calls.append(request)
         if repair:
-            return {"response": '{"port":8123,"run":null}'}
+            return {"response": json.dumps({"port": 8123, "setup": [setup_step], "run": None})}
         return {"response": json.dumps({"stack": "python", "mode": "web", "port": 8123,
                                         "run": {"program": command[0], "args": command[1:]},
-                                        "setup": [{"program": "python", "args": ["setup_database.py"]}]})}
+                                        "setup": [setup_step]})}
 
     monkeypatch.setattr(ollama_gateway, "probe_ollama", probe)
     monkeypatch.setattr(ollama_gateway, "call_ollama_gateway", chat)
     prior = BuildPlan("python", "web", run=command) if repair else None
-    plan = await suggested_plan(tmp_path, prior, "Fixture build failed.", "Fixture repair.")
+    plan = await suggested_plan(tmp_path, prior, "Fixture initialization was skipped.", "Fixture repair.")
     assert plan.mode == "web" and plan.run == command and plan.port == 8123
-    assert plan.setup == (None if repair else [["python", "setup_database.py"]])
+    assert plan.setup == [setup_command]
     assert len(calls) == 1 and calls[0]["model"] == "synthetic:3b"
     assert calls[0]["options"]["num_ctx"] == 2048
     assert calls[0]["response_format"]["properties"]["port"]["type"] == "integer"
     assert ("run" in calls[0]["response_format"]["required"]) == (not repair)
+    assert ("setup" in calls[0]["response_format"]["required"]) == (not repair)
     user_content = calls[0]["messages"][-1]["content"]
-    assert "Fixture build failed." in user_content and "Fixture repair." in user_content
+    assert "Fixture initialization was skipped." in user_content and "Fixture repair." in user_content
+    assert "python scripts/initialize.py --label 'fixture ready'" in user_content
     assert "python scripts/fixture.py --port 8123" in user_content
     assert len(user_content) < 5500
 
@@ -1168,6 +1173,8 @@ async def test_planner_reuses_the_chat_models_window_and_retains_diagnostics(tmp
         ("The HTTP application listens on port 8000 and publishes /openapi.json.",
          "cli", "/openapi.json", "web", "/openapi.json"),
         ("The HTTP application listens on 0.0.0.0 and reads the PORT environment variable.",
+         "cli", "", "web", ""),
+        ("## Start the web server\n\nThe homepage is at / and the readiness endpoint is /healthz.",
          "cli", "", "web", ""),
         ("This command downloads a copy of /openapi.json and exits.",
          "cli", "/openapi.json", "cli", ""),
