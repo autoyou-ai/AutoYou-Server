@@ -17,7 +17,8 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from .dockerfile_plan import RECIPE_ENVIRONMENT, dockerfile_plan
 from .services import SERVICES_FORMAT, CompanionService, discover_services, parse_services, render_blueprint
-from .source import BuildError, read_yaml_mapping, relative_parts
+from .source import BuildError, is_runtime_entry, read_yaml_mapping, relative_parts
+from .static_site import verify_static_site
 
 
 NATIVE_APP = "/work/.autoyou-app"
@@ -1134,13 +1135,31 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
                     payload.setdefault("openapi_path", "")
                 payload = {**prior.to_dict(), **payload}
         plan = BuildPlan.parse(payload, source)
-        if plan.mode != "static" and plan.services is None:
+        if plan.mode == "static" and not (plan.install or plan.build or plan.setup or plan.package_manager):
+            plan.directory = _model_static_directory(source / plan.workdir, plan.directory, plan.health_path)
+        elif plan.mode != "static" and plan.services is None:
             plan.services = discovered
         return plan
     except BuildError as exc:
         raise InvalidModelPlan(str(exc)) from exc
     except ValueError as exc:
         raise InvalidModelPlan("The build plan must be one complete JSON object.") from exc
+
+
+def _model_static_directory(workdir: Path, directory: str, health_path: str) -> str:
+    if verify_static_site(workdir / directory, health_path):
+        return directory
+    choices = []
+    for entry in workdir.rglob("index.html"):
+        relative = entry.parent.relative_to(workdir)
+        if all(is_runtime_entry(part) for part in relative.parts) and verify_static_site(entry.parent, health_path):
+            choices.append(relative.as_posix())
+            if len(choices) == 6:
+                break
+    if directory == "." and len(choices) == 1:
+        return choices[0]
+    detail = f" Available directories: {', '.join(choices)}." if choices else ""
+    raise BuildError("Choose a static directory with a readable index.html and health path." + detail)
 
 
 def _model_command(command: object, field: str) -> list:

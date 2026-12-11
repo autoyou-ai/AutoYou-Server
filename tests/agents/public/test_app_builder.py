@@ -1611,23 +1611,35 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
         assert False in engine_checks
 
 
-def test_locally_planned_static_site_does_not_start_docker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_locally_planned_static_site_does_not_start_docker(tmp_path, monkeypatch, ambiguous):
     from shared import ollama_gateway
+
+    calls = []
 
     async def probe(_base):
         return {"models": ["synthetic:4b"]}
 
-    async def chat(**_request):
-        return {"response": json.dumps({
-            "stack": "python", "mode": "static", "directory": "exported/site", "port": 8000,
+    async def chat(**request):
+        calls.append(request)
+        payload = {
+            "stack": "python", "mode": "static", "port": 8000,
             "run": {"program": "python", "args": ["-m", "http.server", "8000"]},
-        })}
+        }
+        if len(calls) == 2:
+            assert "Available directories" in request["messages"][-1]["content"]
+            payload["directory"] = "exported/site"
+        return {"response": json.dumps(payload)}
 
     source_dir = tmp_path / "project"
     site = source_dir / "exported" / "site"
     site.mkdir(parents=True)
     (source_dir / "README.md").write_text("# Fixture\n\n## Run\n\nServe exported/site as a static website.\n")
     (site / "index.html").write_text("<!doctype html><main>Saved static export</main>")
+    if ambiguous:
+        documentation = source_dir / "docs"
+        documentation.mkdir()
+        (documentation / "index.html").write_text("<!doctype html><main>Separate documentation</main>")
     manager = builds.AppBuilds(tmp_path / "builds")
     monkeypatch.setattr(ollama_gateway, "probe_ollama", probe)
     monkeypatch.setattr(ollama_gateway, "call_ollama_gateway", chat)
@@ -1641,7 +1653,7 @@ def test_locally_planned_static_site_does_not_start_docker(tmp_path, monkeypatch
         job_id = reply.json()["id"]
         path = f"/api/builds/{job_id}"
         job = wait_ready(client, path)
-        assert job["mode"] == "static" and job["model_calls"] == 1
+        assert job["mode"] == "static" and job["model_calls"] == (2 if ambiguous else 1)
         assert manager.read(job_id)["plan"]["run"] == []
         assert client.get(path + "/verify").json() == {"ready": True}
         shell = client.get(f"/apps/{job_id}/")
