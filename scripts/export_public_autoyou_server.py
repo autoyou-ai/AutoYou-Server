@@ -212,6 +212,7 @@ PUBLIC_DOC_PREFIXES = (
 
 PUBLIC_DOC_EXACT_PATHS = {
     # Standalone server documentation; new paths require explicit review.
+    'docs/agent_failure_recovery.md',
     'docs/content-storage.md',
     'docs/admin-ui/agent-workbench-ui.mdx',
     'docs/admin-ui/ai-and-speech.mdx',
@@ -528,6 +529,7 @@ ROOT_EXACT_PATHS = {
     "coding_guide.md",
     "conftest.py",
     "design-qa.md",
+    "docker-compose.app-builder.yml",
     "docker-compose.yml",
     "ollama_service.py",
     "page_feed_db.py",
