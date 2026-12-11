@@ -772,6 +772,8 @@ class DockerRunner:
                 runtime_options.extend(["--env", f"YARN_CACHE_FOLDER={BUILD_CACHE_DIR}/yarn"])
         if runtime_options:
             runtime_options.extend(["--tmpfs", f"{BUILD_CACHE_DIR}:rw,exec,nosuid,nodev,size=1024m,uid=1000,gid=1000,mode=0700"])
+        recipe_environment = [argument for name, value in (plan.environment or {}).items()
+                              for argument in ("--env", f"{name}={value}")]
         self.docker("run", "-d", "--name", self.name, "--label", f"{DOCKER_LABEL}={self.name}", "--network", self.network,
                     "--pull", "never",
                     *CONTAINER_LIMITS, "--user", RUNNER_USER, "--memory", "2g", "--memory-swap", "2g", "--pids-limit", "160", "--cpus", "2",
@@ -780,7 +782,8 @@ class DockerRunner:
                     "--env", "HOME=/tmp", "--env", "PATH=" + ":".join(paths),
                     "--env", "PIP_DISABLE_PIP_VERSION_CHECK=1", "--env", "PYTHONUNBUFFERED=1",
                     "--env", f"PORT={plan.port}", "--env", "HOST=0.0.0.0", "--env", "BROWSER=none",
-                    *runtime_options, *data_options, *_docker_env_options(app_env), image, "sleep", "infinity", env=app_env)
+                    *runtime_options, *recipe_environment, *data_options,
+                    *_docker_env_options(app_env), image, "sleep", "infinity", env=app_env)
 
     def _framework_environment(self, plan: BuildPlan, workspace: Path) -> dict[str, str]:
         if not plan.framework:

@@ -15,6 +15,7 @@ from typing import Any
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
+from .dockerfile_plan import RECIPE_ENVIRONMENT, dockerfile_plan
 from .services import SERVICES_FORMAT, CompanionService, discover_services, parse_services, render_blueprint
 from .source import BuildError, read_yaml_mapping, relative_parts
 
@@ -80,6 +81,11 @@ PLAN_FORMAT = {
         "openapi_path": {"type": "string"},
         "directory": {"type": "string"},
         "runtime_version": {"type": "string"},
+        "environment": {
+            "type": "object",
+            "properties": {name: {"type": "string", "enum": list(values)} for name, values in RECIPE_ENVIRONMENT.items()},
+            "additionalProperties": False,
+        },
         "package_manager": {"type": "string"},
         "data_dirs": {"type": "array", "maxItems": MAX_DATA_DIRS, "uniqueItems": True,
                       "items": {"type": "string", "pattern": f"^{DATA_DIR_NAME}$"}},
@@ -172,6 +178,7 @@ class BuildPlan:
     install_workdir: str = ""
     auto_port: bool = False
     openapi_path: str = ""
+    environment: dict[str, str] | None = None
 
     @classmethod
     def parse(cls, payload: Any, source: Path | None = None) -> BuildPlan:
@@ -189,6 +196,12 @@ class BuildPlan:
             and not (plan.stack == "dotnet" and DOTNET_SDK_VERSION.fullmatch(version))
         ):
             raise BuildError("The project requested an unsupported container runtime version.")
+        if plan.environment is not None and (
+            not isinstance(plan.environment, dict) or any(
+                value not in RECIPE_ENVIRONMENT.get(name, ()) for name, value in plan.environment.items()
+            )
+        ):
+            raise BuildError("The project requested an unsupported app environment setting.")
         if not all(isinstance(relative, str) for relative in (plan.workdir, plan.directory, plan.install_workdir)):
             raise BuildError("Build directories must be paths within the project.")
         for relative in (plan.workdir, plan.directory, plan.install_workdir or "."):
@@ -950,6 +963,11 @@ def _detect_plan(source: Path) -> BuildPlan | None:
             return plan
     if plan := _gitlab_pages_plan(source):
         return plan
+    if recipe := dockerfile_plan(source, VERSIONS):
+        try:
+            return BuildPlan.parse(recipe, source)
+        except BuildError:
+            pass
     if (source / "index.html").is_file():
         return BuildPlan("python", "static")
     return _python_console_plan(source, metadata)

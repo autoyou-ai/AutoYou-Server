@@ -203,9 +203,12 @@ def render_blueprint(source: Path) -> dict:
     return _read_deployment_file(source, RENDER_FILES)
 
 
+def compose_manifest(source: Path) -> dict:
+    return _read_deployment_file(source, COMPOSE_FILES)
+
+
 def discover_services(source: Path) -> list[CompanionService]:
-    return (_compose_services(_read_deployment_file(source, COMPOSE_FILES))
-            or _render_services(render_blueprint(source)))
+    return _compose_services(compose_manifest(source)) or _render_services(render_blueprint(source))
 
 
 def service_password(service: CompanionService, workspace: Path, *, existing_data: bool) -> str:

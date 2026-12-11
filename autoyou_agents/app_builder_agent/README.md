@@ -14,6 +14,7 @@ For a harness with access to the same AutoYou origin, import the [portable skill
 
 - Static projects with an `index.html`, including GitLab Pages projects that publish an existing site. App Builder also supports Vite projects with a `build` script and `dist` output, and uses a Vite project's separate production server when its `start` script defines one.
 - Node 22, 24, and 26 HTTP apps with a `start` script. App Builder passes `HOST=0.0.0.0` and `PORT=8000` to the app.
+- Single-stage Python and Node Dockerfiles with a supported base image, local `COPY` instructions that keep project paths, supported package install and build commands, an exec-form start command, and one app port. A Compose file can set the build context, launch command, internal port, and managed PostgreSQL or Redis dependencies. App Builder uses its private network for the resulting workload.
 - Python 3.11, 3.12, and 3.13 Flask and ASGI apps. App Builder recognizes FastAPI's `pyproject.toml` entrypoint or one Uvicorn launch command documented in the README, including a local `--app-dir`. It selects the runtime from `.python-version` or compatible `requires-python` metadata when available.
 - Django apps with a standard `manage.py`. App Builder runs database migrations and supplies a local signing key. For a recognized Django Render Blueprint, it collects static assets and starts the project's ASGI app with Gunicorn inside AutoYou.
 - Go web and command-line apps with `go.mod` and a main package at the root or a single command under `cmd/`.

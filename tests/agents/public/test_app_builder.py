@@ -352,6 +352,115 @@ def test_plan_validation_and_stack_detection(tmp_path):
         BuildPlan.parse({"stack":"python", "mode":"static", "directory":"../other"}, tmp_path)
 
 
+def test_dockerfile_only_project_uses_its_declared_start_and_port(tmp_path):
+    (tmp_path / "worker").mkdir()
+    (tmp_path / "requirements.txt").write_text("flask\n", encoding="ascii")
+    (tmp_path / "Dockerfile").write_text(
+        """FROM python:3.13-slim
+WORKDIR /usr/src/app
+ENV PORT=8111 PYTHONDONTWRITEBYTECODE=1
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY worker ./worker
+EXPOSE 8111/tcp
+ENTRYPOINT ["python", "-m"]
+CMD ["worker"]
+""",
+        encoding="ascii",
+    )
+
+    plan = detect_plan(tmp_path)
+    assert (plan.stack, plan.mode, plan.runtime_version, plan.port) == ("python", "web", "3.13", 8111)
+    assert plan.install == ["python", "-m", "pip", "install", "--no-cache-dir", "-r", "requirements.txt"]
+    assert plan.run == ["python", "-m", "worker"]
+    assert plan.environment == {"PYTHONDONTWRITEBYTECODE": "1"}
+    assert plan.auto_port
+
+
+def test_compose_selects_a_nested_dockerfile_and_a_private_dependency(tmp_path):
+    backend = tmp_path / "backend"
+    recipe = backend / "deploy"
+    recipe.mkdir(parents=True)
+    (backend / "package.json").write_text("{}", encoding="ascii")
+    (recipe / "Dockerfile").write_text(
+        """FROM node:22-bookworm-slim
+WORKDIR /app
+ENV NODE_ENV=production
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+EXPOSE 8000
+CMD ["node", "index.js"]
+""",
+        encoding="ascii",
+    )
+    (tmp_path / "compose.yaml").write_text(
+        """services:
+  web:
+    build:
+      context: backend
+      dockerfile: deploy/Dockerfile
+    ports: ["80:7100/tcp"]
+    depends_on: [cache]
+    entrypoint: ["node"]
+    command: ["api/server.js"]
+  cache:
+    image: redis:7-alpine
+""",
+        encoding="ascii",
+    )
+
+    plan = detect_plan(tmp_path)
+    assert (plan.stack, plan.workdir, plan.port, plan.runtime_version) == ("node", "backend", 7100, "22")
+    assert plan.install == ["npm", "ci"]
+    assert plan.build == ["npm", "run", "build"]
+    assert plan.run == ["node", "api/server.js"]
+    assert plan.environment == {"NODE_ENV": "production"}
+    assert plan.services == [CompanionService("redis", "cache", "7")]
+
+
+@pytest.mark.parametrize("extra_instruction", [
+    "RUN apt-get update",
+    "RUN pip install flask && echo unexpected",
+    "FROM python:3.13-slim",
+    "COPY --from=builder /app ./",
+    "COPY ../../source .",
+    "COPY app .",
+    "ENV DOCKER_HOST=tcp://docker.example:2375",
+    'CMD ["sh", "-c", "python -m app"]',
+])
+def test_unsupported_docker_recipe_leaves_inference_to_the_existing_planners(tmp_path, extra_instruction):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "Dockerfile").write_text(
+        'FROM python:3.12-slim\nWORKDIR /app\nCOPY . .\nEXPOSE 8000\nCMD ["python", "-m", "app"]\n'
+        + extra_instruction + "\n",
+        encoding="ascii",
+    )
+    assert detect_plan(tmp_path) is None
+
+
+@pytest.mark.parametrize("extra_field", [
+    "privileged: true",
+    "volumes: [/var/run/docker.sock:/var/run/docker.sock]",
+    "network_mode: host",
+    "depends_on: [external_service]",
+])
+def test_compose_recipe_rejects_runtime_requirements_it_cannot_preserve(tmp_path, extra_field):
+    (tmp_path / "Dockerfile").write_text(
+        'FROM python:3.12-slim\nWORKDIR /app\nCOPY . .\nEXPOSE 8000\nCMD ["python", "-m", "app"]\n',
+        encoding="ascii",
+    )
+    (tmp_path / "compose.yaml").write_text(f"services:\n  web:\n    build: .\n    {extra_field}\n", encoding="ascii")
+    assert detect_plan(tmp_path) is None
+
+
+def test_build_plan_rejects_unapproved_environment_values():
+    with pytest.raises(source.BuildError, match="unsupported app environment"):
+        BuildPlan.parse({"stack": "node", "mode": "web", "run": ["node", "app.js"],
+                         "environment": {"DOCKER_HOST": "tcp://docker.example:2375"}})
+
+
 def test_python_plan_accepts_a_named_asgi_app_and_its_custom_schema_path(tmp_path):
     (tmp_path / "main.py").write_text(
         "from fastapi import FastAPI\napi: FastAPI = FastAPI(openapi_url='/schema/v1.json')\n", encoding="ascii",
