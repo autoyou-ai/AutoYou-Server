@@ -57,7 +57,8 @@ RUNNER_USER = "1000:1000"
 NODE_TOOL_PREFIX = "/tmp/.local"
 NPM_REGISTRY = "https://registry.npmjs.org/"
 CONTAINER_LIMITS = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                    "--read-only", "--init", "--log-opt", "max-size=1m", "--log-opt", "max-file=1"]
+                    "--read-only", "--init", "--log-driver", "local",
+                    "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--log-opt", "compress=false"]
 POSTGRES_HEALTH = 'pg_isready -q -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 POSTGRES_SETUP = r'''
 psql --no-psqlrc --quiet --host /var/run/postgresql --username "$POSTGRES_USER" --dbname postgres \

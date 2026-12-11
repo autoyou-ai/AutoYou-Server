@@ -1975,6 +1975,9 @@ def test_docker_build_through_website_proxy(tmp_path, monkeypatch):
                 job = wait_ready(client, job_path, seconds=180)
                 assert client.get(f"{job_path}/verify").json() == {"ready": True}
                 runner = DockerRunner(job["id"])
+                log_config = json.loads(runner.docker("inspect", "--format", "{{json .HostConfig.LogConfig}}", runner.name))
+                assert log_config["Type"] == "local"
+                assert {"max-size": "1m", "max-file": "1", "compress": "false"}.items() <= log_config["Config"].items()
                 if runner.preview_network:
                     bindings = runner.docker("inspect", "--format", "{{json .HostConfig.PortBindings}}", runner.relay)
                     assert not json.loads(bindings)
