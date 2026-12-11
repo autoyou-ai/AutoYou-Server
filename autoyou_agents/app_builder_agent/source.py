@@ -153,7 +153,9 @@ def _archive_credentials(url: str) -> tuple[str, str, dict[str, str]] | None:
     return None
 
 
-async def _fetch_archive(get, url: str, output: Path, headers: dict[str, str] | None = None) -> int:
+async def _fetch_archive(
+    get, url: str, output: Path, headers: dict[str, str] | None, max_bytes: int,
+) -> int:
     for _ in range(5):
         https_url(url)
         async with get(url, headers=headers) as response:
@@ -163,24 +165,27 @@ async def _fetch_archive(get, url: str, output: Path, headers: dict[str, str] | 
                 continue
             if response.status != 200:
                 return response.status
-            if (response.content_length or 0) > MAX_SOURCE_BYTES:
-                raise BuildError("The project archive exceeds 256 MB.")
+            if (response.content_length or 0) > max_bytes:
+                raise BuildError("The project archives exceed the 256 MB import limit.")
             size = 0
             with output.open("xb") as stream:
                 async for part in response.chunks(256 * 1024):
                     size += len(part)
-                    if size > MAX_SOURCE_BYTES:
-                        raise BuildError("The project archive exceeds 256 MB.")
+                    if size > max_bytes:
+                        raise BuildError("The project archives exceed the 256 MB import limit.")
                     stream.write(part)
             return response.status
     raise BuildError("The archive URL redirected too many times.")
 
 
-async def download_archive(url: str, output: Path) -> None:
+async def download_archive(
+    url: str, output: Path, *, allow_credentials: bool = True, max_bytes: int = MAX_SOURCE_BYTES,
+) -> dict[str, str] | None:
+    headers = None
     try:
-        async with asyncio.timeout(180), open_public_https(max_bytes=MAX_SOURCE_BYTES, seconds=180) as get:
-            status = await _fetch_archive(get, url, output)
-            if status in {401, 403, 404} and (credentials := _archive_credentials(url)):
+        async with asyncio.timeout(180), open_public_https(max_bytes=max_bytes, seconds=180) as get:
+            status = await _fetch_archive(get, url, output, headers, max_bytes)
+            if allow_credentials and status in {401, 403, 404} and (credentials := _archive_credentials(url)):
                 endpoint, variable, headers = credentials
                 token = os.environ.get(variable, "").strip()
                 if not token:
@@ -188,11 +193,12 @@ async def download_archive(url: str, output: Path) -> None:
                 if not re.fullmatch(r"[!-~]{1,4096}", token):
                     raise BuildError(f"The server's {variable} value is invalid.")
                 headers["Authorization"] = f"Bearer {token}"
-                status = await _fetch_archive(get, endpoint, output, headers)
+                status = await _fetch_archive(get, endpoint, output, headers, max_bytes)
                 if status != 200:
                     raise BuildError(f"The repository or ref is unavailable (HTTP {status}). Check the link and the server token's repository access, or upload the checkout.")
             if status != 200:
                 raise BuildError(f"The archive host returned HTTP {status}. Use an accessible archive or upload the checkout.")
+            return headers
     except (aiohttp.ClientError, TimeoutError) as exc:
         raise BuildError("Could not download the project archive from its public HTTPS host.") from exc
     except DownloadError as exc:
@@ -253,24 +259,35 @@ class SourceTree:
             raise BuildError("The project contains duplicate files.") from exc
 
 
-def extract_archive(archive: Path, destination: Path) -> None:
+def extract_zip(package: zipfile.ZipFile, tree: SourceTree, *, mount: str = "") -> None:
+    entries = package.infolist()
+    if len(entries) > MAX_FILES:
+        raise BuildError("The archive contains too many entries.")
+    wrapper = entries[0].orig_filename.split("/", 1)[0] if mount and entries else ""
+    for entry in entries:
+        name = entry.orig_filename.removesuffix("/")
+        kind = stat.S_IFMT(entry.external_attr >> 16)
+        if kind not in {0, stat.S_IFREG, stat.S_IFDIR}:
+            raise BuildError("The archive contains a link or a special file.")
+        if mount:
+            parts = relative_parts(name)
+            if parts[0] != wrapper or (len(parts) == 1 and not entry.is_dir()):
+                raise BuildError("A submodule archive must contain one project directory.")
+            name = "/".join((mount, *parts[1:]))
+        if entry.is_dir():
+            tree.entry(name, 0, directory=True)
+        else:
+            with package.open(entry) as reader:
+                tree.write(name, entry.file_size, reader)
+
+
+def extract_archive(archive: Path, destination: Path) -> SourceTree:
     tree = SourceTree(destination)
     destination.mkdir()
     try:
         if zipfile.is_zipfile(archive):
             with zipfile.ZipFile(archive) as package:
-                if len(package.infolist()) > MAX_FILES:
-                    raise BuildError("The archive contains too many entries.")
-                for entry in package.infolist():
-                    name = entry.orig_filename.removesuffix("/")
-                    kind = stat.S_IFMT(entry.external_attr >> 16)
-                    if kind not in {0, stat.S_IFREG, stat.S_IFDIR}:
-                        raise BuildError("The archive contains a link or a special file.")
-                    if entry.is_dir():
-                        tree.entry(name, 0, directory=True)
-                    else:
-                        with package.open(entry) as reader:
-                            tree.write(name, entry.file_size, reader)
+                extract_zip(package, tree)
         else:
             with tarfile.open(archive, mode="r|*") as package:
                 for count, entry in enumerate(package, start=1):
@@ -287,6 +304,7 @@ def extract_archive(archive: Path, destination: Path) -> None:
                         raise BuildError("The archive contains a link or a special file.")
     except (tarfile.TarError, zipfile.BadZipFile, EOFError, RuntimeError, NotImplementedError) as exc:
         raise BuildError("Could not extract the project archive.") from exc
+    return tree
 
 
 def copy_folder(source: Path, destination: Path) -> None:

@@ -29,11 +29,12 @@ from shared.secure_storage import SecureStorageError, load_secure_json, save_sec
 
 from .browser_assets import MAX_DOCUMENT_BYTES, prepare_browser_assets
 from .plan import MAX_ARGUMENTS, MAX_MODEL_CALLS, BuildPlan, InvalidModelPlan, detect_plan, read_text, suggested_plan
+from .repository import stage_project_url
 from .runner import (DJANGO_SIGNING_KEY, LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, START_COMMAND_EXITED,
                      AppEndpoint, DockerRunner, RuntimeUnavailable, relay_name, verify_http)
 from .services import SERVICE_SECRET, discover_services
-from .source import (MAX_SOURCE_BYTES, BuildError, copy_folder, download_archive, extract_archive, project_root,
-                     project_url, unpack_browser_folder)
+from .source import (MAX_SOURCE_BYTES, BuildError, copy_folder, extract_archive, project_root, project_url,
+                     unpack_browser_folder)
 from .static_site import static_directory, verify_static_site
 
 LOGGER = logging.getLogger(__name__)
@@ -355,8 +356,7 @@ class AppBuilds:
             download = workspace / "download.bin"
             download.unlink(missing_ok=True)
             try:
-                await download_archive(job["source"], download)
-                await asyncio.to_thread(extract_archive, download, source)
+                await stage_project_url(job["source"], download, source)
             finally:
                 download.unlink(missing_ok=True)
         (workspace / "snapshot.complete").touch()

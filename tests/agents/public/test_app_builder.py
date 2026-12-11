@@ -1627,6 +1627,104 @@ def test_saved_static_site_uses_the_protected_preview_without_docker(tmp_path, m
         assert client.delete(path).json() == {"removed": True}
 
 
+@pytest.mark.parametrize("result", ["ready", "private-submodule", "wrong-revision"])
+def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, monkeypatch, result):
+    def archive(wrapper, commit, files):
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as package:
+            package.comment = commit.encode("ascii")
+            for path, value in files.items():
+                package.writestr(f"{wrapper}/{path}", value)
+        return output.getvalue()
+
+    root_commit, module_commit, nested_commit = "a" * 40, "b" * 40, "c" * 40
+    root_url = "https://codeload.github.com/example/site/zip/HEAD"
+    root_api = "https://api.github.com/repos/example/site/zipball"
+    root_download = "https://codeload.github.com/example/site/legacy.zip/HEAD"
+    root_tree = f"https://api.github.com/repos/example/site/git/trees/{root_commit}?recursive=1"
+    module_base = "https://gitlab.com/api/v4/projects/example%2Ftools%2Fwidget/repository"
+    module_url = module_base + f"/archive.zip?sha={module_commit}"
+    module_tree = module_base + f"/tree?ref={module_commit}&per_page=100&page="
+    nested_url = f"https://codeload.github.com/example/shared/zip/{nested_commit}"
+    root = archive("site", root_commit, {
+        "README.md": "Open index.html.",
+        "index.html": '<script src="/assets/vendor/extra/shared/message.js"></script><main>Fixture site</main>',
+        ".gitmodules": '[submodule "widget"]\n\tpath = assets/vendor\n  url = git@gitlab.com:example/tools/widget.git\n',
+        "assets/vendor/": "",
+    })
+    module = archive("widget", module_commit, {
+        "README.md": "Widget fixture",
+        ".gitmodules": '[submodule "shared"]\n  path = "extra/shared"\n  url = https://github.com/example/shared.git\n',
+    })
+    payload = b"document.title = 'Pinned submodule fixture';"
+    nested = archive("shared", root_commit if result == "wrong-revision" else nested_commit, {"message.js": payload})
+    replies = {
+        root_url: (404, {}, b""),
+        root_api: (302, {"Location": root_download}, b""),
+        root_download: (200, {}, root),
+        root_tree: (200, {}, json.dumps({
+            "truncated": False, "tree": [{"mode": "160000", "path": "assets/vendor", "sha": module_commit}],
+        }).encode()),
+        module_url: (200, {}, module),
+        module_tree + "1&path=extra": (200, {}, json.dumps([
+            {"mode": "100644", "path": f"extra/file-{index}"} for index in range(100)
+        ]).encode()),
+        module_tree + "2&path=extra": (200, {}, json.dumps([
+            {"mode": "160000", "path": "extra/shared", "id": nested_commit},
+        ]).encode()),
+        nested_url: (404, {}, b"") if result == "private-submodule" else (200, {}, nested),
+    }
+    calls = []
+
+    @asynccontextmanager
+    async def https(**_options):
+        @asynccontextmanager
+        async def get(url, headers=None):
+            calls.append((url, dict(headers or {})))
+            status, response_headers, body = replies[url]
+
+            async def chunks(_limit):
+                yield body
+
+            yield public_https.Response(status, response_headers, len(body), chunks)
+
+        yield get
+
+    monkeypatch.setattr(source, "open_public_https", https)
+    monkeypatch.setenv(source.GITHUB_TOKEN_ENV, "synthetic-test-token")
+    monkeypatch.setenv(source.GITLAB_TOKEN_ENV, "synthetic-gitlab-token")
+    monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
+    manager = builds.AppBuilds(tmp_path / "builds")
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        reply = client.post("/api/builds", json={"kind": "url", "source": "https://github.com/example/site"})
+        assert reply.status_code == 202
+        job_id = reply.json()["id"]
+        status_path = f"/api/builds/{job_id}"
+        if result == "ready":
+            job = wait_ready(client, status_path)
+            assert job["mode"] == "static" and job["model_calls"] == 0
+            for _ in range(2):
+                shell = client.get(f"/apps/{job_id}/")
+                preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
+                assert client.get(preview + "assets/vendor/extra/shared/message.js").content == payload
+                assert client.post(status_path + "/restart").status_code == 202
+                wait_ready(client, status_path)
+            assert (manager.path(job_id) / "snapshot.complete").is_file()
+        else:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                job = client.get(status_path).json()
+                if job.get("phase") in {"failed", "ready"}:
+                    break
+                time.sleep(0.1)
+            assert job["phase"] == "failed" and "submodule assets/vendor/extra/shared" in job["message"]
+            assert not (manager.path(job_id) / "snapshot.complete").exists()
+            assert client.get(f"/apps/{job_id}/").status_code == 404
+        assert not (manager.path(job_id) / "submodule-download.bin").exists()
+        assert [url for url, _ in calls] == list(replies)
+        assert {url for url, headers in calls if headers.get("Authorization")} == {root_api, root_tree}
+
+
 @pytest.mark.parametrize("repair", ["revised", "invalid", "unavailable"])
 def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypatch, repair):
     class FailingRunner:
