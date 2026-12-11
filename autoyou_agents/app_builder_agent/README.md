@@ -1,6 +1,6 @@
 # App Builder
 
-App Builder inherits the Website Builder install default. On distributions where Website Builder is opt-in, enable App Builder in the agent settings. Open **Website Apps > App Builder** from AutoYou on the host computer or from an owner device paired through AutoYou Cloud with the admin browser role. The server needs a local Docker Engine 28 or newer in Linux container mode. When the selected engine is an installed Docker Desktop Linux engine, starting a build can launch Docker Desktop and wait for it to become ready. Static projects and recognized stacks can build without a model request. A local Ollama model is needed for an unknown layout or build repair. It receives up to two requests per build. App Builder prioritizes setup and run sections from long READMEs and uses a JSON schema for the plan. Internet Agent search, when enabled, receives a generic setup query without repository names or logs.
+App Builder inherits the Website Builder install default. On distributions where Website Builder is opt-in, enable App Builder in the agent settings. Open **Website Apps > App Builder** from AutoYou on the host computer or from a paired owner device with the admin browser role. Ready-to-serve HTML sites open from their saved files without Docker or Ollama. Projects that run setup, build, or startup commands use a local Docker Engine 28 or newer in Linux container mode. When the selected engine is an installed Docker Desktop Linux engine, starting a build can launch Docker Desktop and wait for it to become ready. Recognized stacks can build without a model request. App Builder can use up to two local Ollama requests to plan an unknown layout and repair build errors. It prioritizes setup and run sections from long READMEs and uses a JSON schema for the plan. Internet Agent search, when enabled, receives a generic setup query without repository names or logs.
 
 Paste a GitHub or GitLab URL for a repository, branch, tag, or commit. Use a link to the whole ref for a branch or tag. You can also paste a public HTTPS ZIP or TAR URL or an absolute project folder on the server. Use the folder or archive upload for a project on another device. Keep the page open while files transfer so App Builder can retry if the connection drops. App Builder saves the source on the server and publishes the verified result in the private **Website Apps** catalog. The job view has the launch link, build status, restart, and removal controls.
 
@@ -39,7 +39,9 @@ When a web project uses static assets from supported CDNs, App Builder saves eli
 
 HTMX pages can swap HTML fragments and receive app events and navigation instructions through the protected preview. App Builder stages version-pinned HTMX and Hyperscript scripts referenced by their unpkg package URLs. App navigation stays under the current preview, and the app receives its own request URL.
 
-The project runs with resource limits in an unprivileged container. The build can reach the supported package registries through a restricted relay. The running app has its own isolated network. After Docker stops the workload, opening the app restores its verified build and installed dependencies when the saved archive and images are available. App Builder falls back to the saved source when it needs to rebuild.
+Projects that run commands use unprivileged containers with resource limits. The build can reach the supported package registries through a restricted relay. The running app has its own isolated network. After Docker stops the workload, opening the app restores its verified build and installed dependencies when the saved archive and images are available. App Builder falls back to the saved source when it needs to rebuild.
+
+A ready-to-serve site keeps its protected preview across AutoYou restarts. App Builder reads the published directory from the saved project snapshot and uses the same browser sandbox and cache for its public dependencies.
 
 Web and command-line apps have a private Docker data volume at `/data`, available through `AUTOYOU_APP_DATA_DIR` and `DATA_DIR`. App Builder links `data`, `uploads`, and `instance` in the working directory to the volume and initializes each from the project on first use. An app's saved data survives workload replacement and an AutoYou restart on the same Docker engine. Other writable runtime files expire when the workload stops. Removing the app also removes its data volume. The volume uses the Docker engine's local disk space.
 
@@ -83,7 +85,7 @@ Add `autoyou.app.json` at the project root when the app uses unusual directories
 }
 ```
 
-`mode` can be `web`, `static`, or `cli`. Use `build` when a separate build command is needed. For `static`, set `directory` to the directory containing the built `index.html` and omit `run`. The runner checks the web entry page before adding the app to Website Apps. For `cli`, set the fixed command in `run`.
+`mode` can be `web`, `static`, or `cli`. Use `build` when a separate build command is needed. For `static`, set `directory` to the directory containing the built `index.html`, relative to `workdir`, and omit `run`. App Builder checks the web entry page before adding the app to Website Apps. For `cli`, set the fixed command in `run`.
 
 Set `auto_port` to `true` in a web plan when the app selects its own port. App Builder passes the planned `port` in the environment and can use the app's single other listener.
 

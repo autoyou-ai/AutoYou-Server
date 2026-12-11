@@ -1477,7 +1477,11 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
     monkeypatch.setattr(builds, "verify_http", lambda *_: True)
     monkeypatch.setattr(builds, "builds_root", lambda: manager.root)
     monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
-    payload = folder_upload({"Fixture/README.md": b"Open index.html", "Fixture/index.html": b"Ready"})
+    payload = folder_upload({
+        "Fixture/README.md": b"Open index.html",
+        "Fixture/index.html": b"Ready",
+        "Fixture/autoyou.app.json": b'{"stack":"python","mode":"static","install":["python","--version"]}',
+    })
     with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
         upload = {"kind": "upload", "source": "Fixture", "size": len(payload), "upload_key": "b" * 32}
         assert client.get("/api/builds?capabilities=true").json()["idempotent_uploads"] is True
@@ -1530,6 +1534,68 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
         assert False in engine_checks
 
 
+def test_saved_static_site_uses_the_protected_preview_without_docker(tmp_path, monkeypatch):
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    payload = folder_upload({
+        "Fixture/README.md": b"Open index.html.",
+        "Fixture/index.html": b'<!doctype html><head><link rel="stylesheet" href="/style.css"></head><main>Static app</main>',
+        "Fixture/style.css": b".fixture { background-image: url('/image.png'); }",
+        "Fixture/image.png": b"fixture-image",
+        "Fixture/docs/index.html": b'<!doctype html><head></head><main>Documentation</main>',
+        "Fixture/.env": b"EXAMPLE_VALUE=synthetic-only",
+    })
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        reply = client.post("/api/builds", json={"kind": "upload", "source": "Fixture", "size": len(payload)})
+        assert reply.status_code == 202
+        job_id = reply.json()["id"]
+        path = f"/api/builds/{job_id}"
+        assert client.put(path + "/upload?offset=0", content=payload).status_code == 200
+        assert client.post(path + "/finish").status_code == 202
+        job = wait_ready(client, path)
+        assert job["model_calls"] == 0 and job["mode"] == "static"
+        assert manager.read(job_id).get("port") is None
+        assert client.get(path + "/verify").json() == {"ready": True}
+        shell = client.get(f"/apps/{job_id}/")
+        full_preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1]
+        preview = full_preview.removeprefix("/agent/app_builder_agent")
+        page = client.get(preview)
+        assert page.status_code == 200 and "Static app" in page.text
+        assert f'href="{full_preview}style.css"' in page.text
+        assert "allow-same-origin" not in page.headers["content-security-policy"]
+        assert client.head(preview).content == b""
+        assert client.head(preview).headers["content-length"] == str(len(page.content))
+        assert f"url('{full_preview}image.png')" in client.get(preview + "style.css").text
+        partial = client.get(preview + "image.png", headers={"Range": "bytes=0-6"})
+        assert partial.status_code == 206 and partial.content == b"fixture"
+        assert partial.headers["content-range"] == "bytes 0-6/13"
+        assert client.post(preview + "image.png").status_code == 405
+        assert client.options(preview).headers["access-control-allow-methods"] == "GET, HEAD, OPTIONS"
+        docs = client.get(preview + "docs?q=fixture", follow_redirects=False)
+        assert docs.status_code == 307
+        assert docs.headers["location"] == full_preview + "docs/?q=fixture"
+        assert f'<base href="{full_preview}docs/">' in client.get(preview + "docs/").text
+        history = client.get(preview + "route/example", headers={"Accept": "text/html"})
+        assert f'<base href="{full_preview}">' in history.text
+        assert client.get(preview + "missing.js", headers={"Accept": "text/html"}).status_code == 404
+        assert client.get(preview + ".env", headers={"Accept": "text/html"}).status_code == 404
+        assert client.get(preview, headers=SHARED_REMOTE).status_code == 404
+        assert client.get(preview + "%2e%2e/job.json").status_code == 400
+        restarted_server = builds.AppBuilds(manager.root)
+        with TestClient(website.create_app(restarted_server), headers=OWN_REMOTE) as after_restart:
+            reopened = after_restart.get(f"/apps/{job_id}/")
+            new_preview = re.search(r'<iframe[^>]+src="([^"]+)"', reopened.text)[1]
+            assert after_restart.get(new_preview.removeprefix("/agent/app_builder_agent")).status_code == 200
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(preview):
+                pass
+        assert client.post(path + "/restart").status_code == 202
+        wait_ready(client, path)
+        assert client.get(preview).status_code == 404
+        assert client.delete(path).json() == {"removed": True}
+
+
 @pytest.mark.parametrize("repair", ["revised", "invalid", "unavailable"])
 def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypatch, repair):
     class FailingRunner:
@@ -1564,6 +1630,7 @@ def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypat
     folder = tmp_path / "project"
     folder.mkdir()
     (folder / "index.html").write_text("Fixture")
+    (folder / "autoyou.app.json").write_text('{"stack":"python","mode":"static","install":["python","--version"]}')
     manager = builds.AppBuilds(tmp_path / "builds")
     monkeypatch.setattr(builds, "DockerRunner", FailingRunner)
     monkeypatch.setattr(builds, "builds_root", lambda: manager.root)
@@ -1592,40 +1659,17 @@ def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypat
 
 
 def test_harness_plan_retries_saved_source_without_ollama(tmp_path, monkeypatch):
-    class Runner:
-        def __init__(self, _job_id, *, start_engine=False):
-            pass
-
-        def prepare(self, project, plan, _workspace, _update):
-            assert (project / "public" / "index.html").read_text() == "Fixture"
-            if plan.directory != "public":
-                raise source.BuildError("The supplied directory has no index.html.")
-
-        def cache_build(self, _workspace):
-            return None
-
-        def launch(self, _plan, workspace):
-            (workspace / "relay.pem").touch()
-            return AppEndpoint(12345, "00" * 32)
-
-        def running(self, port, *, service_kinds=()):
-            return port == 12345
-
-        def clean(self, *, remove_data=False):
-            pass
-
     async def unexpected_model(*_):
         pytest.fail("The harness supplied the plan")
 
     folder = tmp_path / "project"
-    (folder / "public").mkdir(parents=True)
-    (folder / "public" / "index.html").write_text("Fixture")
+    (folder / "site" / "public").mkdir(parents=True)
+    (folder / "site" / "public" / "index.html").write_text("Fixture")
     manager = builds.AppBuilds(tmp_path / "builds")
-    monkeypatch.setattr(builds, "DockerRunner", Runner)
+    monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
     monkeypatch.setattr(builds, "suggested_plan", unexpected_model)
-    monkeypatch.setattr(builds, "verify_http", lambda *_: True)
     monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
-    initial = {"stack": "python", "mode": "static", "directory": "missing"}
+    initial = {"stack": "python", "mode": "static", "workdir": "site", "directory": "missing"}
     source_input = {"kind": "folder", "source": str(folder)}
     with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
         invalid = client.post("/api/builds", json={**source_input, "plan": {**initial, "workdir": "../outside"}})
@@ -1640,13 +1684,14 @@ def test_harness_plan_retries_saved_source_without_ollama(tmp_path, monkeypatch)
                 break
             time.sleep(0.05)
         assert failed["phase"] == "failed" and failed["model_calls"] == 0
-        assert "no index.html" in failed["message"]
+        assert "static site directory is unavailable" in failed["message"]
         folder.rename(tmp_path / "original-moved")
         revised = {"plan": {**initial, "directory": "public"}}
         assert client.post(f"{path}/restart", headers=SHARED_REMOTE, json=revised).status_code == 403
         assert client.post(f"{path}/restart", json=revised).status_code == 202
         assert wait_ready(client, path, seconds=5)["model_calls"] == 0
         assert client.get(f"{path}/verify").json() == {"ready": True}
+        assert manager.read(created.json()["id"])["static_directory"] == "project/site/public"
         assert client.post(f"{path}/restart", json=revised).status_code == 422
 
 
@@ -1789,7 +1834,10 @@ def test_docker_build_through_website_proxy(tmp_path, monkeypatch):
         with TestClient(page.app, headers=OWN_REMOTE) as client:
             assert client.get("/agent/app_builder_agent/").status_code == 200
             api = "/agent/app_builder_agent/api/builds"
-            reply = client.post(api, json={"kind":"upload", "source":"Example", "size":len(payload)})
+            reply = client.post(api, json={
+                "kind": "upload", "source": "Example", "size": len(payload),
+                "plan": {"stack": "python", "mode": "static", "install": ["python", "--version"]},
+            })
             assert reply.status_code == 202
             job_path = f"{api}/{reply.json()['id']}"
             try:

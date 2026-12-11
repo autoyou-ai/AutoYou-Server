@@ -354,12 +354,16 @@ def unpack_browser_folder(upload: Path, destination: Path) -> None:
             raise BuildError("The folder upload contains unexpected data.")
 
 
+def is_runtime_entry(name: str) -> bool:
+    name = name.casefold()
+    return name not in OMIT_DIRS and name != ".env" and not name.startswith(".env.")
+
+
 def project_tar(source: Path, output: Path) -> None:
     # Supply ownership for the unprivileged build user. Never package VCS metadata,
     # local dependency trees, or conventional dotenv credentials into the runner.
     def select(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
-        name = PurePosixPath(info.name).name.casefold()
-        if name in OMIT_DIRS or name == ".env" or name.startswith(".env."):
+        if not is_runtime_entry(PurePosixPath(info.name).name):
             return None
         info.uid = info.gid = 1000
         info.uname = info.gname = ""

@@ -296,13 +296,15 @@ async def _download_asset(get, asset: BrowserAsset) -> bytes:
         return b""
 
 
-async def prepare_browser_assets(workspace: Path, source: Path, entry_url: str, fingerprint: str) -> None:
+async def prepare_browser_assets(workspace: Path, source: Path, entry_url: str = "", fingerprint: str = "",
+                                 *, entry_html: str = "") -> None:
     folder = workspace / ASSET_DIRECTORY
     marker = folder / "prepared-v2"
     if marker.is_file():
         return
     certificate = workspace / "relay.pem"
-    entry_html = await _read_entry_document(entry_url, fingerprint) if certificate.is_file() and certificate.stat().st_size else ""
+    if entry_url and certificate.is_file() and certificate.stat().st_size:
+        entry_html = await _read_entry_document(entry_url, fingerprint)
     discovered = await asyncio.to_thread(_discovered_assets, source, entry_html)
     folder.mkdir(exist_ok=True)
     pending = list(discovered.values())

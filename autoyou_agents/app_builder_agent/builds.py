@@ -27,13 +27,14 @@ from autoyou_agents.website_agent.imported_app import imported_app_frontend
 from shared.platform_runtime import get_mutable_data_dir, get_user_data_dir
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
-from .browser_assets import prepare_browser_assets
-from .plan import MAX_ARGUMENTS, MAX_MODEL_CALLS, BuildPlan, InvalidModelPlan, detect_plan, suggested_plan
+from .browser_assets import MAX_DOCUMENT_BYTES, prepare_browser_assets
+from .plan import MAX_ARGUMENTS, MAX_MODEL_CALLS, BuildPlan, InvalidModelPlan, detect_plan, read_text, suggested_plan
 from .runner import (DJANGO_SIGNING_KEY, LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, START_COMMAND_EXITED,
-                     DockerRunner, RuntimeUnavailable, relay_name, verify_http)
+                     AppEndpoint, DockerRunner, RuntimeUnavailable, relay_name, verify_http)
 from .services import SERVICE_SECRET, discover_services
 from .source import (MAX_SOURCE_BYTES, BuildError, copy_folder, download_archive, extract_archive, project_root,
                      project_url, unpack_browser_folder)
+from .static_site import static_directory, verify_static_site
 
 LOGGER = logging.getLogger(__name__)
 MAX_JOBS = 20
@@ -400,6 +401,20 @@ class AppBuilds:
                     plan.services = discover_services(source)
             else:
                 plan = detect_plan(source)
+            if (plan is not None and plan.mode == "static" and not job.get("runtime_attempted")
+                    and not (plan.install or plan.build or plan.setup or plan.package_manager)):
+                status("verifying", "Preparing the saved website files.")
+                relative = (source / plan.workdir / plan.directory).relative_to(workspace / "source").as_posix()
+                published = static_directory(workspace, relative)
+                if not verify_static_site(published, plan.health_path):
+                    raise BuildError("The static directory needs a readable index.html and its configured health path.")
+                try:
+                    entry_html = await asyncio.to_thread(read_text, published / "index.html", MAX_DOCUMENT_BYTES)
+                    await prepare_browser_assets(workspace, published, entry_html=entry_html)
+                except (OSError, ValueError):
+                    LOGGER.warning("App Builder could not prepare browser assets for %s", job_id)
+                self._publish_ready(job, plan, AppEndpoint(None), {}, static_directory=relative)
+                return
             status("preparing", "Checking the local container engine.")
             runner = await asyncio.to_thread(DockerRunner, job_id, start_engine=True)
             self.update(job_id, runtime_attempted=True)
@@ -481,11 +496,7 @@ class AppBuilds:
                                                  endpoint.fingerprint)
                 except (OSError, ValueError):
                     LOGGER.warning("App Builder could not prepare browser assets for %s", job_id)
-            agent = scaffold_imported_app(job_id, job["title"], workspace / "agent")
-            self.update(job_id, phase="ready", message="Verified and available in Website Apps.",
-                        port=endpoint.port, relay_host=endpoint.host, fingerprint=endpoint.fingerprint,
-                        app_entry=endpoint.path, app_view=endpoint.view, app_openapi_path=endpoint.openapi_path,
-                        plan=plan.to_dict(), agent=agent, prepared_build=cache, use_saved_plan=False, requested_plan=None)
+            self._publish_ready(job, plan, endpoint, cache)
         except Exception as exc:
             if runner is not None and clean_on_failure:
                 try:
@@ -503,6 +514,16 @@ class AppBuilds:
                     if path.name != saved and PREPARED_NAME.fullmatch(path.name):
                         with suppress(OSError):
                             path.unlink(missing_ok=True)
+
+    def _publish_ready(self, job: dict, plan: BuildPlan, endpoint: AppEndpoint, cache: dict,
+                       *, static_directory: str | None = None) -> None:
+        job_id = job["id"]
+        agent = scaffold_imported_app(job_id, job["title"], self.path(job_id) / "agent")
+        self.update(job_id, phase="ready", message="Verified and available in Website Apps.",
+                    port=endpoint.port, relay_host=endpoint.host, fingerprint=endpoint.fingerprint,
+                    app_entry=endpoint.path, app_view=endpoint.view, app_openapi_path=endpoint.openapi_path,
+                    plan=plan.to_dict(), agent=agent, prepared_build=cache, use_saved_plan=False, requested_plan=None,
+                    static_directory=static_directory)
 
     async def _ask(self, job_id: str, source: Path, prior: BuildPlan | None, error: str = "", research: str = "") -> BuildPlan:
         job = self.read(job_id)
@@ -539,6 +560,8 @@ class AppBuilds:
         return self.public(job)
 
     def _running(self, job: dict) -> bool:
+        if directory := job.get("static_directory"):
+            return verify_static_site(static_directory(self.path(job["id"]), directory), job["plan"]["health_path"])
         runner = DockerRunner(job["id"])
         certificate = self.path(job["id"]) / "relay.pem"
         host = _preview_host(job)
@@ -556,7 +579,7 @@ class AppBuilds:
             return False
         try:
             return await asyncio.to_thread(self._running, job)
-        except BuildError:
+        except (BuildError, OSError, RuntimeError):
             return False
 
     async def remove(self, job_id: str) -> None:
@@ -598,14 +621,21 @@ class AppBuilds:
         self.previews[token] = PreviewGrant(job["id"], now + 3600, job["updated"], host)
         return token
 
-    def preview_target(self, job_id: str, token: str) -> tuple[int, bytes, str]:
+    def preview_target(self, job_id: str, token: str) -> tuple[int, bytes, str] | Path:
         job = self.read(job_id)
         record = self.previews.get(token)
+        directory = job.get("static_directory")
         if (not record or record.job_id != job_id or record.expires_at <= time.monotonic() or record.revision != job["updated"]
-                or job["phase"] != "ready" or not job.get("port") or not job.get("fingerprint") or job_id in self.removing):
+                or job["phase"] != "ready" or job_id in self.removing
+                or not (directory or (job.get("port") and job.get("fingerprint")))):
             if record and record.job_id == job_id:
                 self.previews.pop(token, None)
             raise KeyError(job_id)
+        if directory:
+            try:
+                return static_directory(self.path(job_id), directory)
+            except BuildError as exc:
+                raise KeyError(job_id) from exc
         return job["port"], bytes.fromhex(job["fingerprint"]), record.host
 
     def preview_cookies(self, token: str) -> AppCookieJar:

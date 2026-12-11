@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import mimetypes
 import re
 import shlex
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -16,10 +17,11 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from autoyou_agents.app_builder_agent.browser_assets import (
-    ASSET_DIRECTORY, ASSET_ROUTE, parse_asset, rewrite_app_links, rewrite_browser_assets,
+    ASSET_DIRECTORY, ASSET_ROUTE, ASSET_TYPES, parse_asset, rewrite_app_links, rewrite_browser_assets,
 )
 from autoyou_agents.app_builder_agent.builds import AppBuilds
 from autoyou_agents.app_builder_agent.source import BuildError, REMOTE_UPLOAD_CHUNK_BYTES, UPLOAD_CHUNK_BYTES
+from autoyou_agents.app_builder_agent.static_site import MAX_PREVIEW_BYTES, served_file
 from autoyou_agents.shared_tools.scheduler_mission_control import _describe_chat_auth_state, create_agent_chat_app
 from autoyou_agents.website_agent.imported_app import imported_app_page
 from shared.remote_access_policy import REMOTE_BROWSER_HEADER, request_can_build_apps
@@ -42,7 +44,6 @@ PREVIEW_HEADERS = {
                                 "connect-src 'self'; form-action 'self'; frame-ancestors 'self'; base-uri 'self'"),
     "Access-Control-Allow-Origin": "*",
 }
-MAX_PREVIEW_BYTES = 24 * 1024 * 1024
 MAX_APP_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_SOCKET_MESSAGE_BYTES = 2 * 1024 * 1024
 SAFE_REQUEST_HEADERS = {
@@ -171,6 +172,58 @@ for(const key of ['WebSocket','EventSource']){
     return source[:head.end()] + shim + source[head.end():] if head else shim + source
 
 
+def _rewrite_document(content: bytes, media_type: str, prefix: str, path: str, assets: Path,
+                      *, htmx_request: bool) -> bytes:
+    text = content.decode("utf-8", errors="replace")
+    if media_type == "text/html":
+        # Fragments are inserted into a document that already has the preview bridge.
+        text = rewrite_app_links(text, prefix) if htmx_request else _preview_html(text, prefix, path)
+        with suppress(OSError, ValueError):
+            text = rewrite_browser_assets(text, prefix, assets)
+    else:
+        text = re.sub(r'''(url\(\s*['"]?)(/(?!/))''', lambda match: match[1] + prefix, text, flags=re.I)
+    return text.encode("utf-8")
+
+
+def _read_document(path: Path) -> bytes:
+    with path.open("rb") as document:
+        return document.read(MAX_PREVIEW_BYTES + 1)
+
+
+async def _static_preview(request: Request, directory: Path, path: str, prefix: str, assets: Path,
+                          headers: dict[str, str]) -> Response:
+    if request.method not in {"GET", "HEAD"}:
+        return Response(status_code=405, headers={**headers, "Allow": "GET, HEAD, OPTIONS"})
+    try:
+        selected = await asyncio.to_thread(
+            served_file, directory, path, allow_index_fallback="text/html" in request.headers.get("accept", ""),
+        )
+    except BuildError as exc:
+        raise HTTPException(400, "Invalid app path.") from exc
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(404, "The saved app file is unavailable.") from exc
+    if selected is None:
+        raise HTTPException(404, "The saved app file is unavailable.")
+    file, redirect = selected
+    if redirect:
+        location = prefix.rstrip("/") + _target_path(path) + "/"
+        return RedirectResponse(location + (f"?{request.url.query}" if request.url.query else ""), headers=headers)
+    media_type = ASSET_TYPES.get(file.suffix.lower()) or mimetypes.guess_type(file)[0] or "application/octet-stream"
+    if media_type not in {"text/html", "text/css"}:
+        return FileResponse(file, headers=headers, media_type=media_type)
+    try:
+        raw = await asyncio.to_thread(_read_document, file)
+    except OSError as exc:
+        raise HTTPException(404, "The saved app file is unavailable.") from exc
+    if len(raw) > MAX_PREVIEW_BYTES:
+        raise HTTPException(502, "The app response exceeds the preview size limit.")
+    document_path = _target_path(file.relative_to(directory).as_posix())
+    content = _rewrite_document(raw, media_type, prefix, document_path, assets,
+                                htmx_request=request.headers.get("hx-request") == "true")
+    return Response(content if request.method == "GET" else b"", media_type=media_type,
+                    headers={**headers, "Content-Length": str(len(content))})
+
+
 async def _reject_socket_redirect(_session, _context, _params) -> None:
     raise aiohttp.ClientConnectionError("App WebSocket endpoints cannot redirect")
 
@@ -237,7 +290,10 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
         try:
             if not request_can_build_apps(websocket) or path.startswith(f"{ASSET_ROUTE}/"):
                 raise KeyError(job_id)
-            port, fingerprint, host = builds.preview_target(job_id, token)
+            preview = builds.preview_target(job_id, token)
+            if isinstance(preview, Path):
+                raise KeyError(job_id)
+            port, fingerprint, host = preview
             target = f"wss://{host}:{port}{_target_path(path)}"
         except (KeyError, HTTPException):
             await websocket.close(code=1008, reason="App preview is unavailable")
@@ -265,7 +321,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
         if not request_can_build_apps(request):
             raise HTTPException(404, "App preview is unavailable.")
         try:
-            port, fingerprint, host = builds.preview_target(job_id, token)
+            preview = builds.preview_target(job_id, token)
         except KeyError as exc:
             raise HTTPException(404, "This preview expired. Open the app from App Builder again.") from exc
         prefix = f"{BASE}runtime/{job_id}/{token}/"
@@ -274,6 +330,8 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
             "Access-Control-Allow-Headers": ", ".join(sorted(SAFE_REQUEST_HEADERS)),
             "Access-Control-Expose-Headers": ", ".join(sorted(HTMX_RESPONSE_HEADERS)),
         }
+        if isinstance(preview, Path):
+            headers["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS"
         if request.method == "OPTIONS":
             return Response(status_code=204, headers=headers)
         asset_folder = builds.path(job_id) / ASSET_DIRECTORY
@@ -287,6 +345,9 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                 if file:
                     return FileResponse(file, headers=headers, media_type=asset.media_type)
             raise HTTPException(404, "This browser asset is unavailable.")
+        if isinstance(preview, Path):
+            return await _static_preview(request, preview, path, prefix, asset_folder, headers)
+        port, fingerprint, host = preview
         target_path = _target_path(path)
         target = f"https://{host}:{port}{target_path}"
         if request.url.query:
@@ -336,21 +397,12 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                 if len(content) + len(chunk) > MAX_PREVIEW_BYTES:
                     raise HTTPException(502, "The app response exceeds the preview size limit.")
                 content.extend(chunk)
+            if content and reply.content_type in {"text/html", "text/css"}:
+                content = _rewrite_document(bytes(content), reply.content_type, prefix, target_path, asset_folder,
+                                            htmx_request=htmx_request)
             if content and reply.content_type == "text/html":
-                text = content.decode("utf-8", errors="replace")
-                # HTMX inserts this markup into the existing document, which already has the preview bridge.
-                text = rewrite_app_links(text, prefix) if htmx_request else _preview_html(text, prefix, target_path)
-                try:
-                    text = rewrite_browser_assets(text, prefix, asset_folder)
-                except (OSError, ValueError):
-                    pass
-                content = text.encode("utf-8")
                 headers = {key: value for key, value in headers.items() if key.lower() != "content-type"}
                 headers["Content-Type"] = "text/html; charset=utf-8"
-            if content and reply.content_type == "text/css":
-                css = content.decode("utf-8", errors="replace")
-                content = re.sub(r'''(url\(\s*['"]?)(/(?!/))''',
-                                 lambda match: match[1] + prefix, css, flags=re.I).encode("utf-8")
             return Response(bytes(content), status_code=reply.status, headers=headers)
         except (aiohttp.ClientError, TimeoutError) as exc:
             raise HTTPException(502, "The app is offline. Reopen it from App Builder to restore it.") from exc
@@ -447,7 +499,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
             if not await builds.verify(job_id):
                 builds.restart(job_id)
                 return RedirectResponse(f"{BASE}?build={job_id}", status_code=303, headers=NO_STORE)
-            preview = f"{BASE}runtime/{job_id}/{builds.grant(job)}/" if job.get("port") else ""
+            preview = f"{BASE}runtime/{job_id}/{builds.grant(job)}/" if job.get("port") or job.get("static_directory") else ""
             return HTMLResponse(imported_app_page(job, preview), headers=LAUNCH_HEADERS)
 
     inner = create_agent_chat_app(AGENT, "App Builder", "Build an app from a project.", FRONTEND, add_routes)
