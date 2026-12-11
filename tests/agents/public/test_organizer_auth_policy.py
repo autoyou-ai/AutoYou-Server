@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from autoyou_agents.shared_tools import scheduler_mission_control as security
 from autoyou_agents.organizer_agent.website.backend import app as organizer
+from shared import agent_web_kit
 
 
 REMOTE = {"X-AutoYou-Remote-Browser": "webrtc", "X-AutoYou-Remote-Access-Role": "editor"}
@@ -174,10 +175,31 @@ def test_mobile_proxy_uses_the_otp_gate_then_loads_content(runtime, engine, exis
         def log_message(self, *args):
             pass
 
+        def send_content(self, status, headers, body):
+            self.send_response(status)
+            for name, value in headers:
+                if name not in {"content-length", "content-encoding", "transfer-encoding", "connection"}:
+                    self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                pass  # The auth reload cancels any older, still-running fetch.
+
         def serve(self):
             parsed = urlsplit(self.path)
             if not parsed.path.startswith(prefix + "/"):
                 self.send_error(404)
+                return
+            proxy_path = parsed.path.removeprefix(prefix + "/")
+            if agent_web_kit.is_asset_request(proxy_path):
+                asset = agent_web_kit.asset(proxy_path)
+                if asset is None:
+                    self.send_error(404)
+                else:
+                    body, headers = asset
+                    self.send_content(200, headers.items(), body)
                 return
             path = parsed.path.removeprefix(prefix) + ("?" + parsed.query if parsed.query else "")
             content = self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -194,16 +216,7 @@ def test_mobile_proxy_uses_the_otp_gate_then_loads_content(runtime, engine, exis
                 summaries.append(response.status_code)
             if parsed.path == prefix + "/api/auth/login":
                 logins.append(response.status_code)
-            self.send_response(response.status_code)
-            for name, value in response.headers.multi_items():
-                if name not in {"content-length", "content-encoding", "transfer-encoding", "connection"}:
-                    self.send_header(name, value)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            try:
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
-                pass  # The auth reload cancels any older, still-running fetch.
+            self.send_content(response.status_code, response.headers.multi_items(), body)
 
         do_GET = serve
         do_POST = serve
@@ -246,6 +259,7 @@ def _check_mobile_browser(browser_api, engine, origin, prefix, runtime, existing
         page.locator("#autoyou-auth-gate").wait_for(state="hidden")
         page.get_by_role("heading", name="My Content", exact=True).wait_for()
         page.locator("#content-host .ayc-root").wait_for()
+        page.wait_for_function("window.AutoYouKit")
         assert summaries and summaries[-1] == 200
         assert logins == ([] if existing_shared_session else [401, 200])
         assert not page.get_by_text("My Content could not be loaded", exact=True).is_visible()

@@ -2,6 +2,7 @@
 # Licensed under the AutoYou Source-Available License.
 # See LICENSE in the project root for license information.
 
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from threading import Barrier
 
@@ -445,7 +446,7 @@ def test_runtime_module_plan_keeps_agent_ui_assets_only(tmp_path):
     assert "autoyou_agents/internet_agent/chrome_profile/Default/Preferences" not in asset_paths
 
 
-def test_runtime_module_plan_uses_one_bytecode_package_bridge(tmp_path):
+def test_runtime_module_plan_keeps_explicit_package_initializers(tmp_path):
     _populate_required_runtime_sources(tmp_path)
     _write_text(tmp_path / "shared" / "platform_runtime.py")
     _write_text(tmp_path / "autoyou_agents" / "agent.py")
@@ -455,7 +456,7 @@ def test_runtime_module_plan_uses_one_bytecode_package_bridge(tmp_path):
     plan = runtime_builder.build_runtime_module_plan(tmp_path)
     bridge_paths = {path.as_posix() for path in plan.bridge_stubs}
 
-    assert bridge_paths == {"autoyou_agents/__init__.py"}
+    assert bridge_paths == {"autoyou_agents/__init__.py", "shared/agent_web_kit/__init__.py"}
 
 
 def test_build_packaged_runtime_modules_emits_bytecode_package_bridge(tmp_path, monkeypatch):
@@ -576,6 +577,26 @@ def test_runtime_module_plan_ships_app_builder_code_and_website():
         "autoyou_agents/app_builder_agent/website/frontend/index.html",
         "autoyou_agents/app_builder_agent/website/frontend/assets/app-builder/SKILL.md",
     } <= assets
+
+
+def test_bundled_web_kit_loads_its_stylesheet_and_script(tmp_path):
+    repo_root = Path(__file__).resolve().parents[3]
+    plan = runtime_builder.build_runtime_module_plan(repo_root)
+    runtime_root = tmp_path / runtime_builder.RUNTIME_MODULES_DIRNAME
+    runtime_builder._copy_static_runtime_files(repo_root=repo_root, output_root=runtime_root, plan=plan)
+    runtime_builder._write_bridge_stubs(
+        repo_root=repo_root, output_root=runtime_root, build_root=tmp_path / "build", plan=plan,
+    )
+    kit_path = runtime_root / "shared" / "agent_web_kit" / "__init__.pyc"
+    spec = spec_from_file_location("packaged_agent_web_kit", kit_path)
+    kit = module_from_spec(spec)
+    spec.loader.exec_module(kit)
+
+    for extension, media_type in (("css", "text/css"), ("js", "text/javascript")):
+        path = kit.asset_path("/agent/app_builder_agent", extension).removeprefix("/agent/app_builder_agent/")
+        body, headers = kit.asset(path)
+        assert body == (repo_root / "shared" / "agent_web_kit" / f"kit.{extension}").read_bytes()
+        assert headers["Content-Type"].startswith(media_type)
 
 
 def test_runtime_module_plan_includes_voice_training_agent_runtime(tmp_path):

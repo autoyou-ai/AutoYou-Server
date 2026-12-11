@@ -65,6 +65,8 @@ PACKAGE_RUNTIME_ROOTS = (
 STATIC_RUNTIME_FILES = (
     Path("shared") / "game_sdk.js",
     Path("shared") / "tunnelmole_node_launcher.mjs",
+    Path("shared") / "agent_web_kit" / "kit.css",
+    Path("shared") / "agent_web_kit" / "kit.js",
     Path("autoyou_agents") / "shared_tools" / "desktop_asset_schema.json",
     # Runs under the separate voice-clone Python, which cannot load compiled modules.
     Path("shared") / "voice_clone_worker.py",
@@ -199,6 +201,8 @@ def __getattr__(name: str) -> Any:
 EMPTY_PACKAGE_BRIDGE_STUB = '"""Packaged runtime package marker."""\n'
 BRIDGE_STUBS = {
     Path("autoyou_agents") / "__init__.py": AUTOYOU_AGENTS_BRIDGE_STUB,
+    # The kit implements its API in the package initializer.
+    Path("shared") / "agent_web_kit" / "__init__.py": None,
 }
 TRUSTED_AUTOYOU_AGENT_SUBDIRS = frozenset(BUILTIN_AGENT_PACKAGE_NAMES) | frozenset({"shared_tools", "self_improvement"})
 
