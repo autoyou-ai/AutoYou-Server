@@ -1167,6 +1167,30 @@ async def test_planner_reuses_the_chat_models_window_and_retains_diagnostics(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pin", ["", "npm@10.8.2", "pnpm@10.33.0"])
+async def test_runtime_repair_preserves_the_existing_package_manager_pin(tmp_path, monkeypatch, pin):
+    from autoyou_agents import model_config
+    from shared import ollama_gateway
+
+    manager = pin.partition("@")[0] or "npm"
+    run = [manager, "run", "start"]
+    prior = BuildPlan("node", "web", run=run, package_manager=pin)
+    monkeypatch.setattr(model_config, "resolve_ollama_num_ctx", lambda name: (4096, "fixture"))
+
+    async def probe(_base):
+        return {"models": ["synthetic:1b"]}
+
+    async def chat(**_request):
+        return {"response": json.dumps({"runtime_version": "26", "package_manager": manager})}
+
+    monkeypatch.setattr(ollama_gateway, "probe_ollama", probe)
+    monkeypatch.setattr(ollama_gateway, "call_ollama_gateway", chat)
+    plan = await suggested_plan(tmp_path, prior, "Unsupported engine. This project requires Node.js 26.")
+    assert plan.runtime_version == "26"
+    assert plan.run == run and plan.package_manager == pin
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("instructions", "model_mode", "schema_hint", "expected_mode", "expected_schema"),
     [

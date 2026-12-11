@@ -997,6 +997,7 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
     context.update({path.relative_to(source).as_posix(): read_text(path, 1000)
                     for path in dotnet_projects[:4] if path.is_file()})
     package = _json_file(source / "package.json")
+    pin = ""
     if isinstance(package, dict):
         pin = _node_package_manager(source, package)
         context["Node build metadata"] = {
@@ -1094,6 +1095,10 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
     try:
         payload = json.loads(fenced[1] if fenced else value)
         if isinstance(payload, dict):
+            # A repeated manager name carries forward its existing version selection.
+            selected_pin = (prior.package_manager if prior is not None else pin) or ""
+            if payload.get("package_manager") == (selected_pin.partition("@")[0] or "npm"):
+                payload["package_manager"] = selected_pin
             mode = payload.get("mode", prior.mode if prior else None)
             schema_path = payload.get("openapi_path")
             local_schema = isinstance(schema_path, str) and _is_openapi_path(schema_path)
