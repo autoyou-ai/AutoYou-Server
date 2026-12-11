@@ -31,7 +31,7 @@ from autoyou_agents.shared_tools._subprocess_env import scrubbed_subprocess_env
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .broker import BROKER
-from .plan import BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, IMAGES, NATIVE_APP, BuildPlan
+from .plan import BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, IMAGES, NATIVE_APP, RUNNER_USER_BIN, BuildPlan
 from .services import SERVICE_VERSIONS, CompanionService, service_password
 from .source import BuildError, project_tar
 
@@ -740,7 +740,7 @@ class DockerRunner:
                     "--label", f"{DOCKER_LABEL}={self.name}", self.network)
         app_env = self._ensure_services(plan, workspace)
         app_env.update(self._framework_environment(plan, workspace))
-        paths = ["/tmp/.local/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        paths = [RUNNER_USER_BIN, "/usr/local/bin", "/usr/bin", "/bin"]
         runtime_options = []
         if plan.stack == "go":
             paths.insert(1, "/usr/local/go/bin")

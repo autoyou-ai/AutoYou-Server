@@ -17,6 +17,7 @@ from .source import BuildError, read_yaml_mapping, relative_parts
 
 
 NATIVE_APP = "/work/.autoyou-app"
+RUNNER_USER_BIN = "/tmp/.local/bin"
 BUILD_CACHE_DIR = "/autoyou-build-cache"
 DOTNET_PUBLISH_DIR = "/work/.autoyou-publish"
 DOTNET_FRAMEWORK = re.compile(r"net(10\.0|11\.0)")
@@ -321,6 +322,33 @@ def _python_framework(path: Path) -> tuple[str, str, str] | None:
         constructor, variables, schema_path = applications[0]
         return constructor, variables[0], schema_path
     return None
+
+
+def _python_console_plan(source: Path) -> BuildPlan | None:
+    try:
+        metadata = tomllib.loads(read_text(source / "pyproject.toml", 128 * 1024))
+    except (OSError, ValueError):
+        return None
+    project = metadata.get("project")
+    scripts = project.get("scripts") if isinstance(project, dict) else None
+    if not isinstance(scripts, dict) or len(scripts) != 1:
+        return None
+    name, target = next(iter(scripts.items()))
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name) or not isinstance(target, str):
+        return None
+    module, separator, function = target.partition(":")
+    if not separator or not all(
+        part.isidentifier() for reference in (module.strip(), function.strip()) for part in reference.split(".")
+    ):
+        return None
+
+    readme = next((path for path in sorted(source.iterdir()) if path.name.lower() in README_NAMES and path.is_file()), None)
+    if readme is not None and README_HTTP_LISTENER.search(_readme_setup(readme)):
+        return None
+    # pip installs the console script in the isolated runner's user bin directory.
+    return BuildPlan("python", "cli", install=["python", "-m", "pip", "install", "."],
+                     run=["python", f"{RUNNER_USER_BIN}/{name}"],
+                     runtime_version=_version(source / ".python-version", "python"))
 
 
 def _django_plan(source: Path, install: list[str]) -> BuildPlan | None:
@@ -763,7 +791,7 @@ def _detect_plan(source: Path) -> BuildPlan | None:
         return plan
     if (source / "index.html").is_file():
         return BuildPlan("python", "static")
-    return None
+    return _python_console_plan(source)
 
 
 def _ollama_model() -> str:

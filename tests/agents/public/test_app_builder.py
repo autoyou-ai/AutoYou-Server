@@ -532,6 +532,35 @@ def test_django_plan_applies_migrations_and_detects_a_documented_render_launch(t
     assert plan.run[:4] == ["python", "-m", "gunicorn", "sample.asgi:application"]
 
 
+def test_python_console_plan_uses_the_installed_entry_point(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "fixture-project"\nversion = "1.0"\n'
+        '[project.scripts]\nfixture-command = "fixture.cli:main"\n',
+        encoding="ascii",
+    )
+    (tmp_path / ".python-version").write_text("3.13\n", encoding="ascii")
+
+    plan = BuildPlan.parse(detect_plan(tmp_path).to_dict(), tmp_path)
+    assert (plan.stack, plan.mode, plan.runtime_version) == ("python", "cli", "3.13")
+    assert plan.install == ["python", "-m", "pip", "install", "."]
+    assert plan.run == ["python", "/tmp/.local/bin/fixture-command"]
+
+    (tmp_path / "README.md").write_text("## Start\nThe web app runs on port 8000.\n", encoding="ascii")
+    assert detect_plan(tmp_path) is None
+    (tmp_path / "index.html").write_text("<h1>Existing website</h1>", encoding="ascii")
+    assert detect_plan(tmp_path).mode == "static"
+
+
+@pytest.mark.parametrize("scripts", [
+    'fixture-command = "fixture:main"\nother-command = "fixture:other"\n',
+    '"../fixture-command" = "fixture:main"\n',
+    'fixture-command = "fixture"\n',
+])
+def test_python_console_plan_skips_ambiguous_or_invalid_entry_points(tmp_path, scripts):
+    (tmp_path / "pyproject.toml").write_text("[project.scripts]\n" + scripts, encoding="ascii")
+    assert detect_plan(tmp_path) is None
+
+
 @pytest.mark.parametrize("setup", ["python init.py", [[]], [["sh", "-c", "echo fixture"]], [["python", "init.py"]] * 5])
 def test_plan_rejects_unsupported_setup_steps(setup):
     with pytest.raises(source.BuildError, match="setup|tools"):
@@ -1449,6 +1478,52 @@ def test_exited_app_retries_a_reported_startup_flag_without_ollama(tmp_path, mon
             assert len(prepared) == 1
             assert manager.read(job_id)["plan"]["run"] == ["python", "launch.py", "--serve"]
             assert client.get(path + "/verify").json() == {"ready": True}
+        finally:
+            assert client.delete(path).json() == {"removed": True}
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+def test_python_console_project_opens_and_restores_without_ollama(tmp_path, monkeypatch):
+    project = tmp_path / "python-command"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools>=68"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "fixture-command"\nversion = "1.0"\n'
+        '[project.scripts]\nfixture-command = "fixture_tool:main"\n'
+        '[tool.setuptools]\npy-modules = ["fixture_tool"]\n',
+        encoding="ascii",
+    )
+    (project / "fixture_tool.py").write_text(
+        "import argparse\n"
+        "def main():\n"
+        "    parser = argparse.ArgumentParser()\n"
+        "    parser.add_argument('message')\n"
+        "    print(parser.parse_args().message.upper())\n",
+        encoding="ascii",
+    )
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+
+    with TestClient(website.create_app(manager)) as client:
+        created = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        path = f"/api/builds/{job_id}"
+        try:
+            assert wait_ready(client, path, seconds=180)["model_calls"] == 0
+            assert 'id="run-form"' in client.get(f"/apps/{job_id}/").text
+            assert client.get(path + "/verify").json() == {"ready": True}
+            assert client.post(path + "/invoke", json={"arguments": '"hello from the command"'}).json() == {
+                "output": "HELLO FROM THE COMMAND",
+            }
+
+            runner = DockerRunner(job_id)
+            runner.docker("stop", runner.name)
+            assert client.post(path + "/restart").status_code == 202
+            assert wait_ready(client, path, seconds=180)["model_calls"] == 0
+            assert client.post(path + "/invoke", json={"arguments": '"restored command"'}).json() == {
+                "output": "RESTORED COMMAND",
+            }
         finally:
             assert client.delete(path).json() == {"removed": True}
 
