@@ -401,7 +401,10 @@ class AppBuilds:
                     plan.services = discover_services(source)
             else:
                 plan = detect_plan(source)
-            if (plan is not None and plan.mode == "static" and not job.get("runtime_attempted")
+                if plan is None:
+                    status("planning", "Planning the app setup from its project files.")
+                    plan = await self._ask(job_id, source, None)
+            if (plan.mode == "static" and not job.get("runtime_attempted")
                     and not (plan.install or plan.build or plan.setup or plan.package_manager)):
                 status("verifying", "Preparing the saved website files.")
                 relative = (source / plan.workdir / plan.directory).relative_to(workspace / "source").as_posix()
@@ -418,9 +421,6 @@ class AppBuilds:
             status("preparing", "Checking the local container engine.")
             runner = await asyncio.to_thread(DockerRunner, job_id, start_engine=True)
             self.update(job_id, runtime_attempted=True)
-            if plan is None:
-                status("planning", "Planning the app setup from its project files.")
-                plan = await self._ask(job_id, source, None)
             endpoint = None
             cache = job.get("prepared_build") or {}
             if job.get("use_saved_plan"):

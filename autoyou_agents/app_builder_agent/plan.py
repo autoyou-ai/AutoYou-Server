@@ -1113,11 +1113,11 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
             if mode != "web" or not local_schema:
                 # A generated schema hint is optional. The runner can discover the published schema.
                 payload.pop("openapi_path", None)
-            if prior is not None and payload.get("run") is None:
-                if payload.get("mode", prior.mode) == "static":
-                    payload["run"] = None
-                else:
-                    payload.pop("run", None)
+            if mode == "static":
+                # AutoYou serves the output directory itself.
+                payload["run"] = None
+            elif prior is not None and payload.get("run") is None:
+                payload.pop("run", None)
             for field in COMMAND_FIELDS:
                 command = payload.get(field)
                 if command is None:
@@ -1129,7 +1129,7 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
                     raise BuildError("Use up to four commands for project setup.")
                 payload["setup"] = [_model_command(command, "setup") for command in setup_commands]
             if prior is not None:
-                if payload.get("mode", prior.mode) != "web":
+                if mode != "web":
                     payload.setdefault("auto_port", False)
                     payload.setdefault("openapi_path", "")
                 payload = {**prior.to_dict(), **payload}
