@@ -1,4 +1,4 @@
-"""Agent websites open by default and retain every explicit OTP opt-in."""
+"""Optional websites honor open defaults; private websites retain authentication."""
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,8 +35,9 @@ def runtime(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("agent_name", [*BUNDLED_WEBSITES, "synthetic_generated_agent"])
-def test_bundled_and_inherited_websites_open_without_otp(runtime, agent_name):
-    assert security._get_agent_security_settings(agent_name)["auth_mode"] == "open"
+def test_bundled_and_inherited_websites_follow_their_auth_requirement(runtime, agent_name):
+    required = security._resolve_manifest_auth_settings(agent_name).get("auth_required", False)
+    assert security._get_agent_security_settings(agent_name)["auth_mode"] == ("totp" if required else "open")
 
 
 @pytest.mark.parametrize("configured", (True, False))

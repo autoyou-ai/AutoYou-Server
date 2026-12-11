@@ -6194,7 +6194,8 @@ def _default_config() -> Dict[str, Any]:
             # When True and TOTP is configured, all agent chat UIs require OTP login.
             # Individual agents can opt out via agent_ui_security.<name>.bypass_global_otp.
             "require_otp": False,
-            # Explicit override for every agent website; Admin UI login is separate.
+            # Opens optional agent websites. Required private authentication
+            # (such as My Content) and the separate Admin login remain in place.
             "disable_otp": False,
             # Opt-in (off by default): once on, completing OTP for any one
             # eligible agent website unlocks every other eligible agent
@@ -12380,6 +12381,7 @@ def _build_agent_website_routes_from_frontend_registry(
                 "frontend_port_registered": bool(policy_entry.get("frontend_port_registered")),
                 "websocket_enabled": bool(_coerce_enabled_flag(policy_entry.get("websocket_enabled", False))),
                 "auth_mode": auth_settings.get("auth_mode", "totp"),
+                "auth_required": bool(auth_settings.get("auth_required", False)),
                 "shared_session_eligible": bool(auth_settings.get("shared_session_eligible", True)),
                 # How the Agent Apps store draws this website (icon, colours, section).
                 "app": describe_agent_app(policy_entry),

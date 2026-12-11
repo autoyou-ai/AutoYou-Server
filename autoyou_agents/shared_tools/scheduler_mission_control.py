@@ -244,6 +244,9 @@ def _normalize_auth_mode(value: Any) -> str:
 
 
 AGENT_WEBSITES_CONFIG_KEY = "agent_websites"
+# A private app also registers its constraint when it is constructed. Missing
+# or unreadable manifest resources must never turn a running private app open.
+_AUTH_REQUIRED_WEBSITES: set[str] = set()
 
 
 def _global_agent_website_otp_disabled() -> bool:
@@ -280,17 +283,20 @@ def _get_agent_security_settings(agent_name: str) -> Dict[str, Any]:
 
     manifest_settings = _resolve_manifest_auth_settings(agent_name)
     manifest_auth_default = manifest_settings.get("auth_default", "inherit")
+    auth_required = agent_name in _AUTH_REQUIRED_WEBSITES or bool(manifest_settings.get("auth_required", False))
     website_cfg = cfg.get(AGENT_WEBSITES_CONFIG_KEY, {}) if isinstance(cfg, dict) else {}
-    if _global_agent_website_otp_disabled():
+    if _global_agent_website_otp_disabled() and not auth_required:
         return {
             "auth_mode": "open",
+            "auth_required": False,
             "session_ttl_days": _normalize_session_ttl_days(entry.get("session_ttl_days")),
             "bypass_global_otp": True,
             "per_agent_profile": False,
             "shared_session_eligible": bool(manifest_settings.get("shared_session_eligible", True)),
         }
 
-    # Precedence (most to least specific):
+    # Required private authentication takes precedence over optional open
+    # modes. For other websites the precedence remains (most to least specific):
     #   1. Explicit per-agent admin config auth_mode - an admin's decision for
     #      THIS exact agent always wins outright, over both the global toggle
     #      and the agent's own manifest default.
@@ -318,11 +324,15 @@ def _get_agent_security_settings(agent_name: str) -> Dict[str, Any]:
             if bool(website_cfg.get("require_otp", False)):
                 per_agent_mode = "totp"
 
+    if auth_required:
+        per_agent_mode = "totp"
+        bypass_global = False
+
     # Per-agent 2FA profile (multi-issuance): a dedicated profile assigned to this
     # agent forces TOTP and is verified against THAT profile (derive-from-password,
     # no shared secret), independent of the global require_otp toggle.
     per_agent_profile = False
-    if raw_configured_mode != "open":
+    if raw_configured_mode != "open" or auth_required:
         try:
             per_agent_profile = bool(
                 _runtime_server().agent_has_assigned_2fa_profile(agent_name)
@@ -334,6 +344,7 @@ def _get_agent_security_settings(agent_name: str) -> Dict[str, Any]:
 
     return {
         "auth_mode": per_agent_mode,
+        "auth_required": auth_required,
         "session_ttl_days": _normalize_session_ttl_days(entry.get("session_ttl_days")),
         "bypass_global_otp": bypass_global,
         "per_agent_profile": per_agent_profile,
@@ -347,6 +358,8 @@ def _save_agent_security_settings(
     auth_mode: str,
     session_ttl_days: int,
 ) -> Dict[str, Any]:
+    if _get_agent_security_settings(agent_name).get("auth_required") and _normalize_auth_mode(auth_mode) == "open":
+        raise ValueError("This private website requires authenticated access and cannot be opened without OTP.")
     server = _runtime_server()
     cfg = _copy_runtime_config()
     security_cfg = cfg.get(UI_SECURITY_CONFIG_KEY)
@@ -488,7 +501,7 @@ def _maybe_set_shared_session_cookie(response: Response, request: Request, setti
     agent is eligible per its manifest.
     """
     shared = _shared_session_settings()
-    if _global_agent_website_otp_disabled() or not shared["enabled"] or not settings.get("shared_session_eligible", True):
+    if (_global_agent_website_otp_disabled() and not settings.get("auth_required")) or not shared["enabled"] or not settings.get("shared_session_eligible", True):
         return
     token = _create_shared_agent_session(shared["ttl_days"])
     response.set_cookie(
@@ -504,7 +517,7 @@ def _maybe_set_shared_session_cookie(response: Response, request: Request, setti
 
 def _maybe_upgrade_shared_session_cookie(response: Response, request: Request) -> None:
     """Let an existing OTP session join sharing when the toggle is enabled later."""
-    if _global_agent_website_otp_disabled() or not _shared_session_settings()["enabled"] or _shared_agent_session_is_valid(
+    if not _shared_session_settings()["enabled"] or _shared_agent_session_is_valid(
         request.cookies.get(SHARED_SESSION_COOKIE_NAME)
     ):
         return
@@ -519,7 +532,9 @@ def _maybe_upgrade_shared_session_cookie(response: Response, request: Request) -
         if not _agent_session_is_valid(bucket, token):
             continue
         settings = _get_agent_security_settings(agent_name)
-        if settings["shared_session_eligible"]:
+        if settings["shared_session_eligible"] and (
+            not _global_agent_website_otp_disabled() or settings.get("auth_required")
+        ):
             _maybe_set_shared_session_cookie(response, request, settings)
             return
 
@@ -731,6 +746,7 @@ def _describe_auth_state(request: Request, agent_name: str) -> Dict[str, Any]:
 
     if (
         not totp_configured
+        and not settings.get("auth_required")
         and not settings.get("per_agent_profile")
         and _is_direct_same_machine_loopback_request(request)
     ):
@@ -887,11 +903,12 @@ def _inject_frontend_auth_gate(
         and not bool(auth.get("per_agent_profile", False))
     )
     if needs_totp_setup:
+        open_access_hint = "" if auth.get("auth_required") else ", or allow open access for this site"
         gate = f"""
 <div id="autoyou-auth-gate" role="dialog" aria-modal="true" aria-labelledby="autoyou-auth-title"{locked_attr}>
   <section>
     <h2 id="autoyou-auth-title">{escaped_title} needs 2FA setup</h2>
-    <p>Two-factor authentication has not been set up on this computer yet. Open AutoYou on the host computer and go to Security &rarr; Authenticator &amp; 2FA to enable it, or allow open access for this site.</p>
+    <p>Two-factor authentication has not been set up on this computer yet. Open AutoYou on the host computer and go to Security &rarr; Authenticator &amp; 2FA to enable it{open_access_hint}.</p>
     <p id="autoyou-auth-error" role="alert" aria-live="polite"></p>
   </section>
 </div>
@@ -2102,6 +2119,7 @@ def create_agent_website_app(
     index_path: Optional[Path] = None,
     assets_dir: Optional[Path] = None,
     extra_routes_fn: Optional[Any] = None,
+    auth_required: bool = False,
 ) -> FastAPI:
     """Create a protected static website app for an agent.
 
@@ -2109,6 +2127,8 @@ def create_agent_website_app(
     the TOTP/session routes and injects the fail-closed frontend gate so a
     custom website cannot accidentally render an interactive locked shell.
     """
+    if auth_required:
+        _AUTH_REQUIRED_WEBSITES.add(agent_name)
     app = FastAPI(title=title, docs_url=None, redoc_url=None)
     app.add_middleware(GZipMiddleware, minimum_size=512)
     app.middleware("http")(_agent_app_csrf_guard(agent_name=agent_name))
@@ -2588,11 +2608,14 @@ def create_agent_chat_app(
             payload = await request.json()
         except Exception:
             return _json_response({"success": False, "error": "Invalid JSON body."}, status_code=400)
-        settings = _save_agent_security_settings(
-            agent_name,
-            auth_mode=str(payload.get("auth_mode", "totp")),
-            session_ttl_days=int(payload.get("session_ttl_days", DEFAULT_SESSION_TTL_DAYS)),
-        )
+        try:
+            settings = _save_agent_security_settings(
+                agent_name,
+                auth_mode=str(payload.get("auth_mode", "totp")),
+                session_ttl_days=int(payload.get("session_ttl_days", DEFAULT_SESSION_TTL_DAYS)),
+            )
+        except (TypeError, ValueError) as exc:
+            return _json_response({"success": False, "error": str(exc)}, status_code=400)
         return _json_response({"success": True, "settings": settings})
 
     if extra_routes_fn is not None:

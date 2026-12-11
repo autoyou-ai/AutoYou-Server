@@ -240,18 +240,22 @@ def test_mobile_scheduler_loads_saved_markup_through_both_proxy_hops(engine, kin
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_mobile_organizer_can_render_its_private_access_guidance(engine, monkeypatch):
+def test_mobile_organizer_can_render_its_authenticator_gate(engine, monkeypatch):
     browser_api = pytest.importorskip("playwright.sync_api")
     from autoyou_agents.organizer_agent.website.backend import app as organizer
 
-    monkeypatch.setattr(mission, "_get_agent_security_settings", lambda name: {"auth_mode": "open"})
+    monkeypatch.setattr(mission, "_get_agent_security_settings", lambda name: {
+        "auth_mode": "totp", "auth_required": True, "session_ttl_days": 30,
+    })
     monkeypatch.setattr(mission, "_totp_capabilities", lambda: {"totp_configured": True})
+    monkeypatch.setattr(mission, "_agent_session_is_valid", lambda *args: False)
+    monkeypatch.setattr(mission, "_shared_session_authenticates", lambda *args: False)
     prefix = "/agent/organizer_agent"
     errors, asset_statuses = [], []
     with TestClient(organizer.app) as client:
         denied = client.get("/api/content/summary")
-        assert denied.status_code == 403
-        assert "private, authenticated access" in denied.json()["error"]
+        assert denied.status_code == 401
+        assert denied.json()["auth"]["required"] is True
         assert client.get("/api/content/assets/content-screen.js").status_code == 200
         assert client.get("/api/content/assets/not-a-bundled-file.js").status_code == 404
         shell = proxied(client.get("/").text, "organizer_agent")
@@ -275,7 +279,7 @@ def test_mobile_organizer_can_render_its_private_access_guidance(engine, monkeyp
             page = context.new_page()
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto("https://example.test" + prefix + "/")
-            page.get_by_text("The Organizer requires private, authenticated access. Choose gated access in agent settings.").wait_for()
+            page.get_by_role("dialog", name="Unlock My Content").wait_for()
             assert asset_statuses == [200] * 5
             assert errors == []
             context.close()

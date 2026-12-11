@@ -46,6 +46,25 @@ def test_proxy_frontend_manifest_builds_launchable_notes_entry():
     assert entry["local_url"] == "http://127.0.0.1:8094/"
 
 
+def test_required_authentication_survives_manifest_round_trip(tmp_path, monkeypatch):
+    agents = tmp_path / "embedded_agents"
+    agent = agents / "synthetic_private_agent"
+    manifest = build_frontend_manifest(
+        agent_name=agent.name, title="Private", description="Synthetic private app",
+        auth_default="open", auth_required=True, bypass_global_otp=True,
+    )
+    write_frontend_manifest(agent, manifest)
+    monkeypatch.setattr(platform_runtime, "iter_agent_roots", lambda *args, **kwargs: (agents,))
+    loaded = load_frontend_manifest(agent)
+    assert loaded["auth_required"] is True
+    assert loaded["auth_default"] == "gated"
+    assert loaded["bypass_global_otp"] is False
+    auth = frontend_manifest.resolve_agent_auth_manifest(agent.name)
+    assert auth["auth_required"] is True
+    assert auth["auth_default"] == "gated"
+    assert auth["bypass_global_otp"] is False
+
+
 def test_direct_forward_frontend_prefers_same_port_local_url():
     manifest = build_frontend_manifest(
         agent_name="admin_agent",

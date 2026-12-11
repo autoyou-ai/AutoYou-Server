@@ -108,6 +108,7 @@ def build_frontend_manifest(
     default: bool = False,
     frontend_stack: str = DEFAULT_FRONTEND_STACK,
     auth_default: str = "inherit",
+    auth_required: bool = False,
     shared_session_eligible: bool = True,
     bypass_global_otp: bool = False,
     backend_stack: str = DEFAULT_BACKEND_STACK,
@@ -131,7 +132,10 @@ def build_frontend_manifest(
         # Declared default OTP posture for this agent website ("open" / "gated"
         # / "inherit"). Read by scheduler_mission_control._get_agent_security_settings()
         # as the fallback when no explicit per-agent admin config override exists.
-        "auth_default": _normalize_auth_default(auth_default),
+        "auth_default": "gated" if auth_required else _normalize_auth_default(auth_default),
+        # Private cross-agent websites cannot become anonymous through an
+        # optional/global open-access override. Every auth consumer uses this.
+        "auth_required": bool(auth_required),
         # Whether this agent should accept the opt-in shared cross-agent OTP
         # session cookie when an admin has enabled that global toggle.
         "shared_session_eligible": bool(shared_session_eligible),
@@ -139,7 +143,7 @@ def build_frontend_manifest(
         # global "require OTP on all agent websites" toggle. Custom agents can
         # declare an exemption; bundled agents honor the operator's global choice.
         # An explicit per-agent admin override still wins.
-        "bypass_global_otp": bool(bypass_global_otp),
+        "bypass_global_otp": bool(bypass_global_otp) and not auth_required,
     }
     manifest.update(
         _normalize_presentation(
@@ -237,9 +241,10 @@ def _normalize_frontend_manifest_payload(
         "default": bool(payload.get("default", False)),
         "frontend_stack": normalize_frontend_stack(payload.get("frontend_stack")),
         "backend_stack": normalize_backend_stack(payload.get("backend_stack")),
-        "auth_default": _normalize_auth_default(payload.get("auth_default")),
+        "auth_default": "gated" if payload.get("auth_required") else _normalize_auth_default(payload.get("auth_default")),
+        "auth_required": bool(payload.get("auth_required", False)),
         "shared_session_eligible": bool(payload.get("shared_session_eligible", True)),
-        "bypass_global_otp": bool(payload.get("bypass_global_otp", False)),
+        "bypass_global_otp": bool(payload.get("bypass_global_otp", False)) and not payload.get("auth_required", False),
         **({"managed_runtime": managed_runtime} if managed_runtime is not None else {}),
         **_normalize_admin_control(payload),
         "manifest_path": str(manifest_path),
@@ -443,7 +448,8 @@ def resolve_agent_auth_manifest(agent_name: str) -> Dict[str, Any]:
     if not manifest:
         return {"auth_default": "inherit", "shared_session_eligible": True, "bypass_global_otp": False}
     return {
-        "auth_default": _normalize_auth_default(manifest.get("auth_default")),
+        "auth_default": "gated" if manifest.get("auth_required") else _normalize_auth_default(manifest.get("auth_default")),
+        "auth_required": bool(manifest.get("auth_required", False)),
         "shared_session_eligible": bool(manifest.get("shared_session_eligible", True)),
-        "bypass_global_otp": bool(manifest.get("bypass_global_otp", False)),
+        "bypass_global_otp": bool(manifest.get("bypass_global_otp", False)) and not manifest.get("auth_required", False),
     }

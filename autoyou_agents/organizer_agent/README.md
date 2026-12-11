@@ -2,8 +2,18 @@
 
 Admin > My Content and the optional Organizer Agent use one private catalog.
 Install Organizer from the agent manager to use its website, model tools and
-custom-agent imports from the native clients. It requires authenticated access;
-its cross-agent API refuses the optional public/open agent mode.
+custom-agent imports from the native clients. Its page, sign-in/status routes,
+content APIs and admin controls share one required private-authentication policy.
+It uses the server's existing authenticator, or its assigned per-agent profile.
+No additional authenticator setup is needed when one is already configured.
+
+An existing eligible website OTP session also unlocks Organizer when
+**Allow one OTP sign-in to unlock multiple agent websites** is enabled in
+Websites & Browser. Otherwise the page asks for the existing authenticator code.
+Assigned per-agent profiles retain their own sign-in. Optional open-access
+overrides cannot disable My Content authentication, and its admin controls do
+not offer an unsupported open mode. The app retains this requirement if a
+packaged manifest is temporarily unavailable.
 
 Organizer and Admin render the same My Content component. Organizer opens it
 directly, without a nested frame. Both `/api/content/view` and its older

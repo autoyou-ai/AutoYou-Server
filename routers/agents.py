@@ -283,7 +283,13 @@ def register_routes(
             )
         from autoyou_agents.shared_tools import scheduler_mission_control as _mission_control
 
-        if mode == "totp" and _mission_control._global_agent_website_otp_disabled():
+        auth_required = bool(_mission_control._get_agent_security_settings(name).get("auth_required"))
+        if mode == "open" and auth_required:
+            return JSONResponse(status_code=409, content={
+                "success": False,
+                "error": "This private website requires authenticated access and cannot be opened without OTP.",
+            })
+        if mode == "totp" and _mission_control._global_agent_website_otp_disabled() and not auth_required:
             return JSONResponse(
                 status_code=409,
                 content={
@@ -325,6 +331,7 @@ def register_routes(
             "agent_name": name,
             "override": mode,
             "auth_mode": settings.get("auth_mode"),
+            "auth_required": bool(settings.get("auth_required")),
             "global_otp_disabled": _mission_control._global_agent_website_otp_disabled(),
         })
 

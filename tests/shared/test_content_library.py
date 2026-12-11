@@ -315,14 +315,16 @@ def test_organizer_reads_bounded_saved_page_content(sandbox):
     assert b"Synthetic content." not in database.read_bytes()
 
 
-def test_organizer_cannot_inherit_public_agent_mode(sandbox, monkeypatch):
+def test_organizer_uses_the_shared_auth_boundary_and_marks_its_content_scope(sandbox, monkeypatch):
+    from fastapi.responses import JSONResponse
     from starlette.requests import Request
     from autoyou_agents.organizer_agent.website.backend import app as organizer
     request = Request({"type": "http", "method": "GET", "path": "/api/content", "headers": []})
-    monkeypatch.setattr(organizer, "_describe_auth_state", lambda request, agent: {"via": "open", "authenticated": True})
+    denied = JSONResponse({"error": "Not authenticated"}, status_code=401)
+    monkeypatch.setattr(organizer, "_api_auth_error", lambda agent, request: denied)
+    assert organizer.authorize(request) is denied
+    assert request.state.content_auth_agent == "organizer_agent"
     monkeypatch.setattr(organizer, "_api_auth_error", lambda agent, request: None)
-    assert organizer.authorize(request).status_code == 403
-    monkeypatch.setattr(organizer, "_describe_auth_state", lambda request, agent: {"via": "mission_session", "authenticated": True})
     assert organizer.authorize(request) is None
 
 
@@ -358,7 +360,6 @@ def test_organizer_session_rechecks_source_agent_permissions(sandbox, monkeypatc
 
     monkeypatch.setattr(smc, "_describe_auth_state", fake_describe)
     monkeypatch.setattr(smc, "_describe_chat_auth_state", fake_describe)
-    monkeypatch.setattr(organizer, "_describe_auth_state", fake_describe)
 
     probe_req = Request({"type": "http", "method": "GET", "path": "/api/notes", "headers": []})
     assert smc._api_auth_error("notes_agent", probe_req).status_code == 401

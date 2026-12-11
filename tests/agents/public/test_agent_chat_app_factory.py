@@ -338,6 +338,7 @@ def test_open_default_agents_honor_global_otp_opt_in(monkeypatch, agent_name):
 
     assert _get_agent_security_settings(agent_name) == {
         "auth_mode": "totp",
+        "auth_required": False,
         "session_ttl_days": 30,
         "bypass_global_otp": False,
         "per_agent_profile": False,

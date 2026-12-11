@@ -9515,10 +9515,10 @@
         }).join("") + "</div>" : "<div class=\"ayu-empty\">No browser routes were discovered yet.</div>";
 
         var agentSessionsMarkup = "<div class=\"ayu-note ayu-note-blue\">Shared sign-in applies to eligible agent websites in the same browser. Existing sign-ins in this browser are recognized when you save; another browser activates sharing when it revisits a website where it is already signed in. Agents can opt out individually.</div>"
-            + checkbox("page.agentWebsitesSecurity.disable_otp", "Disable OTP on all agent websites", "Overrides per-agent OTP settings. The Admin UI keeps its separate password protection.")
-            + (getByPath(state.forms, "page.agentWebsitesSecurity.disable_otp", false) ? "<div class=\"ayu-note ayu-note-red\"><strong>Security risk</strong><p>Anyone who can reach an agent website can access its data and actions without an authenticator code. Use this only on a trusted local network. The Admin UI password remains required.</p></div>" : "")
+            + checkbox("page.agentWebsitesSecurity.disable_otp", "Disable OTP on optional agent websites", "Overrides optional per-agent OTP settings. Private websites such as My Content still require sign-in. The Admin UI keeps its separate password protection.")
+            + (getByPath(state.forms, "page.agentWebsitesSecurity.disable_otp", false) ? "<div class=\"ayu-note ayu-note-red\"><strong>Security risk</strong><p>Anyone who can reach an optional agent website can access its data and actions without an authenticator code. Use this only on a trusted local network. Private websites and the Admin UI still require sign-in.</p></div>" : "")
             + checkbox("page.agentWebsitesSecurity.require_otp", "Require OTP login on all agent websites by default", "Gates websites that do not have a per-agent override, except those marked to stay open. Ignored while OTP is disabled globally.")
-            + checkbox("page.agentWebsitesSecurity.shared_session_enabled", "Allow one OTP sign-in to unlock multiple agent websites", "Applies only while OTP is enabled and only to eligible websites in the same browser.")
+            + checkbox("page.agentWebsitesSecurity.shared_session_enabled", "Allow one OTP sign-in to unlock multiple agent websites", "Reuses eligible website OTP sessions in the same browser. Assigned per-agent authenticators keep their own sign-in.")
             + field("Shared session length (days)", input("page.agentWebsitesSecurity.shared_session_ttl_days", { type: "number" }))
             + "<div class=\"ayu-inline-actions\">" + button("Save", "agent-websites-security-save", "primary", "save", "sm") + button("Sign out of all agent sessions", "agent-sessions-sign-out-all", "danger", "bolt", "sm") + "</div>";
 
@@ -9804,6 +9804,9 @@
         var name = String(route.agent_name || "");
         if (!name) {
             return "";
+        }
+        if (route.auth_required) {
+            return '<span class="ayu-hint">Private website - sign-in required</span>';
         }
         var isOpen = String(route.auth_mode || "").toLowerCase() === "open";
         var mode = isOpen ? "totp" : "open";

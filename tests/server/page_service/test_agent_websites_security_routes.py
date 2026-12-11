@@ -20,6 +20,8 @@ import sys
 import types
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 import server
 from autoyou_agents.shared_tools.agent_install_registry import (
     BUILTIN_AGENT_PACKAGE_NAMES,
@@ -445,6 +447,78 @@ def test_individual_otp_gate_respects_global_disable(monkeypatch):
         assert "OTP is disabled for all agent websites" in json.loads(result.body)["error"]
     finally:
         server.STATE.config = original_config
+
+
+def test_private_website_cannot_be_opened_by_admin_override(monkeypatch):
+    import json
+
+    monkeypatch.setattr(server.STATE, "config", server._default_config())
+    monkeypatch.setattr(server, "_require_api_login", lambda request: None)
+    monkeypatch.setattr(server, "_config_write_block_reason", lambda: None)
+    monkeypatch.setattr(server, "_build_agent_website_routes", lambda cfg: [{"agent_name": "organizer_agent"}])
+    monkeypatch.setattr(server, "_persist_state_config", lambda cfg: pytest.fail("Rejected auth changes must not persist"))
+    request = _anon_request()
+
+    async def payload():
+        return {"mode": "open"}
+
+    request.json = payload
+    result = asyncio.run(server.admin_set_agent_website_auth("organizer_agent", request))
+    assert result.status_code == 409
+    assert "requires authenticated access" in json.loads(result.body)["error"]
+
+
+def test_private_website_otp_is_not_blocked_by_optional_global_disable(monkeypatch):
+    import copy
+    import json
+
+    cfg = server._default_config()
+    cfg["agent_websites"]["disable_otp"] = True
+    monkeypatch.setattr(server.STATE, "config", cfg)
+    monkeypatch.setattr(server, "_require_api_login", lambda request: None)
+    monkeypatch.setattr(server, "_config_write_block_reason", lambda: None)
+    monkeypatch.setattr(server, "_build_agent_website_routes", lambda cfg: [{"agent_name": "organizer_agent"}])
+    monkeypatch.setattr(server, "_describe_totp_capabilities", lambda cfg: {"totp_configured": True})
+    monkeypatch.setattr(server, "_loaded_config_for_update", lambda: copy.deepcopy(server.STATE.config))
+    persisted = []
+    monkeypatch.setattr(server, "_persist_state_config", lambda cfg: persisted.append(cfg))
+    request = _anon_request()
+
+    async def payload():
+        return {"mode": "totp"}
+
+    request.json = payload
+    result = asyncio.run(server.admin_set_agent_website_auth("organizer_agent", request))
+    body = json.loads(result.body)
+    assert result.status_code == 200
+    assert body["auth_required"] is True and body["auth_mode"] == "totp"
+    assert persisted[-1]["agent_websites"]["disable_otp"] is True
+
+
+def test_admin_ui_never_offers_open_access_for_a_private_route():
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is needed to exercise the admin JavaScript")
+    source = (Path(server.__file__).resolve().parent / "assets" / "admin-ui.js").read_text(encoding="utf-8")
+    functions = source[source.index("    function routeAuthActionMarkup("):source.index("    function routeOpenActionMarkup(")]
+    runner = r'''
+const vm = require("node:vm"), assert = require("node:assert/strict");
+let source = "";
+process.stdin.setEncoding("utf8"); process.stdin.on("data", chunk => source += chunk);
+process.stdin.on("end", () => {
+  const scope = {button: (label, action) => label + ":" + action};
+  vm.createContext(scope); vm.runInContext(source, scope);
+  const privateRoute = scope.routeAuthActionMarkup({agent_name:"organizer_agent",auth_mode:"totp",auth_required:true});
+  assert.match(privateRoute, /Private website - sign-in required/);
+  assert.doesNotMatch(privateRoute, /Allow without OTP|:open/);
+  assert.match(scope.routeAuthActionMarkup({agent_name:"notes_agent",auth_mode:"totp"}), /Allow without OTP/);
+});
+'''
+    result = subprocess.run([node, "-e", runner], input=functions, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_admin_ui_exposes_per_agent_otp_controls():
