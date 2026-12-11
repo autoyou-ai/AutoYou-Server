@@ -364,6 +364,74 @@ def test_python_plan_accepts_a_named_asgi_app_and_its_custom_schema_path(tmp_pat
         BuildPlan.parse({**plan.to_dict(), "openapi_path": "https://example.test/schema.json"})
 
 
+def test_python_plan_uses_the_documented_uvicorn_app_and_runtime(tmp_path):
+    package = tmp_path / "src" / "example"
+    package.mkdir(parents=True)
+    (package / "server.py").write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\napi = FastAPI(openapi_url='/schema/v1.json')\n", encoding="ascii",
+    )
+    (tmp_path / "README.md").write_text(
+        "# Run locally\n\n"
+        "    python -m uvicorn example.server:api --app-dir src --host 127.0.0.1 --port=9000 --reload\n\n"
+        "Or use \x60uv run uvicorn --app-dir=src example.server:api\x60.\n",
+        encoding="ascii",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "example"\nrequires-python = ">=3.13.2,<3.14"\nversion = "1.0"\n', encoding="ascii",
+    )
+
+    plan = BuildPlan.parse(detect_plan(tmp_path).to_dict(), tmp_path)
+    assert (plan.mode, plan.runtime_version, plan.port, plan.openapi_path) == ("web", "3.13", 8000, "/schema/v1.json")
+    assert plan.install == ["python", "-m", "pip", "install", "."]
+    assert plan.run == ["python", "-m", "uvicorn", "example.server:api", "--host", "0.0.0.0",
+                        "--port", "8000", "--app-dir", "src"]
+
+
+def test_python_plan_reads_the_fastapi_entrypoint_in_a_config_only_project(tmp_path):
+    app = tmp_path / "root_package"
+    app.mkdir()
+    (app / "server.py").write_text("from fastapi import FastAPI\napi = FastAPI()\n", encoding="ascii")
+    (tmp_path / "pyproject.toml").write_text('[tool.fastapi]\nentrypoint = "root_package.server:api"\n', encoding="ascii")
+    (tmp_path / "README.md").write_text("Run \x60uvicorn missing.server:app\x60.\n", encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert plan.run[:4] == ["python", "-m", "uvicorn", "root_package.server:api"]
+    assert plan.install == ["python", "-m", "pip", "install", "uvicorn", "fastapi"]
+
+
+@pytest.mark.parametrize("directory_separator", [" && ", "\n    "])
+def test_python_plan_preserves_the_documented_directory_and_factory(tmp_path, directory_separator):
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    (backend / "service.py").write_text("def create_app():\n    pass\n", encoding="ascii")
+    (backend / "requirements.txt").write_text("uvicorn\n", encoding="ascii")
+    (backend / ".python-version").write_text("3.11.14\n", encoding="ascii")
+    (tmp_path / "README.md").write_text(
+        f"    cd backend{directory_separator}poetry run uvicorn service:create_app --factory --lifespan off\n",
+        encoding="ascii",
+    )
+    plan = BuildPlan.parse(detect_plan(tmp_path).to_dict(), tmp_path)
+    assert (plan.workdir, plan.install_workdir, plan.runtime_version) == ("backend", "", "3.11")
+    assert plan.install == ["python", "-m", "pip", "install", "-r", "requirements.txt"]
+    assert plan.run == ["python", "-m", "uvicorn", "service:create_app", "--host", "0.0.0.0",
+                        "--port", "8000", "--factory", "--lifespan", "off"]
+
+
+@pytest.mark.parametrize("commands", [
+    "uvicorn a:app\nuvicorn b:app\n",
+    "uvicorn a:app --app-dir ../other\n",
+    "uvicorn a:app --app-dir /\n",
+    "cd ../other && uvicorn a:app\n",
+    "uvicorn a:app && echo additional-command\n",
+    "uvicorn a:app --env-file project.env\n",
+    "uvicorn missing:a\n",
+])
+def test_python_plan_skips_ambiguous_or_unsupported_readme_commands(tmp_path, commands):
+    for name in ("a.py", "b.py"):
+        (tmp_path / name).write_text("from fastapi import FastAPI\napp = FastAPI()\n", encoding="ascii")
+    (tmp_path / "README.md").write_text(commands, encoding="ascii")
+    assert detect_plan(tmp_path) is None
+
+
 @pytest.mark.parametrize(("start", "expected_mode"), [("node server.js", "web"), ("vite preview", "static")])
 def test_vite_build_uses_the_projects_production_server_when_present(tmp_path, start, expected_mode):
     (tmp_path / "package.json").write_text(json.dumps({

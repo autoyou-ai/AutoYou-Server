@@ -6,11 +6,14 @@ import ast
 import json
 import os
 import re
+import shlex
 import tomllib
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from .services import SERVICES_FORMAT, CompanionService, discover_services, parse_services, render_blueprint
 from .source import BuildError, read_yaml_mapping, relative_parts
@@ -107,6 +110,16 @@ README_NODE_RUN = re.compile(
     r"(?m)(?:^[ \t]*(?:\$[ \t]+)?|`)((?:npm[ \t]+run)|pnpm|yarn)[ \t]+(?:run[ \t]+)?"
     r"([A-Za-z0-9_:-]+)[ \t]*(?=\r?$|`)"
 )
+README_UVICORN = re.compile(
+    r"(?m)(?:^[ \t]*(?:\$[ \t]+)?|(?<=\x60))"
+    r"(?:cd[ \t]+(?P<workdir>[^&\x60\r\n]+?)[ \t]*(?:&&[ \t]*|\r?\n[ \t]*(?:\$[ \t]+)?))?"
+    r"(?:(?:python(?:3(?:\.\d+)?)?[ \t]+-m|uv[ \t]+run|poetry[ \t]+run)[ \t]+)?"
+    r"uvicorn[ \t]+(?P<arguments>[^\x60\r\n]+)"
+)
+UVICORN_FLAGS = {"--factory", "--reload", "--no-server-header", "--no-access-log"}
+UVICORN_OPTIONS = {"--app-dir", "--host", "--port", "--workers", "--reload-dir", "--log-level", "--lifespan"}
+UVICORN_CHOICES = {"--lifespan": {"auto", "on", "off"},
+                   "--log-level": {"critical", "error", "warning", "info", "debug", "trace"}}
 README_DOTNET_PROJECT = re.compile(
     r"""\bdotnet[ \t]+run[ \t]+--project[= \t]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s`;&|]+))"""
 )
@@ -262,6 +275,10 @@ def read_text(path: Path, limit: int = 20_000) -> str:
         return stream.read(limit).decode("utf-8", errors="replace")
 
 
+def _readme(source: Path) -> Path | None:
+    return next((path for path in sorted(source.iterdir()) if path.name.lower() in README_NAMES and path.is_file()), None)
+
+
 def _readme_setup(path: Path) -> str:
     text = read_text(path, 128 * 1024)
     if len(text) <= 3200:
@@ -289,11 +306,52 @@ def _json_file(path: Path) -> Any:
         return None
 
 
+def _python_metadata(source: Path) -> dict:
+    try:
+        return tomllib.loads(read_text(source / "pyproject.toml", 128 * 1024))
+    except (OSError, ValueError):
+        return {}
+
+
+def _python_install(source: Path, metadata: dict) -> list[str]:
+    pip = ["python", "-m", "pip", "install"]
+    if (source / "requirements.txt").is_file():
+        return [*pip, "-r", "requirements.txt"]
+    tool = metadata.get("tool", {})
+    poetry = isinstance(tool, dict) and isinstance(tool.get("poetry"), dict)
+    if metadata.keys() & {"project", "build-system"} or poetry or (source / "setup.py").is_file():
+        return [*pip, "."]
+    return []
+
+
+def _python_runtime(source: Path, metadata: dict) -> str:
+    if version := _version(source / ".python-version", "python"):
+        return version
+    project = metadata.get("project")
+    requires = project.get("requires-python") if isinstance(project, dict) else None
+    if not isinstance(requires, str) or not requires:
+        return ""
+    try:
+        versions = SpecifierSet(requires)
+    except InvalidSpecifier:
+        return ""
+    return next((version for version in ("3.12", "3.13", "3.11")
+                 if not (versions & SpecifierSet(f"=={version}.*")).is_unsatisfiable()), "")
+
+
+def _python_entry_point(target: str) -> tuple[str, str] | None:
+    module, separator, function = target.partition(":")
+    references = (module.strip(), function.strip())
+    if separator and all(part.isidentifier() for value in references for part in value.split(".")):
+        return references
+    return None
+
+
 def _is_openapi_path(value: str) -> bool:
     return len(value) <= 512 and bool(HTTP_PATH.fullmatch(value)) and not {".", ".."}.intersection(value.split("/"))
 
 
-def _python_framework(path: Path) -> tuple[str, str, str] | None:
+def _python_framework(path: Path, name: str = "") -> tuple[str, str, str] | None:
     try:
         tree = ast.parse(read_text(path, 80_000))
     except (OSError, SyntaxError, ValueError):
@@ -315,40 +373,144 @@ def _python_framework(path: Path) -> tuple[str, str, str] | None:
                             and isinstance(kw.value.value, str) and _is_openapi_path(kw.value.value)), "")
         applications.append((constructor, variables, schema_path))
     for constructor, variables, schema_path in applications:
+        if name:
+            if name in variables:
+                return constructor, name, schema_path
+            continue
         for variable in variables:
             if variable in {"app", "application"}:
                 return constructor, variable, schema_path
-    if len(applications) == 1:
+    if not name and len(applications) == 1:
         constructor, variables, schema_path = applications[0]
         return constructor, variables[0], schema_path
     return None
 
 
-def _python_console_plan(source: Path) -> BuildPlan | None:
-    try:
-        metadata = tomllib.loads(read_text(source / "pyproject.toml", 128 * 1024))
-    except (OSError, ValueError):
-        return None
+def _python_console_plan(source: Path, metadata: dict) -> BuildPlan | None:
     project = metadata.get("project")
     scripts = project.get("scripts") if isinstance(project, dict) else None
     if not isinstance(scripts, dict) or len(scripts) != 1:
         return None
     name, target = next(iter(scripts.items()))
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name) or not isinstance(target, str):
-        return None
-    module, separator, function = target.partition(":")
-    if not separator or not all(
-        part.isidentifier() for reference in (module.strip(), function.strip()) for part in reference.split(".")
+    if (
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name)
+        or not isinstance(target, str) or not _python_entry_point(target)
     ):
         return None
 
-    readme = next((path for path in sorted(source.iterdir()) if path.name.lower() in README_NAMES and path.is_file()), None)
+    readme = _readme(source)
     if readme is not None and README_HTTP_LISTENER.search(_readme_setup(readme)):
         return None
     # pip installs the console script in the isolated runner's user bin directory.
     return BuildPlan("python", "cli", install=["python", "-m", "pip", "install", "."],
                      run=["python", f"{RUNNER_USER_BIN}/{name}"],
-                     runtime_version=_version(source / ".python-version", "python"))
+                     runtime_version=_python_runtime(source, metadata))
+
+
+def _uvicorn_arguments(arguments: str) -> tuple[str, dict[str, str]] | None:
+    try:
+        tokens = iter(shlex.split(arguments, comments=True))
+    except ValueError:
+        return None
+    target = ""
+    options: dict[str, str] = {}
+    for token in tokens:
+        flag, separator, value = token.partition("=")
+        if flag in UVICORN_FLAGS and not separator:
+            options[flag] = ""
+        elif flag in UVICORN_OPTIONS:
+            value = value if separator else next(tokens, "")
+            if not value or value.startswith("--") or (flag in UVICORN_CHOICES and value not in UVICORN_CHOICES[flag]):
+                return None
+            options[flag] = value
+        elif not target and _python_entry_point(token):
+            target = token
+        else:
+            return None
+    return (target, options) if target else None
+
+
+def _project_directory(name: str) -> str:
+    if name in {".", "./"}:
+        return "."
+    return "/".join(relative_parts(name.removeprefix("./").removesuffix("/")))
+
+
+def _asgi_plan(
+    source: Path, metadata: dict, target: str, options: dict[str, str], workdir: str = ".", *, fastapi: bool = False,
+) -> BuildPlan | None:
+    entry_point = _python_entry_point(target)
+    if not entry_point:
+        return None
+    module, attribute = entry_point
+    requested = options.get("--app-dir")
+    try:
+        workdir = _project_directory(workdir)
+        directories = (_project_directory(requested),) if requested else (".", "src")
+    except BuildError:
+        return None
+    base = source / workdir
+    for directory in directories:
+        module_path = (base / directory).joinpath(*module.split("."))
+        entry = next((path for path in (module_path.with_suffix(".py"), module_path / "__init__.py")
+                      if path.is_file() and path.resolve().is_relative_to(source.resolve())), None)
+        if entry is None:
+            continue
+
+        selected = _python_framework(entry, attribute)
+        dependencies = ["uvicorn"]
+        if selected and selected[0] in {"FastAPI", "Starlette"}:
+            dependencies.append(selected[0].lower())
+        elif fastapi:
+            dependencies.append("fastapi")
+        local_metadata = metadata if workdir == "." else _python_metadata(base)
+        install = _python_install(base, local_metadata)
+        install_dir = workdir
+        if not install:
+            install = _python_install(source, metadata) or ["python", "-m", "pip", "install", *dependencies]
+            install_dir = "."
+        run = ["python", "-m", "uvicorn", f"{module}:{attribute}", "--host", "0.0.0.0", "--port", "8000"]
+        if directory != ".":
+            run.extend(["--app-dir", directory])
+        for flag in ("--factory", "--no-server-header", "--no-access-log", "--log-level", "--lifespan"):
+            if flag in options:
+                run.append(flag)
+                if options[flag]:
+                    run.append(options[flag])
+        return BuildPlan("python", "web", workdir=workdir, install=install, run=run,
+                         install_workdir=install_dir if install_dir != workdir else "",
+                         runtime_version=_python_runtime(base, local_metadata) or _python_runtime(source, metadata),
+                         openapi_path=selected[2] if selected else "")
+    return None
+
+
+def _documented_asgi_plan(source: Path, metadata: dict) -> BuildPlan | None:
+    tool = metadata.get("tool")
+    fastapi = tool.get("fastapi") if isinstance(tool, dict) else None
+    entrypoint = fastapi.get("entrypoint") if isinstance(fastapi, dict) else None
+    if isinstance(entrypoint, str) and (plan := _asgi_plan(source, metadata, entrypoint, {}, fastapi=True)):
+        return plan
+
+    readme = _readme(source)
+    if readme is None:
+        return None
+    plans = {}
+    for match in README_UVICORN.finditer(read_text(readme, 128 * 1024)):
+        parsed = _uvicorn_arguments(match["arguments"])
+        if parsed is None:
+            continue
+        try:
+            directories = shlex.split(match["workdir"]) if match["workdir"] else ["."]
+        except ValueError:
+            continue
+        if len(directories) != 1:
+            continue
+        target, options = parsed
+        if plan := _asgi_plan(source, metadata, target, options, directories[0]):
+            plans[(plan.workdir, tuple(plan.run))] = plan
+            if len(plans) > 1:
+                return None
+    return next(iter(plans.values()), None)
 
 
 def _django_plan(source: Path, install: list[str]) -> BuildPlan | None:
@@ -380,7 +542,7 @@ def _django_plan(source: Path, install: list[str]) -> BuildPlan | None:
 
 
 def _node_setup(source: Path, scripts: dict, manager: str) -> list[list[str]]:
-    readme = next((path for path in sorted(source.iterdir()) if path.name.lower() in README_NAMES and path.is_file()), None)
+    readme = _readme(source)
     if readme is None:
         return []
     for _, name in README_NODE_RUN.findall(read_text(readme, 128 * 1024)):
@@ -691,7 +853,7 @@ def _dotnet_plan(source: Path) -> BuildPlan | None:
         return None
     if len(candidates) == 1:
         return candidates[0][1]
-    readme = next((path for path in sorted(source.iterdir()) if path.name.lower() in README_NAMES and path.is_file()), None)
+    readme = _readme(source)
     if readme:
         references = {ref.replace("\\", "/").removeprefix("./").rstrip("/") or "." for groups in
                       README_DOTNET_PROJECT.findall(_readme_setup(readme)) for ref in groups if ref}
@@ -763,12 +925,11 @@ def _detect_plan(source: Path) -> BuildPlan | None:
         if plan := _node_plan(source, package):
             return plan
 
-    install = []
-    if (source / "requirements.txt").is_file():
-        install = ["python", "-m", "pip", "install", "-r", "requirements.txt"]
-    elif (source / "pyproject.toml").is_file() or (source / "setup.py").is_file():
-        install = ["python", "-m", "pip", "install", "."]
+    metadata = _python_metadata(source)
+    install = _python_install(source, metadata)
     if plan := _django_plan(source, install):
+        return plan
+    if plan := _documented_asgi_plan(source, metadata):
         return plan
     for basename in ("app.py", "main.py", "server.py"):
         entry = source / basename
@@ -783,7 +944,7 @@ def _detect_plan(source: Path) -> BuildPlan | None:
                 run = ["python", "-m", "uvicorn", f"{module}:{variable}", "--host", "0.0.0.0", "--port", "8000"]
                 default_install = ["python", "-m", "pip", "install", "uvicorn", kind.lower()]
             return BuildPlan("python", "web", install=install or default_install, run=run,
-                             runtime_version=_version(source / ".python-version", "python"), openapi_path=schema_path)
+                             runtime_version=_python_runtime(source, metadata), openapi_path=schema_path)
     for detect_native in (_go_plan, _rust_plan, _dotnet_plan):
         if plan := detect_native(source):
             return plan
@@ -791,7 +952,7 @@ def _detect_plan(source: Path) -> BuildPlan | None:
         return plan
     if (source / "index.html").is_file():
         return BuildPlan("python", "static")
-    return _python_console_plan(source)
+    return _python_console_plan(source, metadata)
 
 
 def _ollama_model() -> str:
