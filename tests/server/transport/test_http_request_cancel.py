@@ -232,6 +232,44 @@ async def test_small_textual_http_response_uses_buffered_response(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "status", "header", "value"), [
+    ("OPTIONS", 204, "Access-Control-Allow-Origin", "*"),
+    ("GET", 304, "ETag", '"fixture"'),
+])
+async def test_bodyless_http_response_uses_one_frame(monkeypatch, method, status, header, value):
+    monkeypatch.setenv("AUTOYOU_BUFFERED_HTTP_RESPONSE_MAX_BYTES", "0")
+    webrtc = server.WebRTCManager()
+    _allow_forward_port(monkeypatch, webrtc, 8095)
+    datachannel_manager = _CapturingDataChannelManager()
+    webrtc.datachannel_managers["session-1"] = datachannel_manager
+    webrtc._http_client = _FakeHTTPClient(
+        _FakeStreamResponse(body=b"", headers={header: value, "Connection": "keep-alive",
+                                              "Content-Length": "0" if status == 204 else "128"},
+                            status_code=status)
+    )
+    request_message = DataChannelMessage(
+        header=MessageHeader(
+            message_id="bodyless-request", message_type=MessageType.HTTP_REQUEST, timestamp=0.0,
+            session_id="session-1", user_id="tester",
+        ),
+        payload={"request_id": "request-1", "method": method, "url": "http://127.0.0.1:8095/fixture",
+                 "headers": {}, "body": ""},
+    )
+
+    await webrtc._handle_http_request(request_message)
+
+    response, = datachannel_manager.sent_messages
+    assert response.header.message_type == MessageType.HTTP_RESPONSE
+    assert response.payload["status_code"] == status
+    assert response.payload["body"] == ""
+    expected = {header: value}
+    if status == 304:
+        expected["Content-Length"] = "128"
+    assert response.payload["headers"] == expected
+    assert dict(response.payload["raw_headers"]) == expected
+
+
+@pytest.mark.asyncio
 async def test_binary_audio_stream_uses_incremental_datachannel_frames(monkeypatch):
     monkeypatch.setattr(server.STATE, "config", server._default_config(), raising=False)
     webrtc = server.WebRTCManager()

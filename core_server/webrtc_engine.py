@@ -11080,6 +11080,23 @@ class WebRTCManager:
                         "upgrade",
                         "content-transfer-encoding",
                     }
+                    if resp.status_code in {204, 304}:
+                        # Bodyless replies must not acquire chunk framing at the client proxy.
+                        excluded = stream_transport_headers | ({"content-length"} if resp.status_code == 204 else set())
+                        await _send_stream_frame_or_raise(
+                            _runtime.create_http_response_message(
+                                status_code=resp.status_code,
+                                headers={key: value for key, value in response_headers.items()
+                                         if key.lower() not in excluded},
+                                raw_headers=[(key, value) for key, value in raw_headers if key.lower() not in excluded],
+                                body="",
+                                request_id=request_id,
+                                session_id=session_id,
+                                user_id=user_id,
+                            ),
+                            "HTTP_RESPONSE",
+                        )
+                        return
                     stream_open_excluded_headers = stream_transport_headers | {
                         "content-length",
                         "content-encoding",
