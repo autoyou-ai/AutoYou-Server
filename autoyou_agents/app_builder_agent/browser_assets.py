@@ -38,6 +38,10 @@ EXACT_CDN_FILES = {
     "code.jquery.com": re.compile(r"/jquery-\d+\.\d+\.\d+(?:\.slim)?(?:\.min)?\.js"),
     "malsup.github.io": re.compile(r"/jquery\.form\.js"),
 }
+UNPKG_SCRIPT_ENTRIES = {
+    "htmx.org": "/dist/htmx.min.js",
+    "hyperscript.org": "/dist/_hyperscript.min.js",
+}
 ASSET_TYPES = {
     ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
     ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf", ".otf": "font/otf",
@@ -90,6 +94,10 @@ def parse_asset(url: str) -> BrowserAsset | None:
     root, exact = CDN_PATHS.get(host), EXACT_CDN_FILES.get(host)
     if not ((root and path.startswith(root)) or (exact and exact.fullmatch(path))):
         return None
+    if host == "unpkg.com":
+        entry = re.fullmatch(r"/([a-z.]+)@[0-9]+\.[0-9]+\.[0-9]+", path)
+        if entry and entry[1] in UNPKG_SCRIPT_ENTRIES:
+            path += UNPKG_SCRIPT_ENTRIES[entry[1]]
     media_type = ASSET_TYPES.get(Path(path).suffix.lower())
     return BrowserAsset(host, path, media_type) if media_type else None
 
@@ -290,7 +298,7 @@ async def _download_asset(get, asset: BrowserAsset) -> bytes:
 
 async def prepare_browser_assets(workspace: Path, source: Path, entry_url: str, fingerprint: str) -> None:
     folder = workspace / ASSET_DIRECTORY
-    marker = folder / "prepared"
+    marker = folder / "prepared-v2"
     if marker.is_file():
         return
     certificate = workspace / "relay.pem"

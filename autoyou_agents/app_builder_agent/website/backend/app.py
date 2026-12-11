@@ -9,7 +9,7 @@ import re
 import shlex
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import aiohttp
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -46,9 +46,16 @@ MAX_PREVIEW_BYTES = 24 * 1024 * 1024
 MAX_APP_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_SOCKET_MESSAGE_BYTES = 2 * 1024 * 1024
 SAFE_REQUEST_HEADERS = {
-    "accept", "accept-language", "content-type", "if-none-match", "if-modified-since", "last-event-id", "range", "x-requested-with",
+    "accept", "accept-language", "content-type", "if-none-match", "if-modified-since", "last-event-id", "range",
+    "x-requested-with", "x-csrf-token", "x-csrftoken", "hx-boosted", "hx-current-url", "hx-history-restore-request",
+    "hx-prompt", "hx-request", "hx-target", "hx-trigger", "hx-trigger-name",
 }
 SAFE_RESPONSE_HEADERS = {"content-type", "content-range", "accept-ranges", "etag", "last-modified"}
+HTMX_HISTORY_HEADERS = {"hx-push-url", "hx-replace-url"}
+HTMX_NAVIGATION_HEADERS = HTMX_HISTORY_HEADERS | {"hx-location", "hx-redirect"}
+HTMX_RESPONSE_HEADERS = HTMX_NAVIGATION_HEADERS | {
+    "hx-refresh", "hx-reswap", "hx-retarget", "hx-reselect", "hx-trigger", "hx-trigger-after-settle", "hx-trigger-after-swap",
+}
 
 
 def _authorize(request: Request) -> None:
@@ -92,10 +99,37 @@ def _target_path(path: str) -> str:
 
 def _preview_location(prefix: str, original_path: str, location: str, upstream_host: str) -> str:
     target = urlsplit(urljoin(f"http://upstream.invalid{original_path}", location))
-    if target.hostname not in {"upstream.invalid", "127.0.0.1", "localhost", "0.0.0.0", upstream_host}:
+    if (target.scheme not in {"http", "https"}
+            or target.hostname not in {"upstream.invalid", "127.0.0.1", "localhost", "0.0.0.0", upstream_host}):
         raise HTTPException(502, "This project redirected outside its isolated website.")
-    tail = _target_path(target.path)
+    tail = _target_path(unquote(target.path))
     return prefix.rstrip("/") + tail + (f"?{target.query}" if target.query else "") + (f"#{target.fragment}" if target.fragment else "")
+
+
+def _app_current_url(value: str, prefix: str, upstream_url: str) -> str | None:
+    try:
+        current = urlsplit(value)
+    except ValueError:
+        return None
+    if current.scheme not in {"http", "https"} or not current.netloc or not current.path.startswith(prefix):
+        return None
+    return current._replace(scheme="https", netloc=urlsplit(upstream_url).netloc,
+                            path="/" + current.path.removeprefix(prefix)).geturl()
+
+
+def _htmx_response_header(name: str, value: str, prefix: str, original_path: str, host: str) -> str | None:
+    if name not in HTMX_NAVIGATION_HEADERS or (name in HTMX_HISTORY_HEADERS and value == "false"):
+        return value
+    try:
+        if name == "hx-location" and value.lstrip().startswith("{"):
+            options = json.loads(value)
+            if not isinstance(options.get("path"), str):
+                return None
+            options["path"] = _preview_location(prefix, original_path, options["path"], host)
+            return json.dumps(options, separators=(",", ":"))
+        return _preview_location(prefix, original_path, value, host)
+    except (HTTPException, ValueError, RecursionError):
+        return None
 
 
 def _preview_html(source: str, prefix: str, path: str) -> str:
@@ -238,6 +272,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
         headers = {
             **PREVIEW_HEADERS, "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
             "Access-Control-Allow-Headers": ", ".join(sorted(SAFE_REQUEST_HEADERS)),
+            "Access-Control-Expose-Headers": ", ".join(sorted(HTMX_RESPONSE_HEADERS)),
         }
         if request.method == "OPTIONS":
             return Response(status_code=204, headers=headers)
@@ -258,6 +293,10 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
             target += "?" + request.url.query
         data = await _body(request, MAX_APP_REQUEST_BYTES)
         forwarded = {key: value for key, value in request.headers.items() if key in SAFE_REQUEST_HEADERS}
+        current_url = _app_current_url(forwarded.pop("hx-current-url", ""), prefix, target)
+        if current_url:
+            forwarded["hx-current-url"] = current_url
+        htmx_request = forwarded.get("hx-request") == "true"
         wants_events = request.method == "GET" and "text/event-stream" in forwarded.get("accept", "").lower()
         connection = AsyncExitStack()
         streaming = False
@@ -271,6 +310,13 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                 allow_redirects=False, ssl=aiohttp.Fingerprint(fingerprint),
             ))
             headers.update({key: value for key, value in reply.headers.items() if key.lower() in SAFE_RESPONSE_HEADERS})
+            if htmx_request:
+                document_path = urlsplit(current_url).path if current_url else target_path
+                for name in HTMX_RESPONSE_HEADERS:
+                    if value := reply.headers.get(name):
+                        rebased = _htmx_response_header(name, value, prefix, document_path, host)
+                        if rebased is not None:
+                            headers[name] = rebased
             if 300 <= reply.status < 400 and reply.headers.get("Location"):
                 headers["Location"] = _preview_location(prefix, target_path, reply.headers["Location"], host)
             if wants_events and reply.content_type == "text/event-stream" and reply.status == 200:
@@ -291,7 +337,9 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                     raise HTTPException(502, "The app response exceeds the preview size limit.")
                 content.extend(chunk)
             if content and reply.content_type == "text/html":
-                text = _preview_html(content.decode("utf-8", errors="replace"), prefix, target_path)
+                text = content.decode("utf-8", errors="replace")
+                # HTMX inserts this markup into the existing document, which already has the preview bridge.
+                text = rewrite_app_links(text, prefix) if htmx_request else _preview_html(text, prefix, target_path)
                 try:
                     text = rewrite_browser_assets(text, prefix, asset_folder)
                 except (OSError, ValueError):

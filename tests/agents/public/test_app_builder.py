@@ -127,11 +127,14 @@ def test_project_urls_and_private_address_pinning(monkeypatch):
 @pytest.mark.asyncio
 async def test_browser_assets_preserve_integrity_and_relative_stylesheet_dependencies(tmp_path, monkeypatch):
     js = "https://cdn.jsdelivr.net/npm/example@1.2.3/app.js"
+    htmx_entry = "https://unpkg.com/htmx.org@1.9.5"
+    htmx_script = htmx_entry + "/dist/htmx.min.js"
     css = "https://maxcdn.bootstrapcdn.com/bootstrap/3.3.4/css/bootstrap.min.css"
     font = "https://maxcdn.bootstrapcdn.com/bootstrap/3.3.4/fonts/fixture.woff2"
     extra = "https://code.jquery.com/jquery-3.7.1.min.js"
     css_bytes = b'@font-face { font-family: fixture; src: url("../fonts/fixture.woff2") }'
-    assets = {js: b"window.fixture = true;", css: css_bytes, font: b"fixture font", extra: b"window.extra = true;"}
+    assets = {js: b"window.fixture = true;", css: css_bytes, font: b"fixture font", extra: b"window.extra = true;",
+              htmx_script: b"window.fixtureHtmx = true;"}
     calls = []
 
     async def download(_session, asset):
@@ -144,6 +147,7 @@ async def test_browser_assets_preserve_integrity_and_relative_stylesheet_depende
     (project / "view.tmpl").write_text(f'<script src="{extra}"></script>', encoding="utf-8")
     document = (f'<link rel="stylesheet" href="{css}">\n'
                 f'<ScRiPt\n SRC={js[6:]} integrity="sha256-fixture" crossorigin="anonymous"></ScRiPt>\n'
+                f'<script src="{htmx_entry}" integrity="sha384-fixture" crossorigin="anonymous"></script>\n'
                 f'<script>const markup = \'<script src="{js}">\';</script>\n'
                 '<script src="https://unknown.example/app.js"></script>\n'
                 '<a href="https://cdn.jsdelivr.net/npm/example@1.2.3/not-a-dependency.js">Link</a>')
@@ -152,14 +156,17 @@ async def test_browser_assets_preserve_integrity_and_relative_stylesheet_depende
 
     monkeypatch.setattr(browser_assets, "_read_entry_document", read_entry)
     (tmp_path / "relay.pem").write_text("fixture", encoding="utf-8")
+    folder = tmp_path / browser_assets.ASSET_DIRECTORY
+    folder.mkdir()
+    (folder / "prepared").touch()
     await browser_assets.prepare_browser_assets(tmp_path, project, "https://127.0.0.1:12345/", "00" * 32)
     assert sorted(calls) == sorted(assets)
-    folder = tmp_path / browser_assets.ASSET_DIRECTORY
     prefix = "/app/preview/"
     rewritten = browser_assets.rewrite_browser_assets(document, prefix, folder)
     root = prefix + browser_assets.ASSET_ROUTE
     assert f'href="{root}/{css[8:]}"' in rewritten
     assert f'SRC="{root}/{js[8:]}" integrity="sha256-fixture" crossorigin="anonymous"' in rewritten
+    assert f'src="{root}/{htmx_script[8:]}" integrity="sha384-fixture" crossorigin="anonymous"' in rewritten
     assert f'<script>const markup = \'<script src="{js}">\';</script>' in rewritten
     assert 'src="https://unknown.example/app.js"' in rewritten
     assert 'href="https://cdn.jsdelivr.net/npm/example@1.2.3/not-a-dependency.js"' in rewritten
@@ -176,6 +183,8 @@ async def test_browser_assets_preserve_integrity_and_relative_stylesheet_depende
     "https://cdn.jsdelivr.net/npm/../app.js", "https://cdn.jsdelivr.net/npm/%2e%2e/app.js",
     "https://cdn.jsdelivr.net/npm/app.js?token=fixture", "https://cdn.jsdelivr.net/npm/app.js#fixture",
     "https://malsup.github.io/other.js", "https://cdn.jsdelivr.net/npm/app/index.html",
+    "https://unpkg.com/htmx.org@latest", "https://unpkg.com/htmx.org@1.9.5?target=fixture",
+    "https://unpkg.com/other@1.9.5",
 ])
 def test_browser_asset_download_scope(address):
     assert browser_assets.parse_asset(address) is None
@@ -1373,6 +1382,62 @@ def test_browser_asset_preview_requires_the_owner_and_current_launch_grant(tmp_p
         assert client.get(route.replace(token, "invalid") + address).status_code == 404
         manager.update(job_id, phase="queued")
         assert client.get(route + address).status_code == 404
+
+
+def test_htmx_preview_relays_fragments_events_and_app_scoped_navigation(tmp_path, monkeypatch):
+    manager = builds.AppBuilds(tmp_path / "builds")
+    job_id = manager.create("upload", "Fixture", 64)["id"]
+    ready = manager.update(job_id, phase="ready", port=12345, fingerprint="00" * 32)
+    route = f"/runtime/{job_id}/{manager.grant(ready)}/"
+    prefix = website.BASE.rstrip("/") + route
+    sent = []
+
+    async def body(_size):
+        yield b'<div><a href="/items">Updated</a></div>'
+
+    @asynccontextmanager
+    async def upstream(_session, method, target, *, headers, **_options):
+        sent.append((method, target, headers))
+        yield SimpleNamespace(status=200, content_type="text/html", content=SimpleNamespace(iter_chunked=body),
+                              headers={"hx-trigger": "updated", "hx-retarget": "#items",
+                                       "hx-push-url": "../items/list?view=next", "hx-replace-url": "false",
+                                       "hx-location": '{"path":"/items/new%20item","target":"#items"}',
+                                       "hx-redirect": "https://other.example/items", "set-cookie": "app=fixture"})
+
+    monkeypatch.setattr(website.aiohttp.ClientSession, "request", upstream)
+    request_headers = {
+        "origin": "null", "hx-request": "true", "hx-target": "items",
+        "hx-current-url": f"http://127.0.0.1:8067{prefix}work/edit?draft=1",
+        "x-csrftoken": "app-fixture", "authorization": "Bearer host-fixture", "cookie": "host=fixture",
+    }
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        preflight = client.options(route + "save", headers={"Origin": "null", "Access-Control-Request-Method": "PUT"})
+        assert preflight.status_code == 204
+        permitted = set(preflight.headers["access-control-allow-headers"].split(", "))
+        assert {"hx-request", "hx-current-url", "hx-target", "x-csrftoken"} <= permitted
+        assert not permitted & {"authorization", "cookie", "origin"}
+        assert "access-control-allow-credentials" not in preflight.headers
+        response = client.put(route + "save", headers=request_headers)
+        assert response.text == f'<div><a href="{prefix}items">Updated</a></div>'
+        assert response.headers["hx-trigger"] == "updated"
+        assert response.headers["hx-retarget"] == "#items"
+        assert response.headers["hx-push-url"] == prefix + "items/list?view=next"
+        assert response.headers["hx-replace-url"] == "false"
+        assert json.loads(response.headers["hx-location"]) == {"path": prefix + "items/new%20item", "target": "#items"}
+        assert "hx-redirect" not in response.headers
+        assert "set-cookie" not in response.headers
+        assert "hx-trigger" in response.headers["access-control-expose-headers"].split(", ")
+        assert "allow-same-origin" not in response.headers["content-security-policy"]
+        assert sent == [("PUT", "https://127.0.0.1:12345/save", {
+            "accept": "*/*", "hx-request": "true", "hx-target": "items", "x-csrftoken": "app-fixture",
+            "hx-current-url": "https://127.0.0.1:12345/work/edit?draft=1",
+        })]
+        assert client.put(route + "save", headers={**request_headers, "hx-current-url": "http://host.invalid/admin"}).status_code == 200
+        assert "hx-current-url" not in sent[-1][2]
+        assert client.put(route + "save", headers={**request_headers, **SHARED_REMOTE}).status_code == 404
+        page = client.get(route)
+        assert f'<base href="{prefix}">' in page.text
+        assert "hx-trigger" not in page.headers
 
 
 def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkeypatch):

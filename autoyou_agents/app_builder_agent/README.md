@@ -37,6 +37,8 @@ App Builder recognizes standalone Node README commands such as `pnpm run db:migr
 
 When a web project uses static assets from supported CDNs, App Builder saves eligible scripts, stylesheets, fonts, and images it finds in the entry page and project templates. The protected preview serves those copies, including supported relative URLs in stylesheets. Downloads use public HTTPS and are bounded by time, file count, and size. The preview uses the saved copies after a restart.
 
+HTMX pages can swap HTML fragments and receive app events and navigation instructions through the protected preview. App Builder stages version-pinned HTMX and Hyperscript scripts referenced by their unpkg package URLs. App navigation stays under the current preview, and the app receives its own request URL.
+
 The project runs with resource limits in an unprivileged container. The build can reach the supported package registries through a restricted relay. The running app has its own isolated network. After Docker stops the workload, opening the app restores its verified build and installed dependencies when the saved archive and images are available. App Builder falls back to the saved source when it needs to rebuild.
 
 Web and command-line apps have a private Docker data volume at `/data`, available through `AUTOYOU_APP_DATA_DIR` and `DATA_DIR`. App Builder links `data`, `uploads`, and `instance` in the working directory to the volume and initializes each from the project on first use. An app's saved data survives workload replacement and an AutoYou restart on the same Docker engine. Other writable runtime files expire when the workload stops. Removing the app also removes its data volume. The volume uses the Docker engine's local disk space.
