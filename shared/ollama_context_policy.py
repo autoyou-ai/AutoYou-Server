@@ -530,16 +530,18 @@ def resolve_context_window(
     Order: the admin override; a fresh estimate from the model's cache cost
     (``kv_profile``, or ``show_payload`` to read it from; the agent passes it
     when it builds the model) and the GPU; the window the agent last chose;
-    the name-and-RAM rule. A measured limit then caps the result.
+    the name-and-RAM rule. The configured ceiling and any measured limit
+    bound the automatic choice.
     """
     explicit = _positive_int(override)
     if explicit:
         return explicit, "model_behavior.override"
     heuristic = recommend_ollama_num_ctx(model_name)
+    ceiling = _max_num_ctx()
     if ollama_cpu_only(model_name):
-        return min(heuristic, _max_num_ctx(), 8192), "cpu_only"
+        return min(heuristic, ceiling, 8192), "cpu_only"
     if context_sizing_mode() != "auto":
-        return heuristic, "machine_heuristic"
+        return min(heuristic, ceiling), "machine_heuristic"
     chosen: Optional[int] = None
     source = ""
     if kv_profile is None and show_payload is not None:
@@ -558,6 +560,7 @@ def resolve_context_window(
             chosen, source = registered
     if chosen is None:
         chosen, source = heuristic, "machine_heuristic"
+    chosen = min(chosen, ceiling)
     limit = context_limit(model_name)
     if limit and limit < chosen:
         return limit, "measured_limit"

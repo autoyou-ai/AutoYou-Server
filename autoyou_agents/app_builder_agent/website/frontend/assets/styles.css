@@ -72,13 +72,22 @@ progress { width: 100%; height: 10px; accent-color: var(--green); }
 .status.ready { background: #daedc9; }
 .status.failed { background: #f8e7df; color: #883923; }
 .actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; }
-.app-view { display: flex; flex-direction: column; height: 100dvh; }
-.app-view iframe { width: 100%; flex: 1; border: 0; background: white; }
+.app-view { position: fixed; inset: 0; display: flex; flex-direction: column; overflow: auto; }
+.app-view iframe { display: block; width: 100%; min-height: 0; flex: 1 1 auto; border: 0; background: white; }
 .cli { width: min(820px, calc(100% - 36px)); margin: 28px auto; }
 .cli input { width: min(100%, 540px); }
 .cli label.body-label { margin-top: 14px; }
 .cli textarea { display: block; width: 100%; min-height: 100px; }
 .cli pre { min-height: 180px; background: #17352a; color: #eff9e9; border-radius: 12px; padding: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.api-console form { display: grid; gap: 22px; padding: clamp(18px, 4vw, 34px); background: var(--paper); border: 1px solid var(--border); border-radius: 18px; }
+.api-console #api-send { justify-self: start; }
+.api-console fieldset { padding: 0; margin: 0; min-width: 0; border: 0; }
+.api-console legend { margin-bottom: 12px; padding: 0; font-weight: 700; }
+.api-console #api-operation, .api-fields input, .api-fields select { width: 100%; }
+.api-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 14px; }
+.api-fields label { margin-bottom: 5px; font-size: .88rem; overflow-wrap: anywhere; }
+.api-fields textarea { min-height: 68px; }
+.api-console pre { min-height: 0; }
 @media (max-width: 760px) {
   .setup { grid-template-columns: 1fr; gap: 26px; padding-bottom: 34px; }
   .intro h1 { font-size: clamp(3rem, 10vw, 4.7rem); }

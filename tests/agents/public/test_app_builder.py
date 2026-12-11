@@ -1,11 +1,14 @@
 import asyncio
 import base64
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import gzip
+import io
 import json
 import os
+from pathlib import PurePosixPath
 import re
 import socket
+import sys
 import threading
 import time
 import zipfile
@@ -16,17 +19,45 @@ import requests
 import uvicorn
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from yarl import URL
 
-from autoyou_agents.app_builder_agent import builds, source
-from autoyou_agents.app_builder_agent.plan import BuildPlan, InvalidModelPlan, detect_plan, suggested_plan
+from autoyou_agents.app_builder_agent import broker, browser_assets, builds, public_https, runner as runtime, source
+from autoyou_agents.app_builder_agent.plan import (
+    BUILD_CACHE_DIR, DOTNET_PUBLISH_DIR, NATIVE_APP, BuildPlan, InvalidModelPlan, detect_plan, suggested_plan,
+)
 from autoyou_agents.app_builder_agent.runner import PREVIEW_NETWORK_ENV, AppEndpoint, DockerRunner
+from autoyou_agents.app_builder_agent.services import CompanionService, service_password
 from autoyou_agents.app_builder_agent.website.backend import app as website
 from shared import platform_runtime
+
+
+@pytest.fixture(autouse=True)
+def isolate_external_planning(monkeypatch):
+    async def reject_model(_project, _prior, error="", _research=""):
+        raise source.BuildError(f"Unexpected model planning in the app builder test. {error}".strip())
+
+    async def skip_research(*_args):
+        return ""
+
+    monkeypatch.setattr(builds, "suggested_plan", reject_model)
+    monkeypatch.setattr(builds, "research_failure", skip_research)
 
 
 OWN_REMOTE = {"X-AutoYou-Remote-Browser": "webrtc", "X-AutoYou-Remote-Access-Role": "admin",
               "X-AutoYou-Device-Ownership": "own"}
 SHARED_REMOTE = {**OWN_REMOTE, "X-AutoYou-Device-Ownership": "shared"}
+
+
+def test_preview_preserves_scripts_and_rebases_unquoted_app_paths():
+    document = ('<!doctype html><head><link rel=stylesheet href=/theme.css>'
+                '<link rel=stylesheet href=//example.invalid/theme.css></head>'
+                '<script>const pattern = /href=foo/; const text = "href=/reference";</script>'
+                '<img src="/img/photo.png?size=20&amp;fit=cover">')
+    preview = website._preview_html(document, "/preview/", "/")
+    assert 'href="/preview/theme.css"' in preview
+    assert "href=//example.invalid/theme.css" in preview
+    assert 'src="/preview/img/photo.png?size=20&amp;fit=cover"' in preview
+    assert 'const text = "href=/reference";' in preview
 
 
 def test_docker_jobs_use_the_mounted_user_data_directory(tmp_path, monkeypatch):
@@ -88,9 +119,66 @@ def test_project_urls_and_private_address_pinning(monkeypatch):
 
         monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", private_answer)
         with pytest.raises(OSError, match="public IP"):
-            await source.PublicResolver().resolve("repo.example", 443)
+            await public_https.PublicResolver().resolve("repo.example", 443)
 
     asyncio.run(check())
+
+
+@pytest.mark.asyncio
+async def test_browser_assets_preserve_integrity_and_relative_stylesheet_dependencies(tmp_path, monkeypatch):
+    js = "https://cdn.jsdelivr.net/npm/example@1.2.3/app.js"
+    css = "https://maxcdn.bootstrapcdn.com/bootstrap/3.3.4/css/bootstrap.min.css"
+    font = "https://maxcdn.bootstrapcdn.com/bootstrap/3.3.4/fonts/fixture.woff2"
+    extra = "https://code.jquery.com/jquery-3.7.1.min.js"
+    css_bytes = b'@font-face { font-family: fixture; src: url("../fonts/fixture.woff2") }'
+    assets = {js: b"window.fixture = true;", css: css_bytes, font: b"fixture font", extra: b"window.extra = true;"}
+    calls = []
+
+    async def download(_session, asset):
+        calls.append(asset.url)
+        return assets[asset.url]
+
+    monkeypatch.setattr(browser_assets, "_download_asset", download)
+    project = tmp_path / "source"
+    project.mkdir()
+    (project / "view.tmpl").write_text(f'<script src="{extra}"></script>', encoding="utf-8")
+    document = (f'<link rel="stylesheet" href="{css}">\n'
+                f'<ScRiPt\n SRC={js[6:]} integrity="sha256-fixture" crossorigin="anonymous"></ScRiPt>\n'
+                f'<script>const markup = \'<script src="{js}">\';</script>\n'
+                '<script src="https://unknown.example/app.js"></script>\n'
+                '<a href="https://cdn.jsdelivr.net/npm/example@1.2.3/not-a-dependency.js">Link</a>')
+    async def read_entry(_entry_url, _fingerprint):
+        return document
+
+    monkeypatch.setattr(browser_assets, "_read_entry_document", read_entry)
+    (tmp_path / "relay.pem").write_text("fixture", encoding="utf-8")
+    await browser_assets.prepare_browser_assets(tmp_path, project, "https://127.0.0.1:12345/", "00" * 32)
+    assert sorted(calls) == sorted(assets)
+    folder = tmp_path / browser_assets.ASSET_DIRECTORY
+    prefix = "/app/preview/"
+    rewritten = browser_assets.rewrite_browser_assets(document, prefix, folder)
+    root = prefix + browser_assets.ASSET_ROUTE
+    assert f'href="{root}/{css[8:]}"' in rewritten
+    assert f'SRC="{root}/{js[8:]}" integrity="sha256-fixture" crossorigin="anonymous"' in rewritten
+    assert f'<script>const markup = \'<script src="{js}">\';</script>' in rewritten
+    assert 'src="https://unknown.example/app.js"' in rewritten
+    assert 'href="https://cdn.jsdelivr.net/npm/example@1.2.3/not-a-dependency.js"' in rewritten
+    assert browser_assets.parse_asset(css).cached_file(folder).read_bytes() == css_bytes
+    assert browser_assets.parse_asset(font).cached_file(folder).read_bytes() == assets[font]
+    calls.clear()
+    await browser_assets.prepare_browser_assets(tmp_path, project, "https://127.0.0.1:12345/", "00" * 32)
+    assert calls == []
+
+
+@pytest.mark.parametrize("address", [
+    "http://cdn.jsdelivr.net/npm/app/app.js", "https://127.0.0.1/npm/app/app.js",
+    "https://cdn.jsdelivr.net.example/npm/app/app.js", "https://cdn.jsdelivr.net@other.example/npm/app/app.js",
+    "https://cdn.jsdelivr.net/npm/../app.js", "https://cdn.jsdelivr.net/npm/%2e%2e/app.js",
+    "https://cdn.jsdelivr.net/npm/app.js?token=fixture", "https://cdn.jsdelivr.net/npm/app.js#fixture",
+    "https://malsup.github.io/other.js", "https://cdn.jsdelivr.net/npm/app/index.html",
+])
+def test_browser_asset_download_scope(address):
+    assert browser_assets.parse_asset(address) is None
 
 
 @pytest.mark.parametrize(("url", "archive"), [
@@ -119,6 +207,7 @@ def test_project_url_rejects_invalid_refs(suffix):
         source.project_url(f"https://github.com/example/demo/{suffix}")
 
 
+@pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize(("repo", "variable", "endpoint"), [
     ("https://github.com/example/demo/tree/feature/ui", source.GITHUB_TOKEN_ENV,
      "https://api.github.com/repos/example/demo/zipball/feature%2Fui"),
@@ -126,7 +215,7 @@ def test_project_url_rejects_invalid_refs(suffix):
      "https://gitlab.com/api/v4/projects/example%2Fdemo/repository/archive.zip"),
     ("https://api.github.com.example/demo.zip", None, None),
 ])
-def test_repository_credentials_stay_on_provider_archive_request(tmp_path, monkeypatch, repo, variable, endpoint):
+def test_repository_credentials_stay_on_provider_archive_request(tmp_path, monkeypatch, repo, variable, endpoint, fallback):
     monkeypatch.setenv(source.GITHUB_TOKEN_ENV, "test-github-download-token")
     monkeypatch.setenv(source.GITLAB_TOKEN_ENV, "test-gitlab-download-token")
     calls = []
@@ -145,8 +234,11 @@ def test_repository_credentials_stay_on_provider_archive_request(tmp_path, monke
             await self.connector.close()
 
         def get(self, url, *, headers, allow_redirects):
-            calls.append((str(url), dict(headers or {})))
             assert allow_redirects is False
+            if fallback:
+                assert not calls
+                raise source.aiohttp.ClientConnectorError(None, OSError("Synthetic connection failure"))
+            calls.append((str(url), dict(headers or {})))
             return Response(len(calls))
 
     class Response:
@@ -166,7 +258,16 @@ def test_repository_credentials_stay_on_provider_archive_request(tmp_path, monke
         async def iter_chunked(self, _size):
             yield b"fixture"
 
+    @asynccontextmanager
+    async def curl_get(executable, url, headers, **_kwargs):
+        assert executable == "fixture-curl.exe"
+        calls.append((str(url), dict(headers or {})))
+        response = Response(len(calls))
+        yield public_https.Response(response.status, response.headers, response.content_length, response.iter_chunked)
+
     monkeypatch.setattr(source.aiohttp, "ClientSession", Session)
+    monkeypatch.setattr(public_https, "_windows_curl", lambda: "fixture-curl.exe" if fallback else None)
+    monkeypatch.setattr(public_https, "_curl_get", curl_get)
     destination = tmp_path / "archive.zip"
     if variable:
         asyncio.run(source.download_archive(archive_url, destination))
@@ -182,6 +283,65 @@ def test_repository_credentials_stay_on_provider_archive_request(tmp_path, monke
     assert calls[0] == (archive_url, {})
 
 
+@pytest.mark.asyncio
+async def test_windows_curl_pins_the_public_route_and_streams_the_binary_response(tmp_path, monkeypatch):
+    original = asyncio.create_subprocess_exec
+    input_file = tmp_path / "curl-input.txt"
+    target = "https://archive.example/fixture.zip?signature=test%2Bvalue"
+    payload = b"PK\x00\xfffixture"
+    token = "test-private-token"
+    monkeypatch.setenv(source.GITHUB_TOKEN_ENV, token)
+
+    async def resolve(_self, host, port):
+        assert (host, port) == ("archive.example", 443)
+        return [{"host": "93.184.216.34"}, {"host": "2606:4700::1111"}]
+
+    async def start(executable, *args, **kwargs):
+        assert executable == "fixture-curl.exe"
+        assert args[:3] == ("-q", "--config", "-")
+        assert args[args.index("--connect-to") + 1] == "::autoyou-download.invalid:443"
+        assert args[args.index("--resolve") + 1] == "autoyou-download.invalid:443:93.184.216.34,[2606:4700::1111]"
+        assert args[args.index("--noproxy") + 1] == "*"
+        assert "--path-as-is" in args
+        assert "--location" not in args and all(token not in arg and target not in arg for arg in args)
+        assert source.GITHUB_TOKEN_ENV not in kwargs["env"]
+        wire = (b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n"
+                + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload)
+        code = "import sys; from pathlib import Path; Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read()); sys.stdout.buffer.write(bytes.fromhex(sys.argv[2]))"
+        return await original(sys.executable, "-c", code, str(input_file), wire.hex(), **kwargs)
+
+    monkeypatch.setattr(public_https.PublicResolver, "resolve", resolve)
+    monkeypatch.setattr(public_https.asyncio, "create_subprocess_exec", start)
+    async with public_https._curl_get("fixture-curl.exe", URL(target, encoded=True), {"Authorization": f"Bearer {token}"},
+                                     max_bytes=1024, seconds=5) as response:
+        assert response.status == 200 and response.content_type == "application/zip"
+        assert response.content_length == len(payload)
+        assert b"".join([chunk async for chunk in response.chunks(4)]) == payload
+    assert input_file.read_text(encoding="ascii").splitlines() == [f'url = "{target}"', f'header = "Authorization: Bearer {token}"']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [
+    source.aiohttp.ClientSSLError(None, OSError("Synthetic TLS failure")),
+    source.aiohttp.ClientConnectorError(None, public_https.PublicAddressError("Synthetic private address")),
+    source.aiohttp.ClientConnectorError(None, PermissionError("Synthetic permission denial")),
+])
+async def test_windows_https_does_not_retry_certificate_or_policy_failures(monkeypatch, error):
+    def reject(_session, *_args, **_kwargs):
+        raise error
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("Windows curl must only retry a connection failure")
+
+    monkeypatch.setattr(public_https, "_windows_curl", lambda: "fixture-curl.exe")
+    monkeypatch.setattr(public_https, "_curl_get", unexpected)
+    monkeypatch.setattr(source.aiohttp.ClientSession, "get", reject)
+    async with public_https.open_public_https(max_bytes=1024, seconds=5) as get:
+        with pytest.raises(source.aiohttp.ClientConnectorError):
+            async with get("https://archive.example/fixture.zip"):
+                pytest.fail("The invalid connection must fail")
+
+
 def test_plan_validation_and_stack_detection(tmp_path):
     (tmp_path / "package.json").write_text('{"scripts":{"build":"vite build"},"devDependencies":{"vite":"latest"}}')
     plan = detect_plan(tmp_path)
@@ -190,6 +350,553 @@ def test_plan_validation_and_stack_detection(tmp_path):
         BuildPlan.parse({"stack":"python", "mode":"web", "run":["sh", "-c", "echo fixture"]}, tmp_path)
     with pytest.raises(source.BuildError, match="file name"):
         BuildPlan.parse({"stack":"python", "mode":"static", "directory":"../other"}, tmp_path)
+
+
+def test_python_plan_accepts_a_named_asgi_app_and_its_custom_schema_path(tmp_path):
+    (tmp_path / "main.py").write_text(
+        "from fastapi import FastAPI\napi: FastAPI = FastAPI(openapi_url='/schema/v1.json')\n", encoding="ascii",
+    )
+    plan = detect_plan(tmp_path)
+    assert plan.run[:4] == ["python", "-m", "uvicorn", "main:api"]
+    assert plan.openapi_path == "/schema/v1.json"
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).openapi_path == plan.openapi_path
+    with pytest.raises(source.BuildError, match="local OpenAPI path"):
+        BuildPlan.parse({**plan.to_dict(), "openapi_path": "https://example.test/schema.json"})
+
+
+@pytest.mark.parametrize(("start", "expected_mode"), [("node server.js", "web"), ("vite preview", "static")])
+def test_vite_build_uses_the_projects_production_server_when_present(tmp_path, start, expected_mode):
+    (tmp_path / "package.json").write_text(json.dumps({
+        "scripts": {"build": "vite build", "start": start}, "devDependencies": {"vite": "latest"},
+    }), encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert plan.mode == expected_mode
+    assert plan.build == ["npm", "run", "build"]
+    if expected_mode == "web":
+        assert plan.run == ["npm", "start"] and plan.auto_port
+    else:
+        assert plan.directory == "dist" and not plan.auto_port
+
+
+def test_project_listener_addresses_are_limited_to_the_app_interface_and_loopback():
+    sockets = "\n".join([
+        "0B00007F:9000",                          # Docker DNS
+        "0100007F:1000", "00000000:1000",         # Prefer IPv4 over a loopback bridge
+        "0100007F:1001",                          # IPv4 localhost
+        "00000000000000000000000001000000:1002",  # IPv6 localhost
+        "040014AC:1003",                          # The IPv4 app interface
+        "050014AC:1004",                          # A different address
+        "0000000000000000FFFF0000040014AC:1005",  # IPv4-mapped socket on the app interface
+        "00000000:00FF",                          # Unsupported privileged port
+    ])
+    assert runtime._project_listeners(sockets, "172.20.0.4") == {
+        4096: "", 4097: "127.0.0.1", 4098: "::1", 4099: "", 4101: "",
+    }
+
+
+@pytest.mark.parametrize(("config", "directory"), [
+    ("pages:\n  script: echo Publishing\n  artifacts:\n    paths: [public]\n", "public"),
+    ("deploy:\n  script: echo Publishing\n  pages: true\n", "public"),
+    ("deploy:\n  script: [echo Publishing]\n  pages:\n    publish: site\n", "site"),
+    ("pages:\n  script: echo Publishing\n  pages: false\n", None),
+    ("pages:\n  script: npm run build\n", None),
+    ("deploy:\n  script: echo Publishing\n  pages:\n    publish: ../public\n", None),
+])
+def test_gitlab_pages_recognizes_prebuilt_site_directories(tmp_path, config, directory):
+    for name in ("public", "site"):
+        files = tmp_path / name
+        files.mkdir()
+        (files / "index.html").write_text("<h1>Fixture Pages site</h1>")
+    (tmp_path / ".gitlab-ci.yml").write_text(config)
+    plan = detect_plan(tmp_path)
+    if directory:
+        assert plan and plan.mode == "static" and plan.directory == directory
+    else:
+        assert plan is None
+
+
+@pytest.mark.parametrize(("auto_port", "ports", "preferred_appears", "expected"), [
+    (True, "00000000:0BB8", False, (3000, "")),
+    (True, "00000000:0BB8", True, (8000, "127.0.0.1")),
+    (True, "00000000:0BB8\n00000000:2300", False, None),
+    (False, "00000000:0BB8", False, None),
+])
+def test_listener_discovery_prefers_the_declared_port_and_requires_one_alternative(
+    monkeypatch, auto_port, ports, preferred_appears, expected,
+):
+    elapsed = 0.0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def sockets(*_args, **_kwargs):
+        if preferred_appears and elapsed >= 2:
+            return ports + "\n0100007F:1F40"
+        return ports
+
+    engine = object.__new__(DockerRunner)
+    engine.name = "fixture-workload"
+    monkeypatch.setattr(engine, "_network_ip", lambda *_: "172.20.0.4")
+    monkeypatch.setattr(engine, "_exec", sockets)
+    monkeypatch.setattr(engine, "_serve_failure", lambda _plan, _port, hint: source.BuildError(hint))
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    plan = BuildPlan("node", "web", run=["npm", "start"], auto_port=auto_port)
+    if expected:
+        assert engine._wait_for_listener(plan, 9) == expected
+    else:
+        with pytest.raises(source.BuildError, match="opened TCP ports 3000"):
+            engine._wait_for_listener(plan, 9)
+
+
+@pytest.mark.parametrize(("pin", "locks", "manager", "install"), [
+    ("pnpm@12.26.0", {"package-lock.json": "{}", "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"},
+     "pnpm@12.26.0", ["pnpm", "install", "--frozen-lockfile"]),
+    (None, {"pnpm-lock.yaml": "lockfileVersion: '6.0'\n"}, "pnpm@8.15.9", ["pnpm", "install", "--frozen-lockfile"]),
+    (None, {"yarn.lock": "# yarn lockfile v1\n"}, "yarn@1.22.22", ["yarn", "install", "--frozen-lockfile", "--non-interactive"]),
+    ("yarn@4.18.0", {"yarn.lock": "__metadata:\n  version: 8\n"}, "yarn@4.18.0", ["yarn", "install", "--immutable"]),
+])
+def test_node_plan_uses_the_declared_tool_and_its_lockfile(tmp_path, pin, locks, manager, install):
+    package = {"scripts": {"start": "node app.js"}, "engines": {"node": "26.x"}}
+    if pin:
+        package["packageManager"] = pin
+    (tmp_path / "package.json").write_text(json.dumps(package), encoding="ascii")
+    for name, contents in locks.items():
+        (tmp_path / name).write_text(contents, encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert plan.package_manager == manager and plan.install == install
+    assert plan.run == [manager.partition("@")[0], "run", "start"]
+    assert plan.runtime_version == "26"
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).to_dict() == plan.to_dict()
+
+
+def test_node_workspace_discovery_requires_one_runnable_package(tmp_path):
+    (tmp_path / "package.json").write_text('{"packageManager": "pnpm@10.33.0", "private": true}', encoding="ascii")
+    config = tmp_path / "pnpm-workspace.yaml"
+    config.write_text("packages:\n- apps/*\n- '!apps/internal'\n", encoding="ascii")
+    for name in ("website", "internal"):
+        app = tmp_path / "apps" / name
+        app.mkdir(parents=True)
+        (app / "package.json").write_text('{"scripts":{"start":"node app.js"}}', encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert plan.workdir == "apps/website" and plan.install_workdir == "."
+    config.write_text("packages:\n- apps/*\n", encoding="ascii")
+    assert detect_plan(tmp_path) is None
+
+
+@pytest.mark.parametrize("pin", ["", "pnpm@latest", "pnpm@https://example.test/tool.tgz", "yarn@4.18.0", "pnpm@10.33.0+sha224.1"])
+def test_node_plan_requires_a_matching_exact_tool_version(pin):
+    with pytest.raises(source.BuildError, match="package.manager"):
+        BuildPlan.parse({"stack": "node", "mode": "web", "run": ["pnpm", "run", "start"], "package_manager": pin})
+
+
+@pytest.mark.parametrize("instructions", [
+    "## Setup\n\nRun `npm run db:migrate` before starting the app.\n\n### Reset\n\nnpm run db:reset\n",
+    "## Setup\r\n\r\nnpm run db:migrate\r\n",
+])
+def test_node_plan_runs_a_documented_migration_outside_its_startup_hooks(tmp_path, instructions):
+    package = tmp_path / "package.json"
+    scripts = {"start": "node server.js", "build": "node build.js", "db:migrate": "node migrate.js",
+               "db:reset": "node reset.js"}
+    package.write_text(json.dumps({"scripts": scripts}), encoding="ascii")
+    (tmp_path / "README.md").write_bytes(instructions.encode("ascii"))
+    plan = detect_plan(tmp_path)
+    assert plan.setup == [["npm", "run", "db:migrate"]]
+    assert plan.build == ["npm", "run", "build"]
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).setup == plan.setup
+    scripts["prestart"] = "npm run db:migrate"
+    package.write_text(json.dumps({"scripts": scripts}), encoding="ascii")
+    assert detect_plan(tmp_path).setup == []
+
+
+def test_django_plan_applies_migrations_and_detects_a_documented_render_launch(tmp_path):
+    (tmp_path / "manage.py").write_text(
+        "import sys\nfrom django.core.management import execute_from_command_line\nexecute_from_command_line(sys.argv)\n",
+        encoding="ascii",
+    )
+    (tmp_path / "requirements.txt").write_text("Django\n", encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert plan.framework == "django"
+    assert plan.setup == [["python", "manage.py", "migrate", "--noinput"]]
+    assert plan.run == ["python", "manage.py", "runserver", "0.0.0.0:8000", "--noreload"]
+    (tmp_path / "sample").mkdir()
+    (tmp_path / "sample/asgi.py").touch()
+    (tmp_path / "render.yaml").write_text(
+        "services:\n- type: web\n"
+        "  startCommand: python -m gunicorn sample.asgi:application -k uvicorn.workers.UvicornWorker\n",
+        encoding="ascii",
+    )
+    plan = detect_plan(tmp_path)
+    assert plan.framework == "django-render"
+    assert plan.setup == [["python", "manage.py", "collectstatic", "--noinput"], ["python", "manage.py", "migrate", "--noinput"]]
+    assert plan.run[:4] == ["python", "-m", "gunicorn", "sample.asgi:application"]
+
+
+@pytest.mark.parametrize("setup", ["python init.py", [[]], [["sh", "-c", "echo fixture"]], [["python", "init.py"]] * 5])
+def test_plan_rejects_unsupported_setup_steps(setup):
+    with pytest.raises(source.BuildError, match="setup|tools"):
+        BuildPlan.parse({"stack": "python", "mode": "web", "run": ["python", "app.py"], "setup": setup})
+
+
+@pytest.mark.parametrize("data_dirs", [["../data"], ["/data"], ["state/subfolder"], ["DATA", "data"], ["--option"]])
+def test_build_plan_rejects_data_directories_outside_the_working_directory(data_dirs):
+    with pytest.raises(source.BuildError, match="Persistent data directories"):
+        BuildPlan.parse({"stack": "python", "mode": "web", "run": ["python", "app.py"], "data_dirs": data_dirs})
+
+
+def test_plan_detects_only_referenced_managed_compose_services(tmp_path):
+    (tmp_path / "package.json").write_text('{"scripts":{"start":"node app.js"}}', encoding="ascii")
+    (tmp_path / "compose.yaml").write_text("""
+services:
+  web:
+    build: .
+    depends_on:
+      database:
+        condition: service_healthy
+      cache:
+        condition: service_started
+  database:
+    image: docker.io/library/postgres:16-bookworm
+    environment:
+      POSTGRES_DB: fixture_db
+      POSTGRES_USER: ${LOCAL_DB_USER:-fixture_user}
+      POSTGRES_PASSWORD: ignored-fixture-password
+    ports:
+      - "15432:5432"
+    volumes:
+      - type: bind
+        source: /fixture
+        target: /data
+  cache:
+    image: redis:7-alpine
+  unused:
+    image: postgres:18-bookworm
+""", encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert plan.services == [CompanionService("postgres", "database", "16", "fixture_db", "fixture_user"),
+                             CompanionService("redis", "cache", "7")]
+    assert "ignored-fixture-password" not in json.dumps(plan.to_dict())
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).services == plan.services
+    (tmp_path / "autoyou.app.json").write_text(json.dumps({
+        "stack": "node", "mode": "web", "run": ["npm", "start"], "services": [],
+    }), encoding="ascii")
+    assert detect_plan(tmp_path).services == []
+
+
+def test_plan_detects_the_postgres_reference_in_a_render_blueprint(tmp_path):
+    (tmp_path / "package.json").write_text('{"scripts":{"start":"node app.js"}}', encoding="ascii")
+    (tmp_path / "render.yaml").write_text("""
+databases:
+  - name: reference-db
+    databaseName: fixture_db
+    user: fixture_user
+    postgresMajorVersion: 17
+  - name: unused-db
+services:
+  - type: web
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: reference-db
+          property: connectionString
+""", encoding="ascii")
+    assert detect_plan(tmp_path).services == [CompanionService("postgres", "reference-db", "17",
+                                                              "fixture_db", "fixture_user")]
+
+
+@pytest.mark.parametrize("services", [
+    [{"kind": "postgres", "version": "image/from-repo"}],
+    [{"kind": "postgres", "name": "localhost"}],
+    [{"kind": "postgres", "user": "autoyou_admin"}],
+    [{"kind": "postgres", "name": "data"}, {"kind": "redis", "name": "data"}],
+    [{"kind": "postgres"}, {"kind": "postgres", "name": "second"}],
+    [{"kind": "redis", "ports": ["6379:6379"]}],
+])
+def test_plan_rejects_unmanaged_service_settings(services):
+    with pytest.raises(source.BuildError):
+        BuildPlan.parse({"stack": "node", "mode": "web", "run": ["npm", "start"], "services": services})
+
+
+def test_saved_service_credentials_reopen_only_the_same_database(tmp_path):
+    postgres = CompanionService.parse({"kind": "postgres", "database": "fixture_db"})
+    with pytest.raises(source.BuildError, match="original postgres credentials"):
+        service_password(postgres, tmp_path, existing_data=True)
+    password = service_password(postgres, tmp_path, existing_data=False)
+    assert service_password(postgres, tmp_path, existing_data=True) == password
+    cache = CompanionService.parse({"kind": "redis"})
+    assert service_password(cache, tmp_path, existing_data=False) != password
+    upgraded = CompanionService.parse({"kind": "postgres", "version": "18", "database": "fixture_db"})
+    with pytest.raises(source.BuildError, match="different major version"):
+        service_password(upgraded, tmp_path, existing_data=True)
+    assert password not in builds._safe_diagnostic(f"database error: {postgres.app_environment(password)['DATABASE_URL']}")
+    assert password not in builds._safe_diagnostic(f"local credentials: {password}")
+
+
+def test_native_plan_selects_a_single_executable_and_does_not_run_a_compiler_at_launch(tmp_path):
+    (tmp_path / "go.mod").write_text("module example.test/fixture\n\ngo 1.26.1\n", encoding="ascii")
+    for name in ("one", "two"):
+        entry = tmp_path / "cmd" / name / "main.go"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("package main\nfunc main() {}\n", encoding="ascii")
+    assert detect_plan(tmp_path) is None
+    entry.unlink()
+    plan = detect_plan(tmp_path)
+    assert (plan.stack, plan.mode, plan.image, plan.run) == ("go", "cli", "golang:1.26-bookworm", [NATIVE_APP])
+    assert plan.build == ["go", "build", "-mod=mod", "-o", NATIVE_APP, "./cmd/one"]
+    assert BuildPlan.parse(plan.to_dict(), tmp_path) == plan
+    with pytest.raises(source.BuildError, match="run the compiled app"):
+        BuildPlan.parse({**plan.to_dict(), "run": ["go", "run", "./cmd/one"]}, tmp_path)
+    (tmp_path / "vendor").mkdir()
+    (tmp_path / "vendor" / "modules.txt").touch()
+    assert detect_plan(tmp_path).build[2] == "-mod=vendor"
+
+    (tmp_path / "go.mod").unlink()
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "demo"\ndefault-run = "site"\n'
+                                        '[[bin]]\nname = "site"\npath = "src/server.rs"\n'
+                                        '[[bin]]\nname = "other"\npath = "src/other.rs"\n', encoding="ascii")
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.0"\n', encoding="ascii")
+    (tmp_path / "Cargo.lock").touch()
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "server.rs").write_text('fn main() { let _ = TcpListener::bind("0.0.0.0:8103"); }', encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert (plan.stack, plan.mode, plan.port, plan.image) == ("rust", "web", 8103, "rust:1.99.1-slim-bookworm")
+    assert plan.build == ["cargo", "build", "--bin", "site", "--locked"]
+    assert BuildPlan.parse(plan.to_dict(), tmp_path) == plan
+    with pytest.raises(source.BuildError, match="single native debug executable"):
+        BuildPlan.parse({**plan.to_dict(), "build": ["cargo", "build", "--bin", "../site"]}, tmp_path)
+
+
+def test_go_registry_redirect_requires_the_official_archive_bucket():
+    scope = {"__name__": "app_builder_broker_test"}
+    exec(broker.BROKER, scope)
+    target = scope["go_download_target"]
+    assert target("https://proxy.golang.org/example.test/module/@v/v1.0.0.zip").hostname == "proxy.golang.org"
+    assert target("https://storage.googleapis.com/proxy-golang-org-prod/archive.zip?test=signed").query == "test=signed"
+    for url in (
+        "http://proxy.golang.org/module.zip",
+        "https://proxy.golang.org@127.0.0.1/module.zip",
+        "https://storage.googleapis.com/unrelated-bucket/module.zip",
+        "https://storage.googleapis.com/proxy-golang-org-prod/%2e%2e/unrelated-bucket/module.zip",
+    ):
+        with pytest.raises(ValueError):
+            target(url)
+
+
+def test_dotnet_plan_reads_shared_frameworks_and_prefers_the_documented_web_project(tmp_path):
+    (tmp_path / "Directory.Build.props").write_text(
+        "<Project><PropertyGroup><TargetFrameworks>net10.0;net11.0</TargetFrameworks></PropertyGroup></Project>",
+        encoding="ascii",
+    )
+    (tmp_path / "global.json").write_text('{"sdk":{"version":"10.0.101"}}', encoding="ascii")
+    (tmp_path / "README.md").write_text(
+        '## Quick start\n\n```sh\ndotnet run --project "src/Fixture Web/Api.csproj"\n```\n', encoding="ascii"
+    )
+    documented = tmp_path / "src" / "Fixture Web"
+    documented.mkdir(parents=True)
+    (documented / "Api.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk.Web"><PropertyGroup>'
+        '<AssemblyName>Fixture.Api</AssemblyName></PropertyGroup></Project>', encoding="ascii",
+    )
+    (tmp_path / "Other.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk.Web" />', encoding="ascii")
+
+    plan = detect_plan(tmp_path)
+    assert (plan.stack, plan.mode, plan.workdir, plan.image) == (
+        "dotnet", "web", "src/Fixture Web", "mcr.microsoft.com/dotnet/sdk:10.0.101",
+    )
+    assert plan.install[:4] == ["dotnet", "restore", "./Api.csproj", "-p:TargetFramework=net10.0"]
+    assert plan.build[:4] == ["dotnet", "publish", "./Api.csproj", "--no-restore"]
+    assert plan.run == ["dotnet", f"{DOTNET_PUBLISH_DIR}/Fixture.Api.dll"]
+    assert plan.auto_port and BuildPlan.parse(plan.to_dict(), tmp_path) == plan
+    (tmp_path / "README.md").unlink()
+    assert detect_plan(tmp_path) is None
+
+
+@pytest.mark.parametrize(("framework", "output_type", "is_test", "mode"), [
+    ("net11.0", "Exe", "false", "cli"),
+    ("net11.0", "Exe", "true", None),
+    ("net10.0", "Library", "false", None),
+    ("net10.0-windows", "Exe", "false", None),
+])
+def test_dotnet_detector_selects_a_portable_application(tmp_path, framework, output_type, is_test, mode):
+    (tmp_path / "Fixture.csproj").write_text(
+        f'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>{framework}</TargetFramework>'
+        f'<OutputType>{output_type}</OutputType><IsTestProject>{is_test}</IsTestProject></PropertyGroup></Project>',
+        encoding="ascii",
+    )
+    plan = detect_plan(tmp_path)
+    if mode is None:
+        assert plan is None
+    else:
+        assert plan.mode == mode and plan.image == "mcr.microsoft.com/dotnet/sdk:11.0"
+        assert plan.run == ["dotnet", f"{DOTNET_PUBLISH_DIR}/Fixture.dll"]
+
+
+def test_missing_wsl_docker_integration_reports_how_to_enable_the_engine(monkeypatch):
+    from autoyou_agents.app_builder_agent import runner
+
+    monkeypatch.setattr(runner, "docker_executable", lambda: "/usr/bin/docker")
+    monkeypatch.setattr(runner, "run_command", lambda *args, **kwargs: (1, "Activate the WSL integration in Docker Desktop settings."))
+    monkeypatch.delenv(runner.DOCKER_SOCKET_ENV, raising=False)
+    monkeypatch.delenv(runner.PREVIEW_NETWORK_ENV, raising=False)
+    with pytest.raises(runner.RuntimeUnavailable, match="WSL integration for this distro"):
+        DockerRunner("1" * 24)
+
+
+def test_wsl_resolves_the_linux_cli_behind_the_windows_shim(monkeypatch):
+    from autoyou_agents.app_builder_agent import runner
+
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Fixture")
+    desktop_shim = "/mnt/c/Program Files/Docker/Docker/resources/bin/docker"
+    commands = {("docker", None): desktop_shim, ("docker.exe", None): desktop_shim + ".exe",
+                ("docker", os.defpath): "/usr/bin/docker"}
+    monkeypatch.setattr(runner.shutil, "which", lambda name, *, path=None: commands[(name, path)])
+    assert runner.docker_executable() == "/usr/bin/docker"
+
+
+@pytest.mark.parametrize("native_cli", [None, "/usr/bin/docker"])
+@pytest.mark.parametrize("cold", [False, True])
+def test_wsl_uses_windows_docker_when_its_default_socket_is_missing(tmp_path, monkeypatch, native_cli, cold):
+    from autoyou_agents.app_builder_agent import runner
+
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Fixture")
+    for name in ("DOCKER_HOST", "DOCKER_CONTEXT", runner.DOCKER_SOCKET_ENV, runner.PREVIEW_NETWORK_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(runner, "docker_executable", lambda: native_cli)
+    monkeypatch.setattr(runner, "Path", lambda _: tmp_path / "missing.sock")
+    windows_cli = "/mnt/c/Program Files/Docker/Docker/resources/bin/docker.exe"
+    monkeypatch.setattr(runner.shutil, "which", lambda name: windows_cli if name == "docker.exe" else None)
+    starts = []
+
+    def command(argv, **_):
+        executable, *arguments = argv
+        if executable == native_cli:
+            if arguments == ["context", "show"]:
+                return 0, "default"
+            assert arguments[:3] == ["context", "inspect", "default"]
+            return 0, "unix:///var/run/docker.sock"
+        assert executable == windows_cli
+        if arguments == ["context", "show"]:
+            return 0, "desktop-linux"
+        if arguments[:3] == ["context", "inspect", "desktop-linux"]:
+            return 0, "npipe:////./pipe/dockerDesktopLinuxEngine"
+        if arguments == ["desktop", "status", "--format", "json"]:
+            return 1, "Could not retrieve status. Is Docker Desktop running?"
+        if arguments == ["desktop", "start", "--detach"]:
+            starts.append(executable)
+            return 0, ""
+        assert arguments[:3] == ["--context", "desktop-linux", "version"]
+        if cold and not starts:
+            return 1, "Docker Engine is unreachable."
+        return 0, "linux 29.7.2"
+
+    monkeypatch.setattr(runner, "run_command", command)
+    engine = DockerRunner("1" * 24, start_engine=True)
+    assert engine.wsl_windows_cli
+    assert engine.cli == [windows_cli, "--context", "desktop-linux"]
+    assert starts == ([windows_cli] if cold else [])
+
+
+@pytest.mark.parametrize(("platform", "transport", "state", "start_engine", "ready"), [
+    ("win32", "npipe:////./pipe/dockerDesktopLinuxEngine", "stopped", True, True),
+    ("win32", "npipe:////./pipe/dockerDesktopLinuxEngine", "stopped", False, False),
+    ("darwin", "unix:///var/run/docker.sock", "starting", True, True),
+    ("linux", "unix:///home/fixture/.docker/desktop/docker.sock", "stopped", True, False),
+    ("linux", "unix:///run/user/1000/docker.sock", None, True, False),
+    ("wsl", "unix:///mnt/wsl/docker-desktop/shared-sockets/guest-services/docker.sock", "stopped", True, True),
+])
+def test_desktop_start_waits_for_the_selected_engine(monkeypatch, platform, transport, state, start_engine, ready):
+    class FixturePath(PurePosixPath):
+        @classmethod
+        def home(cls):
+            return cls("/home/fixture")
+
+        def resolve(self):
+            if platform == "darwin" and self == PurePosixPath("/var/run/docker.sock"):
+                return self.home() / ".docker/run/docker.sock"
+            return self
+
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="linux" if platform == "wsl" else platform))
+    monkeypatch.setattr(runtime, "Path", FixturePath)
+    for name in ("DOCKER_HOST", "DOCKER_CONTEXT", "WSL_DISTRO_NAME", runtime.DOCKER_SOCKET_ENV,
+                 runtime.PREVIEW_NETWORK_ENV):
+        monkeypatch.delenv(name, raising=False)
+    if platform == "wsl":
+        monkeypatch.setenv("WSL_DISTRO_NAME", "Fixture")
+        monkeypatch.setattr(runtime.shutil, "which", lambda name: name if name == "docker.exe" else None)
+    docker = "docker.exe" if platform == "win32" else "docker"
+    launcher = "docker.exe" if platform == "wsl" else docker
+    monkeypatch.setattr(runtime, "docker_executable", lambda: docker)
+    selected = [docker, "--host", transport]
+    monkeypatch.setenv("DOCKER_HOST", transport)
+    now = 0
+
+    def advance(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    probes = []
+    desktop_calls = []
+
+    def command(argv, *, timeout):
+        if argv[:3] == selected:
+            assert argv[3:5] == ["version", "--format"]
+            assert 0 < timeout <= 15
+            probes.append(now)
+            return (0, "linux 29.7.2") if ready and now >= 1 else (1, "Engine unavailable")
+        assert argv[:2] == [launcher, "desktop"]
+        desktop_calls.append(argv[2:])
+        if argv[2:] == ["status", "--format", "json"]:
+            return 0, json.dumps({"Status": state})
+        assert argv[2:] == ["start", "--detach"]
+        return 0, ""
+
+    monkeypatch.setattr(runtime, "run_command", command)
+    if ready:
+        assert DockerRunner("1" * 24, start_engine=start_engine).cli == selected
+        assert probes == [0, 0, 1]
+    else:
+        waits = start_engine and state is not None
+        error = "did not become ready" if waits else "Docker is unavailable"
+        with pytest.raises(runtime.RuntimeUnavailable, match=error):
+            DockerRunner("1" * 24, start_engine=start_engine)
+        assert now == (runtime.DESKTOP_STARTUP_TIMEOUT if waits else 0)
+    expected = [["status", "--format", "json"]] if start_engine and state is not None else []
+    if expected and state == "stopped":
+        expected.append(["start", "--detach"])
+    assert desktop_calls == expected
+
+
+@pytest.mark.parametrize("configured_host", [None, "unix:///run/user/1000/docker.sock"])
+def test_wsl_preserves_its_existing_docker_engine(monkeypatch, configured_host):
+    from autoyou_agents.app_builder_agent import runner
+
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Fixture")
+    for name in ("DOCKER_HOST", "DOCKER_CONTEXT", runner.DOCKER_SOCKET_ENV, runner.PREVIEW_NETWORK_ENV):
+        monkeypatch.delenv(name, raising=False)
+    if configured_host:
+        monkeypatch.setenv("DOCKER_HOST", configured_host)
+    monkeypatch.setattr(runner, "docker_executable", lambda: "/usr/bin/docker")
+    monkeypatch.setattr(runner, "Path", lambda _: SimpleNamespace(is_socket=lambda: True))
+    monkeypatch.setattr(runner.shutil, "which", lambda _: pytest.fail("Native Docker is available"))
+    options = ["--host", configured_host] if configured_host else ["--context", "default"]
+
+    def command(argv, **_):
+        assert argv[0] == "/usr/bin/docker"
+        if argv[1:] == ["context", "show"]:
+            return 0, "default"
+        if argv[1:4] == ["context", "inspect", "default"]:
+            return 0, "unix:///var/run/docker.sock"
+        assert argv[1:4] == [*options, "version"]
+        return 0, "linux 29.7.2"
+
+    monkeypatch.setattr(runner, "run_command", command)
+    engine = DockerRunner("1" * 24)
+    assert not engine.wsl_windows_cli
+    assert engine.cli == ["/usr/bin/docker", *options]
 
 
 @pytest.mark.asyncio
@@ -220,13 +927,15 @@ async def test_planner_reuses_the_chat_models_window_and_retains_diagnostics(tmp
         if repair:
             return {"response": '{"port":8123,"run":null}'}
         return {"response": json.dumps({"stack": "python", "mode": "web", "port": 8123,
-                                        "run": {"program": command[0], "args": command[1:]}})}
+                                        "run": {"program": command[0], "args": command[1:]},
+                                        "setup": [{"program": "python", "args": ["setup_database.py"]}]})}
 
     monkeypatch.setattr(ollama_gateway, "probe_ollama", probe)
     monkeypatch.setattr(ollama_gateway, "call_ollama_gateway", chat)
     prior = BuildPlan("python", "web", run=command) if repair else None
     plan = await suggested_plan(tmp_path, prior, "Fixture build failed.", "Fixture repair.")
     assert plan.mode == "web" and plan.run == command and plan.port == 8123
+    assert plan.setup == (None if repair else [["python", "setup_database.py"]])
     assert len(calls) == 1 and calls[0]["model"] == "synthetic:3b"
     assert calls[0]["options"]["num_ctx"] == 2048
     assert calls[0]["response_format"]["properties"]["port"]["type"] == "integer"
@@ -235,6 +944,46 @@ async def test_planner_reuses_the_chat_models_window_and_retains_diagnostics(tmp
     assert "Fixture build failed." in user_content and "Fixture repair." in user_content
     assert "python scripts/fixture.py --port 8123" in user_content
     assert len(user_content) < 5500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("instructions", "model_mode", "schema_hint", "expected_mode", "expected_schema"),
+    [
+        ("The HTTP application listens on port 8000 and publishes /openapi.json.",
+         "cli", "/openapi.json", "web", "/openapi.json"),
+        ("The HTTP application listens on 0.0.0.0 and reads the PORT environment variable.",
+         "cli", "", "web", ""),
+        ("This command downloads a copy of /openapi.json and exits.",
+         "cli", "/openapi.json", "cli", ""),
+        ("The HTTP application listens on port 8000.",
+         "web", "https://example.test/openapi.json", "web", ""),
+    ],
+)
+async def test_model_schema_hints_do_not_block_a_verified_launch_plan(
+    tmp_path, monkeypatch, instructions, model_mode, schema_hint, expected_mode, expected_schema,
+):
+    from autoyou_agents import model_config
+    from shared import ollama_gateway
+
+    (tmp_path / "README.md").write_text(f"# Fixture app\n\n## Run\n\n`python launch.py`\n\n{instructions}\n")
+    monkeypatch.setattr(model_config, "resolve_ollama_num_ctx", lambda name: (4096, "fixture"))
+
+    async def probe(_base):
+        return {"models": ["synthetic:1b"]}
+
+    async def chat(**_request):
+        return {"response": json.dumps({
+            "stack": "python", "mode": model_mode, "port": 8000,
+            "run": {"program": "python", "args": ["launch.py"]}, "openapi_path": schema_hint,
+        })}
+
+    monkeypatch.setattr(ollama_gateway, "probe_ollama", probe)
+    monkeypatch.setattr(ollama_gateway, "call_ollama_gateway", chat)
+    plan = await suggested_plan(tmp_path, None)
+    assert plan.mode == expected_mode and plan.openapi_path == expected_schema
+    assert plan.run == ["python", "launch.py"]
+    assert plan.auto_port == (model_mode == "cli" and expected_mode == "web")
 
 
 def test_admin_origin_allows_only_scoped_loopback_preview_requests(tmp_path, monkeypatch):
@@ -261,10 +1010,13 @@ def test_admin_origin_allows_only_scoped_loopback_preview_requests(tmp_path, mon
 
     with TestClient(server.admin_app, base_url="http://127.0.0.1", client=("127.0.0.1", 52345)) as client:
         preflight = {"Origin": "null", "Access-Control-Request-Method": "POST",
-                     "Access-Control-Request-Headers": "content-type"}
+                     "Access-Control-Request-Headers": "content-type, x-requested-with"}
         preview = client.options(path, headers=preflight)
         assert preview.status_code == 204
         assert preview.headers["access-control-allow-origin"] == "*"
+        accepted = {name.strip().lower() for name in preview.headers["access-control-allow-headers"].split(",")}
+        assert {"content-type", "x-requested-with"}.issubset(accepted)
+        assert not {"cookie", "authorization", "origin"}.intersection(accepted)
         assert "access-control-allow-credentials" not in preview.headers
         protected = client.options("/agent/app_builder_agent/api/builds", headers=preflight)
         assert protected.status_code == 400 and "access-control-allow-origin" not in protected.headers
@@ -299,6 +1051,29 @@ def test_windows_app_finds_docker_desktop_with_a_gui_search_path(tmp_path, monke
     assert calls == ["docker.exe"]
 
 
+def test_wsl_docker_shares_generated_service_environment_with_only_the_child(monkeypatch):
+    from autoyou_agents.app_builder_agent import runner
+
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Fixture")
+    monkeypatch.setenv("AUTOYOU_FIXTURE_LOCALE", "synthetic-locale")
+    monkeypatch.setenv("AUTOYOU_SERVER_PASSWORD", "synthetic-admin-credential")
+    inherited = "AUTOYOU_FIXTURE_LOCALE/w:POSTGRES_PASSWORD/p:AUTOYOU_SERVER_PASSWORD/w"
+    monkeypatch.setenv("WSLENV", inherited)
+    captured = {}
+
+    def popen(_argv, **options):
+        captured.update(options["env"])
+        return SimpleNamespace(stdout=io.BytesIO(), wait=lambda **_: 0)
+
+    monkeypatch.setattr(runner.subprocess, "Popen", popen)
+    assert runner.run_command(["docker.exe", "run"], timeout=1, env={"POSTGRES_PASSWORD": "synthetic-db"}) == (0, "")
+    assert captured["WSLENV"] == "AUTOYOU_FIXTURE_LOCALE/w:POSTGRES_PASSWORD/w"
+    assert captured["POSTGRES_PASSWORD"] == "synthetic-db"
+    assert "AUTOYOU_SERVER_PASSWORD" not in captured
+    assert os.environ["WSLENV"] == inherited
+
+
 def test_container_runner_refuses_a_nonisolated_preview_network(monkeypatch):
     from autoyou_agents.app_builder_agent import runner
 
@@ -320,6 +1095,38 @@ def test_container_runner_refuses_a_nonisolated_preview_network(monkeypatch):
         DockerRunner("a" * 24)
 
 
+def test_runner_refuses_to_mount_or_remove_an_unowned_or_configured_data_volume(monkeypatch):
+    from autoyou_agents.app_builder_agent import runner
+
+    engine = DockerRunner.__new__(DockerRunner)
+    engine.name = "autoyou-app-" + "1" * 24
+    engine.data_volume = f"{engine.name}-data"
+    engine.cli = ["synthetic-docker"]
+    volume = {"Name": engine.data_volume, "Driver": "local", "Scope": "local", "Options": None, "Labels": {}}
+    commands = []
+
+    def docker(*command):
+        commands.append(command[:2])
+        if command[:2] == ("volume", "create"):
+            return engine.data_volume
+        assert command[:2] == ("volume", "inspect")
+        return json.dumps(volume)
+
+    monkeypatch.setattr(engine, "docker", docker)
+    monkeypatch.setattr(runner, "run_command", lambda command, **_: (0, docker(*command[1:])))
+    with pytest.raises(runner.RuntimeUnavailable, match="ownership"):
+        engine._data_mount_options("trusted-image")
+    with pytest.raises(source.BuildError, match="ownership"):
+        engine._remove("volume", engine.data_volume)
+    volume["Labels"] = {runner.DOCKER_LABEL: engine.name}
+    volume["Options"] = {"type": "fixture"}
+    with pytest.raises(runner.RuntimeUnavailable, match="ownership"):
+        engine._data_mount_options("trusted-image")
+    with pytest.raises(source.BuildError, match="ownership"):
+        engine._remove("volume", engine.data_volume)
+    assert commands == [("volume", "create"), ("volume", "inspect"), ("volume", "inspect")] * 2
+
+
 def test_management_needs_owner_and_web_session(tmp_path, monkeypatch):
     available = website.create_app(builds.AppBuilds(tmp_path / "builds"))
     monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
@@ -332,14 +1139,45 @@ def test_management_needs_owner_and_web_session(tmp_path, monkeypatch):
         assert client.get("/api/builds", headers=OWN_REMOTE).status_code == 401
 
 
+def test_browser_asset_preview_requires_the_owner_and_current_launch_grant(tmp_path):
+    manager = builds.AppBuilds(tmp_path / "builds")
+    job_id = manager.create("upload", "Fixture", 64)["id"]
+    ready = manager.update(job_id, phase="ready", port=12345, fingerprint="00" * 32)
+    token = manager.grant(ready)
+    folder = manager.path(job_id) / browser_assets.ASSET_DIRECTORY
+    folder.mkdir()
+    address = "cdn.jsdelivr.net/npm/example@1.2.3/app.js"
+    asset = browser_assets.parse_asset("https://" + address)
+    script = b"window.fixture = true;"
+    asset.cached_file(folder).write_bytes(script)
+    route = f"/runtime/{job_id}/{token}/{browser_assets.ASSET_ROUTE}/"
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        response = client.get(route + address)
+        assert response.status_code == 200 and response.content == script
+        assert response.headers["content-type"].startswith("text/javascript")
+        assert response.headers["access-control-allow-origin"] == "*"
+        assert response.headers["cache-control"] == "no-store"
+        head = client.head(route + address)
+        assert head.status_code == 200 and not head.content
+        assert client.get(route + address, headers=SHARED_REMOTE).status_code == 404
+        assert client.get(route + "other.example/npm/app.js").status_code == 404
+        assert client.get(route + address + "?version=fixture").status_code == 404
+        assert client.get(route + address + "%23fixture").status_code == 404
+        assert client.post(route + address).status_code == 405
+        assert client.get(route.replace(token, "invalid") + address).status_code == 404
+        manager.update(job_id, phase="queued")
+        assert client.get(route + address).status_code == 404
+
+
 def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkeypatch):
     from autoyou_page_service import AutoYouPageService
 
     operations = []
+    engine_checks = []
 
     class Runner:
-        def __init__(self, _job_id):
-            pass
+        def __init__(self, _job_id, *, start_engine=False):
+            engine_checks.append(start_engine)
 
         def prepare(self, project, plan, _workspace, _update):
             operations.append("prepare")
@@ -357,10 +1195,10 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
             operations.append("restart")
             return self.launch(plan, workspace)
 
-        def clean(self):
+        def clean(self, *, remove_data=False):
             pass
 
-        def running(self, port):
+        def running(self, port, *, service_kinds=()):
             return port == 12345
 
     manager = builds.AppBuilds(tmp_path / "builds")
@@ -370,19 +1208,29 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
     monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
     payload = folder_upload({"Fixture/README.md": b"Open index.html", "Fixture/index.html": b"Ready"})
     with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
-        created = client.post("/api/builds", json={"kind": "upload", "source": "Fixture", "size": len(payload)})
+        upload = {"kind": "upload", "source": "Fixture", "size": len(payload), "upload_key": "b" * 32}
+        assert client.get("/api/builds?capabilities=true").json()["idempotent_uploads"] is True
+        assert client.post("/api/builds", json={**upload, "upload_key": "../invalid"}).status_code == 422
+        created = client.post("/api/builds", json=upload)
         assert created.status_code == 202
         assert created.json()["upload_chunk_bytes"] == 32 * 1024
+        assert "upload_key" not in created.json()
         job_id = created.json()["id"]
         path = f"/api/builds/{job_id}"
         first = client.put(f"{path}/upload?offset=0", content=payload[:8])
         assert first.json() == {"uploaded": 8}
+        repeated_start = client.post("/api/builds", json=upload)
+        assert repeated_start.status_code == 202
+        assert repeated_start.json()["id"] == job_id and repeated_start.json()["uploaded"] == 8
+        assert client.post("/api/builds", json={**upload, "size": len(payload) - 1}).status_code == 422
         duplicate = client.put(f"{path}/upload?offset=0", content=payload[:8])
         assert duplicate.status_code == 409 and duplicate.json()["uploaded"] == 8
         assert client.post(f"{path}/finish").status_code == 422
         assert client.put(f"{path}/upload?offset=8", content=payload[8:]).status_code == 200
         assert client.post(f"{path}/finish").status_code == 202
         job = wait_ready(client, path)
+        assert client.post(f"{path}/finish").json()["id"] == job_id
+        assert len(client.get("/api/builds").json()["builds"]) == 1
         assert job["model_calls"] == 0
         generated = manager.path(job_id) / "agent" / job["agent_name"] / "agent.py"
         compile(generated.read_text(), str(generated), "exec")
@@ -407,18 +1255,21 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
         assert client.get(f"/runtime/{job_id}/{token}/").status_code == 404
         assert client.delete(path).json() == {"removed": True}
         assert builds.catalog_entries() == []
+        assert engine_checks.count(True) == 2
+        assert False in engine_checks
 
 
-@pytest.mark.parametrize("invalid_first_plan", [False, True])
-def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypatch, invalid_first_plan):
+@pytest.mark.parametrize("repair", ["revised", "invalid", "unavailable"])
+def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypatch, repair):
     class FailingRunner:
-        def __init__(self, _job_id):
-            pass
+        def __init__(self, _job_id, *, start_engine=False):
+            assert start_engine
 
         def prepare(self, *_):
-            raise source.BuildError("The test dependency could not be installed.")
+            raise source.BuildError("The test dependency could not be installed. "
+                                    "https://fixture:fixture-password@packages.example/app?token=fixture-token")
 
-        def clean(self):
+        def clean(self, *, remove_data=False):
             pass
 
     calls = []
@@ -427,7 +1278,9 @@ def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypat
     async def suggest(_project, prior, failure, research):
         assert "dependency" in failure
         calls.append(research)
-        if invalid_first_plan:
+        if repair == "unavailable":
+            raise source.BuildError("The test model is unavailable.")
+        if repair == "invalid":
             if len(calls) == 1:
                 raise InvalidModelPlan("The plan needs a numeric port.")
             assert "numeric port" in failure
@@ -454,15 +1307,22 @@ def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypat
                 break
             time.sleep(0.05)
         assert job["phase"] == "failed"
-        assert job["model_calls"] == 2
-        assert calls == ["test research", "test research" if invalid_first_plan else ""]
+        assert "The test dependency could not be installed." in job["message"]
+        assert "fixture-password" not in job["message"] and "fixture-token" not in job["message"]
+        if repair == "unavailable":
+            assert "The test model is unavailable." in job["message"]
+            assert job["model_calls"] == 1
+            assert calls == ["test research"]
+        else:
+            assert job["model_calls"] == 2
+            assert calls == ["test research", "test research" if repair == "invalid" else ""]
         assert searches == [True]
         assert builds.catalog_entries() == []
 
 
 def test_harness_plan_retries_saved_source_without_ollama(tmp_path, monkeypatch):
     class Runner:
-        def __init__(self, _job_id):
+        def __init__(self, _job_id, *, start_engine=False):
             pass
 
         def prepare(self, project, plan, _workspace, _update):
@@ -477,10 +1337,10 @@ def test_harness_plan_retries_saved_source_without_ollama(tmp_path, monkeypatch)
             (workspace / "relay.pem").touch()
             return AppEndpoint(12345, "00" * 32)
 
-        def running(self, port):
+        def running(self, port, *, service_kinds=()):
             return port == 12345
 
-        def clean(self):
+        def clean(self, *, remove_data=False):
             pass
 
     async def unexpected_model(*_):
@@ -536,6 +1396,61 @@ def serve(app, **options):
         finally:
             server.should_exit = True
             thread.join(timeout=10)
+
+
+@pytest.mark.parametrize(("message", "expected"), [
+    ("Use python launch.py --serve.", ["python", "launch.py", "--serve"]),
+    ("Use python other.py --serve.", None),
+    ("Use python launch.py --serve && python other.py.", None),
+    ("Use python launch.py --serve. Try python launch.py --foreground.", None),
+])
+def test_start_command_retry_accepts_only_one_flag_change_for_the_same_command(message, expected):
+    plan = BuildPlan("python", "web", run=["python", "launch.py"])
+    assert builds._retry_start_command(plan, message) is None
+    assert builds._retry_start_command(plan, f"{runtime.START_COMMAND_EXITED} {message}") == expected
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+def test_exited_app_retries_a_reported_startup_flag_without_ollama(tmp_path, monkeypatch):
+    project = tmp_path / "start-flag-fixture"
+    project.mkdir()
+    (project / "autoyou.app.json").write_text(json.dumps({
+        "stack": "python", "mode": "web", "run": ["python", "launch.py"], "port": 8000,
+    }))
+    (project / "launch.py").write_text(
+        "import os\nimport sys\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+        "if '--serve' not in sys.argv:\n    sys.exit('Use python launch.py --serve.')\n"
+        "class App(BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200)\n"
+        "        self.send_header('Content-Type', 'text/html')\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(b'<h1>Recovered app</h1>')\n"
+        "ThreadingHTTPServer(('0.0.0.0', int(os.environ['PORT'])), App).serve_forever()\n",
+    )
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    prepared = []
+    original_prepare = DockerRunner.prepare
+
+    def prepare(workload, *args):
+        prepared.append(workload.name)
+        return original_prepare(workload, *args)
+
+    monkeypatch.setattr(DockerRunner, "prepare", prepare)
+    with TestClient(website.create_app(manager)) as client:
+        created = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        path = f"/api/builds/{job_id}"
+        try:
+            job = wait_ready(client, path)
+            assert job["model_calls"] == 0
+            assert len(prepared) == 1
+            assert manager.read(job_id)["plan"]["run"] == ["python", "launch.py", "--serve"]
+            assert client.get(path + "/verify").json() == {"ready": True}
+        finally:
+            assert client.delete(path).json() == {"removed": True}
 
 
 @pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
@@ -595,14 +1510,18 @@ def test_docker_build_through_website_proxy(tmp_path, monkeypatch):
 def test_generated_app_interfaces_run_real_tools(tmp_path, monkeypatch, mode):
     project = tmp_path / "interface-fixture"
     project.mkdir()
-    plan = {"stack": "python", "mode": mode, "run": ["python", "fixture.py"]}
+    plan = {"stack": "python", "mode": mode, "run": ["python", "fixture.py"], "data_dirs": ["records"]}
     (project / "autoyou.app.json").write_text(json.dumps(plan), encoding="ascii")
     if mode == "cli":
         fixture = (
             "import argparse\n"
+            "from os import environ\n"
+            "from pathlib import Path\n"
             "parser = argparse.ArgumentParser()\n"
             "parser.add_argument('--text', required=True)\n"
-            "print(parser.parse_args().text)\n"
+            "text = parser.parse_args().text\n"
+            "Path('records/value.txt').write_text(text)\n"
+            "print((Path(environ['DATA_DIR']) / 'records/value.txt').read_text())\n"
         )
     else:
         fixture = (
@@ -636,18 +1555,491 @@ def test_generated_app_interfaces_run_real_tools(tmp_path, monkeypatch, mode):
                 preview = re.search(r'data-preview="([^"]+)"', response.text)[1].removeprefix("/agent/app_builder_agent")
                 assert client.get(preview).json() == {"status": "fixture ready"}
         finally:
+            assert client.delete(path).json() == {"removed": True}
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+@pytest.mark.parametrize(("schema_path", "schema_hint"), [
+    ("/schema/v1.json", None), ("/openapi.json", "/schema/stale.json"),
+])
+def test_api_without_a_homepage_opens_with_its_custom_schema_and_proxies_operations(tmp_path, monkeypatch, schema_path, schema_hint):
+    project = tmp_path / "api-project"
+    project.mkdir()
+    (project / "requirements.txt").write_text("fastapi==0.115.12\nuvicorn==0.34.2\n", encoding="ascii")
+    (project / "main.py").write_text(
+        "from fastapi import FastAPI\n"
+        "from pydantic import BaseModel\n"
+        f"api = FastAPI(openapi_url={schema_path!r})\n"
+        "class Item(BaseModel):\n"
+        "    name: str\n"
+        "    weight: int\n"
+        "@api.post('/items')\n"
+        "def write_item(item: Item):\n"
+        "    return item\n"
+        "@api.get('/items/{item_id}')\n"
+        "def read_item(item_id: int, detailed: bool):\n"
+        "    return {'id': item_id, 'detailed': detailed}\n",
+        encoding="ascii",
+    )
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        payload = {"kind": "folder", "source": str(project)}
+        if schema_hint:
+            plan = detect_plan(project)
+            plan.openapi_path = schema_hint
+            payload["plan"] = plan.to_dict()
+        created = client.post("/api/builds", json=payload)
+        assert created.status_code == 202
+        path = f"/api/builds/{created.json()['id']}"
+        try:
+            job = wait_ready(client, path)
+            assert job["model_calls"] == 0 and client.get(path + "/verify").json() == {"ready": True}
+            view = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent"))
+            assert view.status_code == 200
+            assert 'id="api-operation"' in view.text and f'data-schema="{schema_path}"' in view.text
+            assert 'src="/agent/app_builder_agent/assets/api.js"' in view.text
+            preview = re.search(r'data-preview="([^"]+)"', view.text)[1].removeprefix("/agent/app_builder_agent")
+            schema = client.get(preview + schema_path.lstrip("/"))
+            assert schema.status_code == 200 and "post" in schema.json()["paths"]["/items"]
+            assert client.get(preview + schema_path.lstrip("/"), headers=SHARED_REMOTE).status_code == 404
+            assert client.post(preview + "items", json={"name": "fixture item", "weight": 3}).json() == {
+                "name": "fixture item", "weight": 3,
+            }
+            assert client.get(preview + "items/7?detailed=true").json() == {"id": 7, "detailed": True}
+        finally:
+            assert client.delete(path).json() == {"removed": True}
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+@pytest.mark.parametrize("bind", ["0.0.0.0", "127.0.0.1", "::1"])
+def test_web_app_discovers_its_listener_and_recovers_through_the_private_relay(tmp_path, monkeypatch, bind):
+    project = tmp_path / "port-fixture"
+    project.mkdir()
+    (project / "package.json").write_text('{"name":"fixture-app","scripts":{"start":"node server.cjs"}}', encoding="ascii")
+    (project / "server.cjs").write_text(
+        "const app = require('node:http').createServer((_, response) => {\n"
+        "  response.writeHead(200, {'Content-Type': 'text/html'});\n"
+        "  response.end('<h1>Dynamic port fixture</h1><p>' + app.address().port + '</p>');\n"
+        "});\n"
+        f"app.listen(0, {json.dumps(bind)});\n",
+        encoding="ascii",
+    )
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        response = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+        path = f"/api/builds/{job_id}"
+        try:
+            job = wait_ready(client, path)
+            record = manager.read(job_id)
+            assert job["model_calls"] == 0 and record["plan"]["auto_port"] and record["plan"]["port"] == 8000
+            launch = job["launch_path"].removeprefix("/agent/app_builder_agent")
+            runner = DockerRunner(job_id)
+
+            def assert_running():
+                wrapper = client.get(launch)
+                assert wrapper.status_code == 200
+                preview = re.search(r'<iframe[^>]+src="([^"]+)"', wrapper.text)[1].removeprefix("/agent/app_builder_agent")
+                result = client.get(preview)
+                assert result.status_code == 200
+                app_port = re.search(r"<h1>Dynamic port fixture</h1><p>(\d+)</p>", result.text)[1]
+                assert int(app_port) >= 1024 and app_port != "8000"
+                if bind != "0.0.0.0":
+                    mode = runner.docker("container", "inspect", "--format", "{{.HostConfig.NetworkMode}}", runner.loopback_bridge)
+                    assert mode.startswith("container:")
+                    assert runner.docker("exec", runner.loopback_bridge, "printenv", "PROJECT_PORT") == app_port
+                else:
+                    assert runner.docker("exec", runner.relay, "printenv", "PROJECT_PORT") == app_port
+                assert not json.loads(runner.docker("container", "inspect", "--format", "{{json .HostConfig.PortBindings}}", runner.name))
+
+            assert_running()
+            if bind == "127.0.0.1":
+                runner.docker("stop", "--time", "2", runner.loopback_bridge)
+                assert client.get(launch, follow_redirects=False).status_code == 303
+                assert wait_ready(client, path)["model_calls"] == 0
+                assert_running()
+            runner.docker("stop", "--time", "3", runner.name)
+            assert client.get(launch, follow_redirects=False).status_code == 303
+            assert wait_ready(client, path)["model_calls"] == 0
+            assert manager.read(job_id)["prepared_build"]["archive"] == record["prepared_build"]["archive"]
+            assert_running()
+        finally:
+            assert client.delete(path).json() == {"removed": True}
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+@pytest.mark.parametrize(("pin", "lock_name", "lock_content"), [
+    ("pnpm@10.33.0+sha512.10568bb4a6afb58c9eb3630da90cc9516417abebd3fabbe6739f0ae795728da1491e9db5a544c76ad8eb7570f5c4bb3d6c637b2cb41bfdcdb47fa823c8649319",
+     "pnpm-lock.yaml", "lockfileVersion: '9.0'\nimporters:\n  .: {}\n"),
+    ("yarn@4.18.0+sha224.5707fce90df5d8720fae4e85a07ab55e90aa20fded8914893e2ba225",
+     "yarn.lock", "__metadata:\n  version: 8\n  cacheKey: 10c0\n"),
+], ids=["pnpm", "yarn"])
+def test_node_workspace_repairs_its_lockfile_and_restores_offline(tmp_path, monkeypatch, pin, lock_name, lock_content):
+    project = tmp_path / "node-workspace"
+    app, library = project / "apps/site", project / "packages/shared"
+    app.mkdir(parents=True)
+    library.mkdir(parents=True)
+    tool, _, descriptor = pin.partition("@")
+    version = descriptor.partition("+")[0]
+    (project / "package.json").write_text(json.dumps({
+        "name": "autoyou-workspace", "private": True, "packageManager": pin, "workspaces": ["apps/*", "packages/*"],
+    }), encoding="ascii")
+    if tool == "pnpm":
+        (project / "pnpm-workspace.yaml").write_text("packages:\n- apps/*\n- packages/*\n", encoding="ascii")
+    (project / lock_name).write_bytes(lock_content.encode("ascii"))
+    (library / "package.json").write_text(
+        '{"name":"autoyou-workspace-lib","version":"1.0.0","main":"index.cjs"}', encoding="ascii",
+    )
+    (library / "index.cjs").write_text("module.exports = 'workspace ready';\n", encoding="ascii")
+    (app / "package.json").write_text(json.dumps({
+        "name": "autoyou-workspace-site", "version": "1.0.0",
+        "scripts": {"build": "node build.cjs", "start": "node server.cjs", "db:migrate": "node setup.cjs"},
+        "dependencies": {"autoyou-workspace-lib": "workspace:*", "is-number": "7.0.0"},
+    }), encoding="ascii")
+    (app / "README.md").write_bytes(f"## Setup\r\n\r\n{tool} run db:migrate\r\n".encode("ascii"))
+    (app / "build.cjs").write_text(
+        "const {writeFileSync} = require('node:fs');\n"
+        "if (!require('is-number')('7')) process.exit(1);\n"
+        "writeFileSync('built.txt', require('autoyou-workspace-lib'));\n",
+        encoding="ascii",
+    )
+    (app / "setup.cjs").write_text("require('node:fs').appendFileSync('data/setup.txt', '1');\n", encoding="ascii")
+    (app / "server.cjs").write_text(
+        "const {readFileSync} = require('node:fs');\n"
+        "const message = require('autoyou-workspace-lib');\n"
+        "if (!require('is-number')('7') || readFileSync('built.txt', 'utf8') !== message) process.exit(1);\n"
+        "require('node:http').createServer((_, result) => {\n"
+        "    result.writeHead(200, {'Content-Type': 'text/html'});\n"
+        "    result.end('<h1>' + message + '</h1><p>setup: ' + readFileSync('data/setup.txt', 'utf8') + '</p>');\n"
+        "}).listen(Number(process.env.PORT), '0.0.0.0');\n",
+        encoding="ascii",
+    )
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        created = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        path = f"/api/builds/{job_id}"
+        try:
+            job = wait_ready(client, path)
+            record = manager.read(job_id)
+            assert job["model_calls"] == 0
+            assert record["plan"]["workdir"] == "apps/site" and record["plan"]["install_workdir"] == "."
+            assert record["plan"]["package_manager"] == pin
+            frozen_flag = "--frozen-lockfile" if tool == "pnpm" else "--immutable"
+            assert frozen_flag not in record["plan"]["install"]
+            assert (project / lock_name).read_bytes() == lock_content.encode("ascii")
+            launch_path = job["launch_path"].removeprefix("/agent/app_builder_agent")
+            runner = DockerRunner(job_id)
+
+            def assert_running():
+                response = client.get(launch_path)
+                assert response.status_code == 200
+                preview = re.search(r'<iframe[^>]+src="([^"]+)"', response.text)[1].removeprefix("/agent/app_builder_agent")
+                page = client.get(preview)
+                assert page.status_code == 200
+                assert "<h1>workspace ready</h1><p>setup: 1</p>" in page.text
+                assert runner.docker("exec", runner.name, tool, "--version") == version
+
+            assert_running()
+            runner.docker("stop", "--time", "3", runner.name)
+            assert client.get(launch_path, follow_redirects=False).status_code == 303
+            restored = wait_ready(client, path)
+            assert restored["model_calls"] == 0
+            assert manager.read(job_id)["prepared_build"]["archive"] == record["prepared_build"]["archive"]
+            assert_running()
+        finally:
+            assert client.delete(path).json() == {"removed": True}
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+def test_compose_dependencies_start_privately_and_restore_with_the_app(tmp_path, monkeypatch):
+    project = tmp_path / "managed-services"
+    project.mkdir()
+    project.joinpath("README.md").write_text("# Database fixture\n\n## Setup\n\nnpm run db:migrate\n", encoding="ascii")
+    project.joinpath("compose.yml").write_text("""
+services:
+  web:
+    build: .
+    depends_on: [database, cache]
+  database:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_USER: fixture_user
+      POSTGRES_DB: fixture_db
+      POSTGRES_PASSWORD: ignored-fixture-password
+    ports: ["15432:5432"]
+  cache:
+    image: redis:7-alpine
+    ports: ["16379:6379"]
+""", encoding="ascii")
+    project.joinpath("package.json").write_text(json.dumps({
+        "scripts": {"start": "node server.cjs", "db:migrate": "node bootstrap.cjs"},
+        "dependencies": {"pg": "8.16.3", "redis": "5.8.2"},
+    }), encoding="ascii")
+    project.joinpath("bootstrap.cjs").write_text("""
+const {Client} = require("pg");
+const {createClient} = require("redis");
+const {writeFileSync} = require("node:fs");
+async function start() {
+    const database = new Client({connectionString: process.env.DATABASE_URL});
+    const cache = createClient({url: process.env.REDIS_URL});
+    await database.connect();
+    await cache.connect();
+    await database.query("CREATE TABLE IF NOT EXISTS visits (id INT PRIMARY KEY, tally INT NOT NULL)");
+    await database.query("INSERT INTO visits VALUES (1, 0) ON CONFLICT (id) DO NOTHING");
+    await cache.setNX("visits", "0");
+    await cache.incr("setup_runs");
+    await cache.quit();
+    await database.end();
+    writeFileSync("configured.txt", "fixture ready");
+}
+start().catch(() => { console.error("Fixture could not prepare its database services"); process.exit(1); });
+""", encoding="ascii")
+    project.joinpath("server.cjs").write_text("""
+const {createServer} = require("node:http");
+const {Pool} = require("pg");
+const {createClient} = require("redis");
+const {existsSync} = require("node:fs");
+if (!existsSync("configured.txt")) throw new Error("Fixture setup did not run");
+const database = new Pool({connectionString: process.env.DATABASE_URL});
+const cache = createClient({url: process.env.REDIS_URL});
+cache.on("error", () => {});
+cache.connect().then(() => {
+    const server = createServer(async (request, reply) => {
+        if (request.url === "/") {
+            reply.writeHead(200, {"Content-Type": "text/html"});
+            reply.end("<h1>Private database fixture</h1>");
+            return;
+        }
+        try {
+            if (request.method === "POST") {
+                await database.query("UPDATE visits SET tally = tally + 1 WHERE id = 1");
+                await cache.incr("visits");
+            }
+            const saved = await database.query("SELECT tally, current_database() AS name, rolsuper FROM visits " +
+                                               "CROSS JOIN pg_roles WHERE id = 1 AND rolname = current_user");
+            reply.writeHead(200, {"Content-Type": "application/json"});
+            reply.end(JSON.stringify({postgres: saved.rows[0].tally, database: saved.rows[0].name,
+                                      postgres_admin: saved.rows[0].rolsuper,
+                                      redis: Number(await cache.get("visits")),
+                                      setup_runs: Number(await cache.get("setup_runs"))}));
+        } catch {
+            reply.writeHead(503);
+            reply.end();
+        }
+    });
+    server.listen(Number(process.env.PORT), "0.0.0.0");
+}).catch(() => { console.error("Fixture cache unavailable"); process.exit(1); });
+""", encoding="ascii")
+
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        created = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        path = f"/api/builds/{job_id}"
+        runner = DockerRunner(job_id)
+
+        def open_app(job):
+            shell = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent"))
+            assert shell.status_code == 200
+            return re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent") + "state"
+
+        try:
+            job = wait_ready(client, path, seconds=200)
+            assert job["model_calls"] == 0
+            assert "autoyou-db-" not in json.dumps(job)
+            saved_plan = manager.read(job_id)["plan"]
+            assert [service["name"] for service in saved_plan["services"]] == ["database", "cache"]
+            assert saved_plan["setup"] == [["npm", "run", "db:migrate"]]
+            archive = manager.read(job_id)["prepared_build"]["archive"]
+            app_container = runner.docker("container", "inspect", "--format", "{{.Id}}", runner.name)
+            for kind in ("postgres", "redis"):
+                assert runner.docker("port", f"{runner.name}-{kind}") == ""
+                assert runner._service_state(kind) == "healthy"
+
+            state = open_app(job)
+            initial = {"postgres": 0, "database": "fixture_db", "postgres_admin": False, "redis": 0, "setup_runs": 1}
+            first = {**initial, "postgres": 1, "redis": 1}
+            assert client.get(state).json() == initial
+            assert client.post(state).json() == first
+
+            runner.docker("stop", "--time", "5", f"{runner.name}-postgres")
+            assert client.get(path + "/verify").json() == {"ready": False}
+            launch_path = job["launch_path"].removeprefix("/agent/app_builder_agent")
+            assert client.get(launch_path, follow_redirects=False).status_code == 303
+            job = wait_ready(client, path)
+            assert job["model_calls"] == 0
+            assert runner.docker("container", "inspect", "--format", "{{.Id}}", runner.name) == app_container
+            assert client.get(open_app(job)).json() == first
+
+            runner.docker("stop", "--time", "5", runner.name, f"{runner.name}-redis")
+            with monkeypatch.context() as cold:
+                def fail_install(*_args):
+                    raise source.BuildError("Restoring a database-backed app attempted a fresh installation")
+
+                cold.setattr(DockerRunner, "prepare", fail_install)
+                assert client.get(launch_path, follow_redirects=False).status_code == 303
+                job = wait_ready(client, path)
+            assert job["model_calls"] == 0
+            assert manager.read(job_id)["prepared_build"]["archive"] == archive
+            assert client.post(open_app(job)).json() == {**initial, "postgres": 2, "redis": 2}
+
+            # Recreate a missing fixture data volume from the saved project.
+            runner._remove("container", f"{runner.name}-redis")
+            runner._remove("volume", f"{runner.name}-redis-data")
+            assert client.get(launch_path, follow_redirects=False).status_code == 303
+            job = wait_ready(client, path, seconds=180)
+            assert job["model_calls"] == 0
+            assert manager.read(job_id)["prepared_build"]["archive"] != archive
+            assert client.get(open_app(job)).json() == {**initial, "postgres": 2}
+        finally:
+            assert client.delete(path).json() == {"removed": True}
+        assert runner.docker("volume", "ls", "--filter", f"label=com.autoyou.app-builder={runner.name}",
+                             "--format", "{{.Name}}") == ""
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+@pytest.mark.parametrize("stack", ["go", "rust", "dotnet-web", "dotnet-api", "dotnet-cli"])
+def test_compiled_apps_use_public_dependencies_and_restore_without_the_compiler(tmp_path, monkeypatch, stack):
+    project = tmp_path / "compiled-fixture"
+    project.mkdir()
+    if stack == "go":
+        (project / "go.mod").write_text("module example.test/fixture\n\ngo 1.24\n\nrequire github.com/google/uuid v1.6.0\n",
+                                       encoding="ascii")
+        (project / "go.sum").touch()
+        (project / "main.go").write_text('''package main
+import ("fmt"; "net/http"; "github.com/google/uuid")
+func main() {
+    err := http.ListenAndServe(":8123", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        w.Header().Set("Content-Type", "text/html")
+        fmt.Fprintf(w, "<h1>Go fixture %s</h1>", uuid.Nil.String())
+    }))
+    if err != nil { panic(err) }
+}
+''', encoding="ascii")
+    elif stack == "rust":
+        (project / "Cargo.toml").write_text('[package]\nname="fixture"\nversion="0.1.0"\nedition="2024"\n'
+                                           '[dependencies]\nbase64="=0.22.1"\n', encoding="ascii")
+        (project / "src").mkdir()
+        (project / "src" / "main.rs").write_text('''use base64::{Engine, engine::general_purpose::STANDARD};
+fn main() {
+    let input = std::env::args().nth(1).unwrap_or_default();
+    if input == "--help" { println!("Supply text to encode"); }
+    else { println!("{}", STANDARD.encode(input)); }
+}
+''', encoding="ascii")
+    else:
+        web = stack in {"dotnet-web", "dotnet-api"}
+        app = project / "src" / "Web" if web else project
+        app.mkdir(parents=True, exist_ok=True)
+        sdk = "Microsoft.NET.Sdk.Web" if web else "Microsoft.NET.Sdk"
+        framework = "net10.0" if web else "net11.0"
+        package = ("Microsoft.AspNetCore.OpenApi", "10.0.16") if stack == "dotnet-api" else ("Newtonsoft.Json", "13.0.3")
+        (app / "Fixture.csproj").write_text(
+            f'<Project Sdk="{sdk}"><PropertyGroup><TargetFramework>{framework}</TargetFramework>'
+            '<OutputType>Exe</OutputType><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>'
+            f'<ItemGroup><PackageReference Include="{package[0]}" Version="{package[1]}" /></ItemGroup></Project>',
+            encoding="ascii",
+        )
+        if stack == "dotnet-api":
+            code = '''var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddOpenApi();
+var app = builder.Build();
+app.MapOpenApi();
+app.MapGet("/message", () => new { message = "ASP.NET fixture" });
+app.Run();
+'''
+        elif web:
+            code = '''using Newtonsoft.Json;
+var builder = WebApplication.CreateBuilder(args);
+var app = builder.Build();
+app.MapGet("/", () => Results.Content("<h1>.NET fixture " + JsonConvert.ToString("NuGet") + "</h1>", "text/html"));
+app.Run();
+'''
+        else:
+            code = '''using System.Text;
+using Newtonsoft.Json;
+var input = args.FirstOrDefault() ?? "";
+if (input == "--help") Console.WriteLine("Supply text to encode");
+else {
+    var value = JsonConvert.DeserializeObject<string>(JsonConvert.ToString(input)) ?? "";
+    Console.WriteLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(value)));
+}
+'''
+        (app / "Program.cs").write_text(code, encoding="ascii")
+
+    async def no_model(_source, _prior, error="", _research=""):
+        raise source.BuildError(error or "This recognized project should not use Ollama")
+
+    async def no_research(*_args):
+        return ""
+
+    monkeypatch.setattr(builds, "suggested_plan", no_model)
+    monkeypatch.setattr(builds, "research_failure", no_research)
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    manager = builds.AppBuilds(tmp_path / "builds")
+
+    def check_app(client, job, path):
+        launched = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent"))
+        assert launched.status_code == 200
+        if stack in {"go", "dotnet-web"}:
+            preview = re.search(r'<iframe[^>]+src="([^"]+)"', launched.text)[1].removeprefix("/agent/app_builder_agent")
+            expected = 'Go fixture 00000000-0000-0000-0000-000000000000' if stack == "go" else '.NET fixture "NuGet"'
+            assert expected in client.get(preview).text
+        elif stack == "dotnet-api":
+            assert 'data-schema="/openapi/v1.json"' in launched.text
+            preview = re.search(r'data-preview="([^"]+)"', launched.text)[1].removeprefix("/agent/app_builder_agent")
+            assert "/message" in client.get(preview + "openapi/v1.json").json()["paths"]
+            assert client.get(preview + "message").json() == {"message": "ASP.NET fixture"}
+        else:
+            assert 'id="run-form"' in launched.text
+            response = client.post(path + "/invoke", json={"arguments": '"fixture output"'})
+            assert response.json() == {"output": base64.b64encode(b"fixture output").decode()}
+
+    def refuse_recompile(*_args):
+        raise source.BuildError("Cold recovery must use the prepared executable")
+
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        created = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+        assert created.status_code == 202
+        path = f"/api/builds/{created.json()['id']}"
+        try:
+            job = wait_ready(client, path, seconds=180)
+            assert job["model_calls"] == 0
+            assert manager.read(job["id"])["prepared_build"]
+            check_app(client, job, path)
+            runner = DockerRunner(job["id"])
+            assert runner.docker("exec", runner.name, "find", BUILD_CACHE_DIR, "-mindepth", "1", "-print", "-quit") == ""
+            runner.docker("stop", "--time", "2", runner.name)
+            with monkeypatch.context() as cold:
+                cold.setattr(DockerRunner, "prepare", refuse_recompile)
+                assert client.post(path + "/restart").status_code == 202
+                job = wait_ready(client, path)
+                assert job["model_calls"] == 0
+                check_app(client, job, path)
+        finally:
             client.delete(path)
 
 
 LIVE_APP_FILES = {
     "README.md": b"Install with npm install and run with npm start. The browser opens a socket and an event stream.",
     "package.json": b'{"scripts":{"start":"node app.js"},"dependencies":{"ws":"8.18.3"}}',
+    "data/seed.txt": b"seeded from the repository",
     "app.js": b"""
 const fs = require('node:fs');
+const path = require('node:path');
 const {createServer} = require('node:http');
 const {WebSocketServer} = require('ws');
-const starts = (fs.existsSync('starts.txt') ? Number(fs.readFileSync('starts.txt')) : 0) + 1;
-fs.writeFileSync('starts.txt', String(starts));
+const startsFile = path.join(process.env.AUTOYOU_APP_DATA_DIR, 'data', 'starts.txt');
+const starts = (fs.existsSync(startsFile) ? Number(fs.readFileSync(startsFile)) : 0) + 1;
+fs.writeFileSync(startsFile, String(starts));
 const server = createServer((request, response) => {
   if (request.url === '/events') {
     response.writeHead(200, {'Content-Type': 'text/event-stream'});
@@ -655,7 +2047,7 @@ const server = createServer((request, response) => {
     setTimeout(() => response.end(), 6000);
   } else if (request.url === '/state') {
     response.writeHead(200, {'Content-Type': 'application/json'});
-    response.end(JSON.stringify({starts, persisted: fs.existsSync('used.txt')}));
+    response.end(JSON.stringify({starts, seed: fs.readFileSync('data/seed.txt', 'utf8')}));
   } else if (request.url === '/sign-in') {
     response.writeHead(204, {'Set-Cookie': 'fixture=app; Path=/; HttpOnly; Secure'});
     response.end();
@@ -684,7 +2076,7 @@ sockets.on('connection', (socket, request) => {
     return;
   }
   socket.on('message', (message, binary) => {
-    fs.writeFileSync('used.txt', 'used');
+    fs.writeFileSync('data/seed.txt', 'updated by the app');
     socket.send(message, {binary});
   });
 });
@@ -706,7 +2098,9 @@ def test_app_live_connections_and_restart_keep_runtime_data(tmp_path, monkeypatc
     folder = tmp_path / "live-fixture"
     folder.mkdir()
     for name, content in LIVE_APP_FILES.items():
-        (folder / name).write_bytes(content)
+        file = folder / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(content)
     with serve(website.create_app(manager)) as port:
         page = AutoYouPageService()
         frontend = {"agent_name": "app_builder_agent", "proxy_port": port, "websocket_enabled": True}
@@ -719,7 +2113,7 @@ def test_app_live_connections_and_restart_keep_runtime_data(tmp_path, monkeypatc
                 job = wait_ready(client, job_path, seconds=180)
                 shell = client.get(job["launch_path"])
                 preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1]
-                assert client.get(preview + "state").json() == {"starts": 1, "persisted": False}
+                assert client.get(preview + "state").json() == {"starts": 1, "seed": "seeded from the repository"}
                 redirect = client.get(preview + "redirect", follow_redirects=False)
                 assert redirect.headers["Location"] == preview + "state"
                 sign_in = client.post(preview + "sign-in", headers={"Cookie": "host-session=synthetic"})
@@ -754,7 +2148,7 @@ def test_app_live_connections_and_restart_keep_runtime_data(tmp_path, monkeypatc
                     pytest.fail("A grant from before restart was still accepted")
                 shell = client.get(job["launch_path"])
                 preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1]
-                assert client.get(preview + "state").json() == {"starts": 2, "persisted": True}
+                assert client.get(preview + "state").json() == {"starts": 2, "seed": "updated by the app"}
                 assert runner.docker("container", "inspect", "--format", "{{.Id}}", runner.name) == original
 
                 # Force a cold recovery of this test workload. Opening the launch
@@ -773,13 +2167,14 @@ def test_app_live_connections_and_restart_keep_runtime_data(tmp_path, monkeypatc
                 assert runner.docker("container", "inspect", "--format", "{{.Id}}", runner.name) != original
                 restored = client.get(job["launch_path"])
                 restored_url = re.search(r'<iframe[^>]+src="([^"]+)"', restored.text)[1]
-                assert client.get(restored_url + "state").json()["starts"] == 1
+                assert client.get(restored_url + "state").json() == {"starts": 3, "seed": "updated by the app"}
             finally:
-                client.delete(job_path)
+                assert client.delete(job_path).json() == {"removed": True}
+            assert runner.docker("volume", "ls", "--filter", f"name={runner.data_volume}", "--format", "{{.Name}}") == ""
 
 
 @pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_PEER") != "1", reason="requires a local WebRTC test environment")
-def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatch):
+def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatch, caplog):
     from aiortc import RTCConfiguration, RTCPeerConnection
     from fastapi import FastAPI, WebSocket
     from autoyou_agents.app_builder_agent.runner import _relay_certificate
@@ -810,6 +2205,11 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
     manager = builds.AppBuilds(tmp_path / "builder")
     manager.path(job_id).mkdir(parents=True)
     agent = builds.scaffold_imported_app(job_id, "Synthetic Fixture", manager.path(job_id) / "agent")
+    asset = browser_assets.parse_asset("https://cdn.jsdelivr.net/npm/example@1.2.3/app.js")
+    asset_folder = manager.path(job_id) / browser_assets.ASSET_DIRECTORY
+    asset_folder.mkdir()
+    asset_content = "window.assetFromAutoYou = true;"
+    asset.cached_file(asset_folder).write_text(asset_content, encoding="ascii")
     monkeypatch.setattr(builds, "builds_root", lambda: manager.root)
     monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
     monkeypatch.setattr(scheduler_mission_control, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
@@ -890,8 +2290,28 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
 
         async def import_folder():
             base = "/agent/app_builder_agent/api/builds"
-            data = folder_upload({"Remote Fixture/index.html": b"<title>Imported over the paired browser</title>",
-                                  "Remote Fixture/payload.txt": b"n" * 70_000})
+            data = folder_upload({
+                "Remote Fixture/package.json": b'{"name":"paired-fixture","scripts":{"start":"node server.cjs"}}',
+                "Remote Fixture/payload.txt": b"n" * 70_000,
+                "Remote Fixture/schema.json": (
+                    b'{"openapi":"3.1.0","info":{"title":"Paired fixture","version":"1.0"},'
+                    b'"paths":{"/info":{"get":{"summary":"Read folder","parameters":[{"in":"query","name":"label",'
+                    b'"schema":{"type":"string"}}],"responses":{"200":{"description":"Folder details"}}}}}}'
+                ),
+                "Remote Fixture/server.cjs": (
+                    b"const {readFileSync, statSync} = require('node:fs');\n"
+                    b"require('node:http').createServer((request, response) => {\n"
+                    b"  const url = new URL(request.url, 'http://localhost');\n"
+                    b"  if (url.pathname === '/openapi.json') {\n"
+                    b"    response.writeHead(200, {'Content-Type': 'application/json'});\n"
+                    b"    response.end(readFileSync('schema.json'));\n"
+                    b"  } else if (url.pathname === '/info') {\n"
+                    b"    response.writeHead(200, {'Content-Type': 'application/json'});\n"
+                    b"    response.end(JSON.stringify({label: url.searchParams.get('label'), bytes: statSync('payload.txt').size}));\n"
+                    b"  } else response.writeHead(404).end();\n"
+                    b"}).listen(0, '127.0.0.1');\n"
+                ),
+            })
             code, text = await browser_request("POST", base, {"kind": "upload", "source": "Remote Fixture", "size": len(data)})
             assert code == 202, text
             created = json.loads(text)
@@ -916,10 +2336,12 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
                     pytest.fail("The paired browser's import did not become ready")
                 assert job["model_calls"] == 0
                 code, shell = await browser_request("GET", job["launch_path"])
-                assert code == 200
-                preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell)[1]
-                code, content = await browser_request("GET", preview)
-                assert code == 200 and "Imported over the paired browser" in content
+                assert code == 200 and 'id="api-operation"' in shell and 'data-schema="/openapi.json"' in shell
+                preview = re.search(r'data-preview="([^"]+)"', shell)[1]
+                code, schema = await browser_request("GET", preview + "openapi.json")
+                assert code == 200 and "get" in json.loads(schema)["paths"]["/info"]
+                code, content = await browser_request("GET", preview + "info?label=paired+fixture")
+                assert code == 200 and json.loads(content) == {"label": "paired fixture", "bytes": 70000}
             finally:
                 code, _ = await browser_request("DELETE", job_path)
                 if code != 200:
@@ -932,9 +2354,25 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
             await server_peer.setLocalDescription(await server_peer.createAnswer())
             await client_peer.setRemoteDescription(server_peer.localDescription)
             await asyncio.wait_for(opened.wait(), timeout=10)
+
+            code, body = await browser_request("GET", "/api/agent-directory")
+            assert code == 200
+            assert any(entry["agent_name"] == agent["agent_name"] and entry["launch_path"] == agent["launch_path"]
+                       for entry in json.loads(body)["agents"])
+            engine.remember_device_ownership(identity, "shared")
+            try:
+                code, body = await browser_request("GET", "/api/agent-directory")
+                assert code == 200 and agent["agent_name"] not in json.loads(body)["agent_names"]
+            finally:
+                engine.remember_device_ownership(identity, "own")
+
             assert await client.send_message(upgrade("/agent/app_builder_agent/"))
             rejected = await asyncio.wait_for(messages.get(), timeout=10)
             assert rejected.header.message_type == MessageType.HTTP_WS_CLOSE
+
+            preview = path.rsplit("/", 1)[0]
+            asset_path = f"{preview}/{browser_assets.ASSET_ROUTE}/{asset.host}{asset.path}"
+            assert await browser_request("GET", asset_path) == (200, asset_content)
 
             assert await client.send_message(upgrade(path))
             connected = await asyncio.wait_for(messages.get(), timeout=10)
@@ -971,13 +2409,17 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
             assert "app_launch_path" not in response.payload["metadata"]
             assert "unavailable" in response.payload["message"]
         finally:
-            await client_peer.close()
-            await server_peer.close()
+            client.disconnect()
+            host.disconnect()
+            await sessions.shutdown()
+            async with asyncio.timeout(10):
+                await asyncio.gather(client_peer.close(), server_peer.close())
 
     with serve(relay, ssl_keyfile=str(key_file), ssl_certfile=str(certificate_file)) as port:
         job = manager._write({"id": job_id, "created": time.time(), "phase": "ready", "port": port,
                               "fingerprint": fingerprint, "agent": agent})
-        path = f"/agent/app_builder_agent/runtime/{job_id}/{manager.grant(job)}/socket"
+        grant = manager.grant(job)
+        path = f"/agent/app_builder_agent/runtime/{job_id}/{grant}/socket"
         with serve(website.create_app(manager)) as backend_port:
             page = AutoYouPageService()
             manifest = json.loads((website.FRONTEND.parent / "manifest.json").read_text(encoding="utf-8"))
@@ -990,4 +2432,10 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
                 monkeypatch.setattr(server.STATE, "dynamic_agent_proxy_ports", {"app_builder_agent": backend_port})
                 monkeypatch.delenv("AUTOYOU_PAGE_PORT", raising=False)
                 monkeypatch.setattr(server, "load_frontend_registry", lambda: registry)
-                asyncio.run(exchange(path))
+                # aioice's UDP close callback can stall on the Windows Proactor loop.
+                with (
+                    caplog.at_level("INFO", logger="autoyou.server"),
+                    asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as peer_loop,
+                ):
+                    peer_loop.run(exchange(path))
+                assert "/runtime/[redacted]/" in caplog.text and grant not in caplog.text

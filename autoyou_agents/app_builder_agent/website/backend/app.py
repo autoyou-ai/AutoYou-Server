@@ -13,8 +13,11 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import aiohttp
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 
+from autoyou_agents.app_builder_agent.browser_assets import (
+    ASSET_DIRECTORY, ASSET_ROUTE, parse_asset, rewrite_app_links, rewrite_browser_assets,
+)
 from autoyou_agents.app_builder_agent.builds import AppBuilds
 from autoyou_agents.app_builder_agent.source import BuildError, REMOTE_UPLOAD_CHUNK_BYTES, UPLOAD_CHUNK_BYTES
 from autoyou_agents.shared_tools.scheduler_mission_control import _describe_chat_auth_state, create_agent_chat_app
@@ -42,7 +45,9 @@ PREVIEW_HEADERS = {
 MAX_PREVIEW_BYTES = 24 * 1024 * 1024
 MAX_APP_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_SOCKET_MESSAGE_BYTES = 2 * 1024 * 1024
-SAFE_REQUEST_HEADERS = {"accept", "accept-language", "content-type", "if-none-match", "if-modified-since", "last-event-id", "range"}
+SAFE_REQUEST_HEADERS = {
+    "accept", "accept-language", "content-type", "if-none-match", "if-modified-since", "last-event-id", "range", "x-requested-with",
+}
 SAFE_RESPONSE_HEADERS = {"content-type", "content-range", "accept-ranges", "etag", "last-modified"}
 
 
@@ -96,8 +101,7 @@ def _preview_location(prefix: str, original_path: str, location: str, upstream_h
 def _preview_html(source: str, prefix: str, path: str) -> str:
     # Keep absolute links and common JavaScript requests inside this app. A
     # real browser sandbox supplies the origin boundary, independent of rewriting.
-    attr = re.compile(r'''(\b(?:src|href|action|poster)\s*=\s*)(["'])(/(?!/)[^"']*)\2''', re.I)
-    source = attr.sub(lambda match: f"{match[1]}{match[2]}{prefix.rstrip('/')}{match[3]}{match[2]}", source)
+    source = rewrite_app_links(source, prefix)
     shim = """<script>(function(){
 const base=PREFIX;
 const inside=(url)=>typeof url==='string' && url.startsWith('/') && !url.startsWith('//') && !url.startsWith(base)
@@ -197,7 +201,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
     @outer.websocket("/runtime/{job_id}/{token}/{path:path}")
     async def runtime_socket(websocket: WebSocket, job_id: str, token: str, path: str):
         try:
-            if not request_can_build_apps(websocket):
+            if not request_can_build_apps(websocket) or path.startswith(f"{ASSET_ROUTE}/"):
                 raise KeyError(job_id)
             port, fingerprint, host = builds.preview_target(job_id, token)
             target = f"wss://{host}:{port}{_target_path(path)}"
@@ -233,10 +237,21 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
         prefix = f"{BASE}runtime/{job_id}/{token}/"
         headers = {
             **PREVIEW_HEADERS, "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers": "Accept, Content-Type, If-None-Match, If-Modified-Since, Last-Event-ID, Range",
+            "Access-Control-Allow-Headers": ", ".join(sorted(SAFE_REQUEST_HEADERS)),
         }
         if request.method == "OPTIONS":
             return Response(status_code=204, headers=headers)
+        asset_folder = builds.path(job_id) / ASSET_DIRECTORY
+        if path.startswith(f"{ASSET_ROUTE}/"):
+            if request.method not in {"GET", "HEAD"}:
+                raise HTTPException(405, "Browser assets are read-only.")
+            address = path.removeprefix(f"{ASSET_ROUTE}/")
+            asset = parse_asset("https://" + address) if not request.url.query else None
+            if asset and address == asset.host + asset.path:
+                file = asset.available_file(asset_folder)
+                if file:
+                    return FileResponse(file, headers=headers, media_type=asset.media_type)
+            raise HTTPException(404, "This browser asset is unavailable.")
         target_path = _target_path(path)
         target = f"https://{host}:{port}{target_path}"
         if request.url.query:
@@ -276,7 +291,12 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                     raise HTTPException(502, "The app response exceeds the preview size limit.")
                 content.extend(chunk)
             if content and reply.content_type == "text/html":
-                content = _preview_html(content.decode("utf-8", errors="replace"), prefix, target_path).encode("utf-8")
+                text = _preview_html(content.decode("utf-8", errors="replace"), prefix, target_path)
+                try:
+                    text = rewrite_browser_assets(text, prefix, asset_folder)
+                except (OSError, ValueError):
+                    pass
+                content = text.encode("utf-8")
                 headers = {key: value for key, value in headers.items() if key.lower() != "content-type"}
                 headers["Content-Type"] = "text/html; charset=utf-8"
             if content and reply.content_type == "text/css":
@@ -300,9 +320,12 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
             return _api({"detail": "Build not found."}, 404)
 
         @app.get("/api/builds")
-        async def list_builds(request: Request):
+        async def list_builds(request: Request, capabilities: bool = False):
             _authorize(request)
-            return _api({"builds": builds.list()})
+            result: dict[str, object] = {"builds": builds.list()}
+            if capabilities:
+                result["idempotent_uploads"] = True
+            return _api(result)
 
         @app.post("/api/builds")
         async def create_build(request: Request):
@@ -311,7 +334,8 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
             kind, value = payload.get("kind"), payload.get("source")
             if not isinstance(kind, str) or not isinstance(value, str):
                 raise HTTPException(400, "Supply a project source.")
-            created = builds.create(kind, value.strip(), payload.get("size", 0), plan=payload.get("plan"))
+            created = builds.create(kind, value.strip(), payload.get("size", 0), plan=payload.get("plan"),
+                                    upload_key=payload.get("upload_key"))
             if kind in {"upload", "archive"}:
                 created["upload_chunk_bytes"] = REMOTE_UPLOAD_CHUNK_BYTES if request.headers.get(REMOTE_BROWSER_HEADER) else UPLOAD_CHUNK_BYTES
             return _api(created, 202)

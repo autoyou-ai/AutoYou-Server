@@ -28,30 +28,94 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from autoyou_agents.shared_tools._subprocess_env import scrubbed_subprocess_env
+from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .broker import BROKER
-from .plan import IMAGES, BuildPlan
+from .plan import BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, IMAGES, NATIVE_APP, BuildPlan
+from .services import SERVICE_VERSIONS, CompanionService, service_password
 from .source import BuildError, project_tar
 
 
 LOG_BYTES = 20_000
 MAX_PREPARED_BYTES = 512 * 1024 * 1024
+MAX_OPENAPI_BYTES = 1024 * 1024
 PREPARED_NAME = re.compile(r"prepared-[a-f0-9]{16}\.tar\.gz")
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
+DJANGO_SIGNING_KEY = re.compile(r"autoyou-django-[a-f0-9]{64}")
 DOCKER_LABEL = "com.autoyou.app-builder"
 LOOPBACK = "127.0.0.1"
 RELAY_PORT = 8080
+GO_MODULE_PORT = 8889
+STARTUP_TIMEOUT = 45
+DESKTOP_STARTUP_TIMEOUT = 60
+PREFERRED_PORT_WAIT = 6
+LISTENER_STABILITY = 1
+WSL_ENGINE_GUIDANCE = "Enable Docker Desktop WSL integration for this distro or start a Docker Engine inside it."
 DOCKER_SOCKET_ENV = "AUTOYOU_APP_BUILDER_DOCKER_SOCKET"
 PREVIEW_NETWORK_ENV = "AUTOYOU_APP_BUILDER_PREVIEW_NETWORK"
 RUNNER_USER = "1000:1000"
-CONTAINER_LIMITS = ["--user", RUNNER_USER, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+NODE_TOOL_PREFIX = "/tmp/.local"
+NPM_REGISTRY = "https://registry.npmjs.org/"
+CONTAINER_LIMITS = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                     "--read-only", "--init", "--log-opt", "max-size=1m", "--log-opt", "max-file=1"]
+POSTGRES_HEALTH = 'pg_isready -q -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+POSTGRES_SETUP = r'''
+psql --no-psqlrc --quiet --host /var/run/postgresql --username "$POSTGRES_USER" --dbname postgres \
+    --set ON_ERROR_STOP=1 --set app_user="$AUTOYOU_POSTGRES_USER" --set app_db="$AUTOYOU_POSTGRES_DATABASE" \
+    --set app_password="$AUTOYOU_POSTGRES_PASSWORD" <<'SQL'
+SELECT format('CREATE ROLE %I', :'app_user')
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'app_user') \gexec
+SELECT format('ALTER ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L',
+              :'app_user', :'app_password') \gexec
+SELECT format('CREATE DATABASE %I OWNER %I', :'app_db', :'app_user')
+WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'app_db') \gexec
+ALTER DATABASE :"app_db" OWNER TO :"app_user";
+SQL
+'''
+REDIS_HEALTH = 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --raw ping | grep -qx PONG'
+RUN_REDIS = '''
+exec redis-server --requirepass "$REDIS_PASSWORD" --dir /data --appendonly yes \
+    --maxmemory 64mb --maxmemory-policy noeviction
+'''
+INIT_DATA_VOLUME = '''
+case $(stat -c '%u:%g' /data) in
+    0:0) chmod 0700 /data && chown "$1" /data ;;
+    "$1") ;;
+    *) exit 1 ;;
+esac
+'''
+LINK_DATA_DIRS = '''
+[ "${AUTOYOU_APP_DATA_DIR:-}" = /data ] || exit 0
+[ ! -f /tmp/autoyou-data-linked ] || exit 0
+umask 077
+for name do
+    [ ! -L "$name" ] || continue
+    [ ! -e "$name" ] || [ -d "$name" ] || continue
+    target=/data/$name
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        if [ -d "$name" ]; then
+            seed=$(mktemp -d /data/.autoyou-seed.XXXXXXXX)
+            trap 'rm -rf -- "$seed"' EXIT
+            cp -a -- "$name/." "$seed/"
+            mv -T -- "$seed" "$target"
+            trap - EXIT
+        else
+            mkdir -- "$target"
+        fi
+    fi
+    [ -d "$target" ] && [ ! -L "$target" ] || exit 1
+    if [ -d "$name" ]; then rm -rf -- "$name"; fi
+    ln -sT -- "$target" "$name"
+done
+touch /tmp/autoyou-data-linked
+'''
 SERVE = '''
 umask 077
 printf '%s' "$$" > /tmp/autoyou-serve.pid
 "$@" > /tmp/autoyou-serve.log 2>&1
 printf '%s' "$?" > /tmp/autoyou-serve.exit
 '''
+START_COMMAND_EXITED = "The start command exited."
 STOP = '''
 if test -f /tmp/autoyou-serve.pid; then
     pid=$(cat /tmp/autoyou-serve.pid)
@@ -66,10 +130,51 @@ if test -f /tmp/autoyou-serve.pid; then
 fi
 rm -f /tmp/autoyou-serve.pid /tmp/autoyou-serve.exit
 '''
+LISTENING_ADDRESSES = '''
+if [ -f /tmp/autoyou-serve.exit ]; then
+    printf 'exited\n'
+elif [ -r /proc/net/tcp ]; then
+    set -- /proc/net/tcp
+    if [ -r /proc/net/tcp6 ]; then set -- "$@" /proc/net/tcp6; fi
+    awk 'FNR > 1 && $4 == "0A" {print $2}' "$@"
+else
+    printf 'unavailable\n'
+fi
+'''
 ARCHIVE = '''
 set -- work
 if test -d /tmp/.local; then set -- "$@" tmp/.local; fi
 exec tar -czf - -C / -- "$@"
+'''
+WAIT_FOR_PACKAGE_RELAY = r'''
+import socket
+import sys
+import time
+
+deadline = time.monotonic() + 8
+for port in sys.argv[1:]:
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
+                break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        raise SystemExit("Package relay did not start")
+'''
+CLEAR_BUILD_CACHE = '''
+find -P "$1" -type d -exec chmod u+w {} +
+find -P "$1" -mindepth 1 -delete
+'''
+CHECK_NODE_PACKAGE = '''
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const [path, algorithm, expected] = process.argv.slice(1);
+const actual = crypto.createHash(algorithm).update(fs.readFileSync(path)).digest('hex');
+if (actual !== expected) {
+    console.error("The package manager download did not match the project's checksum.");
+    process.exitCode = 1;
+}
 '''
 PYTHON_STATIC = r'''
 import http.server
@@ -127,6 +232,29 @@ class AppEndpoint:
     path: str = "/"
     view: str = "web"
     host: str = LOOPBACK
+    openapi_path: str = ""
+
+
+def _project_listeners(output: str, project_ip: str) -> dict[int, str]:
+    # Linux reports these addresses in little-endian 32-bit words. Ignore
+    # bridge infrastructure such as Docker's DNS socket on 127.0.0.11.
+    app_ipv4 = ipaddress.IPv4Address(project_ip).packed[::-1].hex().upper()
+    destinations = {
+        "00000000": "", app_ipv4: "",
+        "00000000000000000000000000000000": "",
+        f"0000000000000000FFFF0000{app_ipv4}": "",
+        "0100007F": LOOPBACK, "00000000000000000000000001000000": "::1",
+    }
+    listeners = {}
+    for line in output.splitlines():
+        address, _, value = line.partition(":")
+        if address not in destinations or not re.fullmatch(r"[A-Fa-f0-9]{4}", value):
+            continue
+        port = int(value, 16)
+        destination = destinations[address]
+        if port >= 1024 and (port not in listeners or not destination):
+            listeners[port] = destination
+    return listeners
 
 
 def relay_name(job_id: str) -> str:
@@ -137,6 +265,10 @@ def docker_executable() -> str | None:
     # Native GUI launchers can start with the system PATH rather than the
     # PATH from a terminal. Windows also ships an extensionless Docker shim.
     resolved = shutil.which("docker.exe" if sys.platform == "win32" else "docker")
+    if resolved and sys.platform == "linux" and os.getenv("WSL_DISTRO_NAME"):
+        windows_cli = shutil.which("docker.exe")
+        if windows_cli and resolved == os.path.splitext(windows_cli)[0]:
+            return shutil.which("docker", path=os.defpath)
     if resolved:
         return resolved
     if sys.platform == "win32":
@@ -151,11 +283,22 @@ def docker_executable() -> str | None:
     return None
 
 
-def run_command(argv: list[str], *, timeout: float, stdin=None, archive: BinaryIO | None = None) -> tuple[int, str]:
+def run_command(argv: list[str], *, timeout: float, stdin=None, archive: BinaryIO | None = None,
+                env: dict[str, str] | None = None) -> tuple[int, str]:
     """Capture a bounded diagnostic tail without handing subprocesses a shell."""
     environment = scrubbed_subprocess_env()
     if argv[1:2] == ["--host"]:
         environment.pop("DOCKER_CONTEXT", None)
+    if env:
+        environment.update(env)
+        if sys.platform == "linux" and os.getenv("WSL_DISTRO_NAME") and argv[0].lower().endswith(".exe"):
+            # WSL only forwards explicitly shared variables to the Windows CLI.
+            def inherited(flag: str) -> bool:
+                name = flag.split("/", 1)[0]
+                return name in environment and name not in env
+
+            shared = [flag for flag in environment.get("WSLENV", "").split(":") if inherited(flag)]
+            environment["WSLENV"] = ":".join([*shared, *(f"{name}/w" for name in env)])
     try:
         child = subprocess.Popen(argv, stdin=stdin or subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.DEVNULL if archive else subprocess.STDOUT,
@@ -204,36 +347,58 @@ def run_command(argv: list[str], *, timeout: float, stdin=None, archive: BinaryI
 
 
 class DockerRunner:
-    def __init__(self, job_id: str):
+    def __init__(self, job_id: str, *, start_engine: bool = False):
         if not re.fullmatch(r"[0-9a-f]{24}", job_id):
             raise ValueError("Invalid App Builder ID")
         self.name = f"autoyou-app-{job_id}"
         self.relay = relay_name(job_id)
+        self.loopback_bridge = f"{self.name}-loopback"
         self.network = f"{self.name}-net"
+        self.data_volume = f"{self.name}-data"
         self.preview_network = os.getenv(PREVIEW_NETWORK_ENV, "").strip()
         dedicated_socket = os.getenv(DOCKER_SOCKET_ENV, "").strip()
         if self.preview_network or dedicated_socket:
             if not dedicated_socket or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", self.preview_network):
                 raise RuntimeUnavailable("Configure both the App Builder Docker socket and its private preview network.")
             self._check_socket(dedicated_socket)
+        configured_host = os.getenv("DOCKER_HOST")
+        configured_context = os.getenv("DOCKER_CONTEXT")
+        wsl = sys.platform == "linux" and bool(os.getenv("WSL_DISTRO_NAME"))
+        allow_windows_cli = wsl and not (dedicated_socket or configured_host or configured_context)
         docker = docker_executable()
+        self.wsl_windows_cli = False
+        if not docker and allow_windows_cli:
+            docker = shutil.which("docker.exe")
+            self.wsl_windows_cli = bool(docker)
         if not docker:
+            if wsl:
+                raise RuntimeUnavailable(WSL_ENGINE_GUIDANCE)
             raise RuntimeUnavailable("App Builder requires a local Docker engine with Linux containers.")
         self.cli = [docker]
-        configured_host = os.getenv("DOCKER_HOST")
+        transport = configured_host or ""
         if dedicated_socket:
             self.cli.extend(["--host", f"unix://{dedicated_socket}"])
-        elif configured_host and not os.getenv("DOCKER_CONTEXT"):
+        elif configured_host and not configured_context:
             self._require_local_transport(configured_host)
             self.cli.extend(["--host", configured_host])
         else:
-            context = self._engine_command(["context", "show"])
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+", context):
-                raise RuntimeUnavailable("App Builder could not resolve the local Docker context.")
-            transport = self._engine_command(["context", "inspect", context, "--format", "{{.Endpoints.docker.Host}}"])
-            self._require_local_transport(transport)
+            context, transport = self._current_context()
+            if (allow_windows_cli and not self.wsl_windows_cli and context == "default"
+                    and transport == "unix:///var/run/docker.sock" and not Path("/var/run/docker.sock").is_socket()):
+                windows_cli = shutil.which("docker.exe")
+                if windows_cli:
+                    self.cli = [windows_cli]
+                    self.wsl_windows_cli = True
+                    context, transport = self._current_context()
             self.cli.extend(["--context", context])
-        details = self._engine_command(["version", "--format", "{{.Server.Os}} {{.Server.Version}}"])
+        version = ["version", "--format", "{{.Server.Os}} {{.Server.Version}}"]
+        try:
+            details = self._engine_command(version)
+        except BuildError:
+            launcher = self._desktop_launcher(transport) if start_engine and not dedicated_socket else None
+            if not launcher:
+                raise
+            details = self._wait_for_desktop(launcher, version)
         match = re.fullmatch(r"linux (\d+)\..+", details)
         if not match or int(match[1]) < 28:
             raise RuntimeUnavailable("App Builder requires Docker Engine 28 or newer in Linux container mode.")
@@ -260,35 +425,103 @@ class DockerRunner:
         if not (transport.startswith("unix:///") or transport.startswith("npipe:////./pipe/")):
             raise RuntimeUnavailable("App Builder requires a local Docker Unix socket or Windows named pipe.")
 
-    def _engine_command(self, args: list[str]) -> str:
-        code, output = run_command(self.cli + args, timeout=15)
+    def _current_context(self) -> tuple[str, str]:
+        context = self._engine_command(["context", "show"])
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", context):
+            raise RuntimeUnavailable("App Builder could not resolve the local Docker context.")
+        transport = self._engine_command(["context", "inspect", context, "--format", "{{.Endpoints.docker.Host}}"])
+        self._require_local_transport(transport)
+        return context, transport
+
+    def _desktop_launcher(self, transport: str) -> str | None:
+        if sys.platform == "win32" or self.wsl_windows_cli:
+            if transport.lower() == "npipe:////./pipe/dockerdesktoplinuxengine":
+                return self.cli[0]
+            return None
+        if not transport.startswith("unix:///"):
+            return None
+        with suppress(OSError, RuntimeError):
+            socket_path = Path(transport.removeprefix("unix://")).resolve()
+            if sys.platform == "linux" and os.getenv("WSL_DISTRO_NAME"):
+                if socket_path.is_relative_to("/mnt/wsl/docker-desktop"):
+                    return shutil.which("docker.exe")
+            desktop_socket = ".docker/run/docker.sock" if sys.platform == "darwin" else ".docker/desktop/docker.sock"
+            if socket_path == (Path.home() / desktop_socket).resolve():
+                return self.cli[0]
+        return None
+
+    def _wait_for_desktop(self, launcher: str, version: list[str]) -> str:
+        state = None
+        with suppress(BuildError, ValueError):
+            code, output = run_command([launcher, "desktop", "status", "--format", "json"], timeout=5)
+            status = json.loads(output) if not code else None
+            if isinstance(status, dict):
+                state = status.get("Status")
+        if state not in ("starting", "running"):
+            try:
+                code, _ = run_command([launcher, "desktop", "start", "--detach"], timeout=10)
+            except BuildError:
+                code = 1
+            if code:
+                raise RuntimeUnavailable("Docker Desktop could not start. Open Docker Desktop and retry the build.")
+
+        deadline = time.monotonic() + DESKTOP_STARTUP_TIMEOUT
+        while (remaining := deadline - time.monotonic()) > 0:
+            with suppress(BuildError):
+                return self._engine_command(version, timeout=min(5, remaining))
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        raise RuntimeUnavailable("Docker Desktop's Linux engine did not become ready. Check Docker Desktop and retry the build.")
+
+    def _engine_command(self, args: list[str], *, timeout: float = 15) -> str:
+        code, output = run_command(self.cli + args, timeout=timeout)
         if code:
+            if os.getenv("WSL_DISTRO_NAME") or "wsl integration" in output.lower():
+                raise RuntimeUnavailable(WSL_ENGINE_GUIDANCE)
             raise RuntimeUnavailable("Docker is unavailable. Start the local Linux Docker engine and try again.")
         return output
 
-    def docker(self, *args: str, timeout: float = 30, stdin=None, archive: BinaryIO | None = None) -> str:
-        code, output = run_command(self.cli + list(args), timeout=timeout, stdin=stdin, archive=archive)
+    def docker(self, *args: str, timeout: float = 30, stdin=None, archive: BinaryIO | None = None,
+               env: dict[str, str] | None = None) -> str:
+        options = {"env": env} if env else {}
+        code, output = run_command(self.cli + list(args), timeout=timeout, stdin=stdin, archive=archive, **options)
         if code:
             raise BuildError(output[-2000:] or f"Docker {args[0]} exited with code {code}.")
         return output
 
+    def _inspect(self, kind: str, name: str, template: str) -> str | None:
+        code, output = run_command(self.cli + [kind, "inspect", "--format", template, name], timeout=12)
+        if code and ("no such" in output.lower() or "not found" in output.lower()):
+            return None
+        if code:
+            raise BuildError("Could not inspect App Builder's Docker resources.")
+        return output
+
     def _remove(self, kind: str, name: str) -> None:
-        code, output = run_command(self.cli + [kind, "inspect", "--format", "{{json .Labels}}" if kind == "network"
-                                               else "{{json .Config.Labels}}", name], timeout=12)
-        if code and ("No such" in output or "not found" in output):
+        template = {"container": "{{json .Config.Labels}}", "network": "{{json .Labels}}", "volume": "{{json .}}"}[kind]
+        output = self._inspect(kind, name, template)
+        if output is None:
             return
         try:
-            labels = json.loads(output) or {}
+            metadata = json.loads(output)
         except ValueError:
-            labels = {}
-        if code or labels.get(DOCKER_LABEL) != self.name:
+            metadata = None
+        owned = (self._owns_data_volume(metadata, name) if kind == "volume"
+                 else isinstance(metadata, dict) and metadata.get(DOCKER_LABEL) == self.name)
+        if not owned:
             raise BuildError("Could not confirm ownership of App Builder's Docker resources.")
         self.docker(kind, "rm", *(["-f"] if kind == "container" else []), name)
 
-    def clean(self) -> None:
+    def clean(self, *, remove_data: bool = False) -> None:
         self._remove("container", self.relay)
+        self._remove("container", self.loopback_bridge)
         self._remove("container", self.name)
+        for kind in SERVICE_VERSIONS:
+            self._remove("container", f"{self.name}-{kind}")
         self._remove("network", self.network)
+        if remove_data:
+            self._remove("volume", self.data_volume)
+            for kind in SERVICE_VERSIONS:
+                self._remove("volume", f"{self.name}-{kind}-data")
 
     def _workload_running(self) -> bool:
         template = f'{{{{index .Config.Labels "{DOCKER_LABEL}"}}}} {{{{.State.Running}}}}'
@@ -299,8 +532,10 @@ class DockerRunner:
             raise BuildError("Could not verify the app's Docker workload.")
         return output.endswith(" true")
 
-    def running(self, port: int | None) -> bool:
+    def running(self, port: int | None, *, service_kinds: tuple[str, ...] = ()) -> bool:
         if not self._workload_running():
+            return False
+        if any(self._service_state(kind) != "healthy" for kind in service_kinds):
             return False
         if port is None:
             return True
@@ -315,10 +550,11 @@ class DockerRunner:
         except (KeyError, TypeError, ValueError) as exc:
             raise BuildError("A Docker container is disconnected from its App Builder network.") from exc
 
-    def _relay(self, plan: BuildPlan, *, building: bool, tls: tuple[str, str] | None = None, image: str = IMAGES["python"]) -> None:
+    def _relay(self, plan: BuildPlan, *, building: bool, tls: tuple[str, str] | None = None,
+               image: str = IMAGES["python"], project_port: int | None = None) -> None:
         network = "bridge"
         if building:
-            options = ["--env", "BUILD_PROXY=1"]
+            options = ["--env", "BUILD_PROXY=1", "--env", f"BUILD_STACK={plan.stack}"]
         else:
             certificate, private_key = tls
             options = ["--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=1m,uid=1000,mode=0700",
@@ -329,34 +565,64 @@ class DockerRunner:
                 options.extend(["--publish", f"{LOOPBACK}::{RELAY_PORT}"])
         self.docker("run", "-d", "--name", self.relay, "--label", f"{DOCKER_LABEL}={self.name}", "--network", network,
                     "--pull", "never",
-                    *CONTAINER_LIMITS, "--memory", "128m", "--pids-limit", "48", "--cpus", "0.5", *options,
-                    "--env", f"PROJECT_IP={self._network_ip(self.name)}", "--env", f"PROJECT_PORT={plan.port}",
+                    *CONTAINER_LIMITS, "--user", RUNNER_USER, "--memory", "128m", "--pids-limit", "48", "--cpus", "0.5", *options,
+                    "--env", f"PROJECT_IP={self._network_ip(self.name)}", "--env", f"PROJECT_PORT={project_port or plan.port}",
                     image, "python", "-B", "-c", BROKER)
         self.docker("network", "connect", self.network, self.relay)
+        if building:
+            ports = ["8888", str(GO_MODULE_PORT)] if plan.stack == "go" else ["8888"]
+            try:
+                self.docker("exec", self.relay, "python", "-B", "-c", WAIT_FOR_PACKAGE_RELAY, *ports, timeout=12)
+            except BuildError as exc:
+                raise RuntimeUnavailable("App Builder could not start its package registry relay.") from exc
+
+    def _bridge_loopback(self, port: int, address: str, image: str) -> int:
+        # Share only the app network namespace. Keep the authenticated TLS
+        # relay in its own container and leave the app's ports unpublished.
+        self.docker("run", "-d", "--name", self.loopback_bridge, "--label", f"{DOCKER_LABEL}={self.name}",
+                    "--network", f"container:{self.name}", "--pull", "never", *CONTAINER_LIMITS, "--user", RUNNER_USER,
+                    "--memory", "64m", "--pids-limit", "32", "--cpus", "0.5",
+                    "--env", "APP_LOOPBACK_BRIDGE=1", "--env", f"APP_BRIDGE_IP={self._network_ip(self.name)}",
+                    "--env", f"PROJECT_IP={address}", "--env", f"PROJECT_PORT={port}",
+                    image, "python", "-B", "-c", BROKER)
+        end = time.monotonic() + 6
+        while time.monotonic() < end:
+            output = self.docker("logs", "--tail", "1", self.loopback_bridge, timeout=5)
+            if re.fullmatch(r"\d{4,5}", output) and 1024 <= int(output) <= 65535:
+                return int(output)
+            time.sleep(0.2)
+        raise RuntimeUnavailable("App Builder could not start the private relay for the app's localhost listener.")
 
     def _preview_port(self, certificate: Path) -> int:
-        if not self.preview_network:
+        if self.preview_network:
+            host, port = self.relay, RELAY_PORT
+        else:
             port_text = self.docker("port", self.relay, f"{RELAY_PORT}/tcp")
             match = re.fullmatch(r"127\.0\.0\.1:(\d+)", port_text)
             if not match:
                 raise BuildError("Docker did not provide a loopback-only app port.")
-            return int(match[1])
+            host, port = LOOPBACK, int(match[1])
+            if not self.wsl_windows_cli:
+                return port
         # Verify the server can reach this relay independently of the app's
         # health. A disconnected deployment must not consume a model repair.
         context = ssl.create_default_context(cafile=str(certificate))
         end = time.monotonic() + 8
         while time.monotonic() < end:
             try:
-                with socket.create_connection((self.relay, RELAY_PORT), timeout=2) as connection:
-                    with context.wrap_socket(connection, server_hostname=self.relay):
-                        return RELAY_PORT
+                with socket.create_connection((host, port), timeout=2) as connection:
+                    with context.wrap_socket(connection, server_hostname=host):
+                        return port
             except OSError:
                 time.sleep(0.25)
+        if self.wsl_windows_cli:
+            raise RuntimeUnavailable("This WSL distro could not reach the Docker Desktop app relay over loopback. " + WSL_ENGINE_GUIDANCE)
         raise RuntimeUnavailable("The AutoYou server could not reach the app relay on its private Docker network.")
 
-    def _exec(self, plan: BuildPlan, argv: list[str], *options: str, **kwargs) -> str:
-        workdir = "/work" if plan.workdir == "." else f"/work/{plan.workdir}"
-        return self.docker("exec", "--workdir", workdir, *options, self.name, *argv, **kwargs)
+    def _exec(self, plan: BuildPlan, argv: list[str], *options: str, workdir: str = "", **kwargs) -> str:
+        relative = workdir or plan.workdir
+        directory = "/work" if relative == "." else f"/work/{relative}"
+        return self.docker("exec", "--workdir", directory, *options, self.name, *argv, **kwargs)
 
     def _ensure_images(self, *images: str) -> None:
         # The trusted relay also uses the Python base. Docker resolves and pulls
@@ -369,25 +635,225 @@ class DockerRunner:
                 except BuildError as exc:
                     raise RuntimeUnavailable(f"Docker could not fetch {image}. Check access to the container registry.") from exc
 
-    def _create_workload(self, plan: BuildPlan, image: str) -> None:
+    def _owns_data_volume(self, volume: object, name: str) -> bool:
+        return (isinstance(volume, dict) and volume.get("Name") == name
+                and volume.get("Driver") == "local" and volume.get("Scope") == "local" and not volume.get("Options")
+                and isinstance(volume.get("Labels"), dict) and volume["Labels"].get(DOCKER_LABEL) == self.name)
+
+    def _local_data_mount(self, image: str, name: str, directory: str, owner: str) -> list[str]:
+        try:
+            self.docker("volume", "create", "--driver", "local", "--label", f"{DOCKER_LABEL}={self.name}", name)
+            volume = json.loads(self.docker("volume", "inspect", "--format", "{{json .}}", name))
+        except ValueError as exc:
+            raise RuntimeUnavailable("Docker could not create the app's local data volume.") from exc
+        if not self._owns_data_volume(volume, name):
+            raise RuntimeUnavailable("Could not confirm ownership of the app's local data volume.")
+        try:
+            # A new Docker volume is root-owned. Initialize its top-level directory
+            # in a trusted container with no network and no project files mounted.
+            self.docker("run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--user", "0:0",
+                        "--cap-drop", "ALL", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges",
+                        "--memory", "32m", "--pids-limit", "16",
+                        "--mount", f"type=volume,source={name},target=/data,volume-nocopy",
+                        "--entrypoint", "/bin/sh", image, "-eu", "-c", INIT_DATA_VOLUME, "app-data-owner", owner)
+        except BuildError as exc:
+            raise RuntimeUnavailable("Docker could not initialize the app's private data directory.") from exc
+        return ["--mount", f"type=volume,source={name},target={directory},volume-nocopy"]
+
+    def _data_mount_options(self, image: str) -> list[str]:
+        mount = self._local_data_mount(image, self.data_volume, "/data", RUNNER_USER)
+        return [*mount, "--env", "AUTOYOU_APP_DATA_DIR=/data", "--env", "DATA_DIR=/data"]
+
+    def _service_state(self, kind: str) -> str | None:
+        template = (f'{{{{index .Config.Labels "{DOCKER_LABEL}"}}}} {{{{.State.Running}}}} '
+                    "{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}")
+        result = self._inspect("container", f"{self.name}-{kind}", template)
+        if result is None:
+            return None
+        values = result.split()
+        if (len(values) != 3 or values[0] != self.name or values[1] not in {"true", "false"}
+                or values[2] not in {"healthy", "starting", "unhealthy"}):
+            raise RuntimeUnavailable("Could not confirm ownership and health of the app's database service.")
+        return values[2] if values[1] == "true" else "stopped"
+
+    def _create_service(self, service: CompanionService, volume: str, password: str) -> None:
+        self._ensure_images(service.image)
+        mount = self._local_data_mount(service.image, volume, service.data_path, service.owner)
+        env = service.service_environment(password)
+        if service.kind == "postgres":
+            health, memory = POSTGRES_HEALTH, "256m"
+            options = ["--tmpfs", "/var/run/postgresql:rw,nosuid,nodev,noexec,size=4m,uid=999,gid=999,mode=0770"]
+            command = ["postgres", "-c", "listen_addresses=*", "-c", "max_connections=32", "-c", "shared_buffers=32MB"]
+        else:
+            health, memory, options = REDIS_HEALTH, "192m", []
+            command = ["/bin/sh", "-eu", "-c", RUN_REDIS]
+        aliases = ["--network-alias", service.kind]
+        if service.name != service.kind:
+            aliases.extend(["--network-alias", service.name])
+        self.docker("run", "-d", "--name", f"{self.name}-{service.kind}", "--label", f"{DOCKER_LABEL}={self.name}",
+                    "--network", self.network, *aliases, "--pull", "never", *CONTAINER_LIMITS, "--user", service.owner,
+                    "--memory", memory, "--memory-swap", memory, "--pids-limit", "96", "--cpus", "1",
+                    "--tmpfs", f"/tmp:rw,nosuid,nodev,size=16m,uid=999,gid={service.owner.split(':')[1]},mode=0700",
+                    "--health-cmd", health, "--health-interval", "2s", "--health-timeout", "2s", "--health-retries", "30",
+                    *mount, *options, *_docker_env_options(env), service.image, *command, env=env)
+
+    def _ensure_services(self, plan: BuildPlan, workspace: Path) -> dict[str, str]:
+        app_env = {}
+        for service in plan.services or ():
+            name = f"{self.name}-{service.kind}"
+            volume = f"{name}-data"
+            try:
+                existing_data = self._inspect("volume", volume, "{{.Name}}") is not None
+                password = service_password(service, workspace, existing_data=existing_data)
+                state = self._service_state(service.kind)
+                if state is None:
+                    self._create_service(service, volume, password)
+                elif state == "stopped":
+                    self.docker("start", name)
+                elif state == "unhealthy":
+                    self.docker("restart", "--time", "5", name)
+                deadline = time.monotonic() + 65
+                while time.monotonic() < deadline:
+                    state = self._service_state(service.kind)
+                    if state == "healthy":
+                        break
+                    if state in {None, "stopped", "unhealthy"}:
+                        raise BuildError(f"The managed {service.kind} service could not start.")
+                    time.sleep(0.5)
+                else:
+                    raise BuildError(f"The managed {service.kind} service did not become ready.")
+                if service.kind == "postgres":
+                    # Only trusted Docker exec can reach this container's local admin socket.
+                    self.docker("exec", name, "/bin/sh", "-eu", "-c", POSTGRES_SETUP, timeout=25)
+            except RuntimeUnavailable:
+                raise
+            except BuildError as exc:
+                raise RuntimeUnavailable(str(exc)) from exc
+            app_env.update(service.app_environment(password))
+        return app_env
+
+    def _create_workload(self, plan: BuildPlan, image: str, workspace: Path) -> None:
         self.clean()
+        data_options = self._data_mount_options(image) if plan.mode != "static" else []
         self.docker("network", "create", "--internal", "--driver", "bridge",
                     "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated",
                     "--label", f"{DOCKER_LABEL}={self.name}", self.network)
+        app_env = self._ensure_services(plan, workspace)
+        app_env.update(self._framework_environment(plan, workspace))
+        paths = ["/tmp/.local/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        runtime_options = []
+        if plan.stack == "go":
+            paths.insert(1, "/usr/local/go/bin")
+            runtime_options = ["--env", f"GOPATH={BUILD_CACHE_DIR}/go", "--env", f"GOCACHE={BUILD_CACHE_DIR}/go-build",
+                               "--env", f"GOTMPDIR={BUILD_CACHE_DIR}", "--env", "GOTOOLCHAIN=local", "--env", "GOTELEMETRY=off"]
+        elif plan.stack == "rust":
+            paths.insert(1, "/usr/local/cargo/bin")
+            runtime_options = ["--env", f"CARGO_HOME={BUILD_CACHE_DIR}/cargo", "--env", f"CARGO_TARGET_DIR={BUILD_CACHE_DIR}/target",
+                               "--env", f"RUSTUP_TOOLCHAIN={plan.rust_toolchain}", "--env", "CARGO_PROFILE_DEV_DEBUG=0",
+                               "--env", "CARGO_INCREMENTAL=0", "--env", "ROCKET_ADDRESS=0.0.0.0", "--env", f"ROCKET_PORT={plan.port}"]
+        elif plan.stack == "dotnet":
+            runtime_options = ["--env", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "--env", "DOTNET_NOLOGO=1",
+                               "--env", "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=true",
+                               "--env", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false",
+                               "--env", f"NUGET_PACKAGES={BUILD_CACHE_DIR}/nuget",
+                               "--env", f"NUGET_HTTP_CACHE_PATH={BUILD_CACHE_DIR}/nuget-http",
+                               "--env", f"ASPNETCORE_URLS=http://0.0.0.0:{plan.port}"]
+        if plan.node_manager == "pnpm":
+            runtime_options = [
+                "--env", f"PNPM_CONFIG_STORE_DIR={BUILD_CACHE_DIR}/pnpm",
+                "--env", f"npm_config_store_dir={BUILD_CACHE_DIR}/pnpm",
+                "--env", "PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE=false",
+                "--env", "npm_config_enable_global_virtual_store=false",
+            ]
+        elif plan.node_manager == "yarn":
+            runtime_options = ["--env", f"YARN_NPM_REGISTRY_SERVER={NPM_REGISTRY}",
+                               "--env", "YARN_ENABLE_GLOBAL_CACHE=false"]
+            if plan.package_manager.startswith("yarn@1."):
+                runtime_options.extend(["--env", f"YARN_CACHE_FOLDER={BUILD_CACHE_DIR}/yarn"])
+        if runtime_options:
+            runtime_options.extend(["--tmpfs", f"{BUILD_CACHE_DIR}:rw,exec,nosuid,nodev,size=1024m,uid=1000,gid=1000,mode=0700"])
         self.docker("run", "-d", "--name", self.name, "--label", f"{DOCKER_LABEL}={self.name}", "--network", self.network,
                     "--pull", "never",
-                    *CONTAINER_LIMITS, "--memory", "2g", "--memory-swap", "2g", "--pids-limit", "160", "--cpus", "2",
+                    *CONTAINER_LIMITS, "--user", RUNNER_USER, "--memory", "2g", "--memory-swap", "2g", "--pids-limit", "160", "--cpus", "2",
                     "--tmpfs", "/work:rw,exec,nosuid,nodev,size=1400m,uid=1000,gid=1000,mode=0700",
                     "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m,uid=1000,gid=1000,mode=0700",
-                    "--env", "HOME=/tmp", "--env", "PATH=/tmp/.local/bin:/usr/local/bin:/usr/bin:/bin",
+                    "--env", "HOME=/tmp", "--env", "PATH=" + ":".join(paths),
                     "--env", "PIP_DISABLE_PIP_VERSION_CHECK=1", "--env", "PYTHONUNBUFFERED=1",
                     "--env", f"PORT={plan.port}", "--env", "HOST=0.0.0.0", "--env", "BROWSER=none",
-                    image, "sleep", "infinity")
+                    *runtime_options, *data_options, *_docker_env_options(app_env), image, "sleep", "infinity", env=app_env)
+
+    def _framework_environment(self, plan: BuildPlan, workspace: Path) -> dict[str, str]:
+        if not plan.framework:
+            return {}
+        path = workspace / "django-signing-key.json"
+        try:
+            key = load_secure_json(path)
+            if key is None and not path.exists():
+                key = "autoyou-django-" + secrets.token_hex(32)
+                save_secure_json(path, key)
+        except (OSError, SecureStorageError) as exc:
+            raise RuntimeUnavailable("App Builder could not open the app's Django signing key.") from exc
+        if not isinstance(key, str) or not DJANGO_SIGNING_KEY.fullmatch(key):
+            raise RuntimeUnavailable("App Builder needs the original Django signing key to reopen the app.")
+        environment = {"SECRET_KEY": key}
+        if plan.framework == "django-render":
+            environment.update(RENDER="1", RENDER_EXTERNAL_HOSTNAME=self.relay if self.preview_network else LOOPBACK)
+        return environment
+
+    def _link_data_dirs(self, plan: BuildPlan) -> None:
+        data_dirs = DEFAULT_DATA_DIRS if plan.data_dirs is None else plan.data_dirs
+        if plan.mode != "static" and data_dirs:
+            self._exec(plan, ["/bin/sh", "-eu", "-c", LINK_DATA_DIRS, "link-app-data", *data_dirs], timeout=45)
+
+    def _setup_data_available(self, plan: BuildPlan) -> bool:
+        if not plan.setup:
+            return True
+        volumes = [f"{self.name}-{service.kind}-data" for service in plan.services or ()]
+        if plan.mode != "static":
+            volumes.append(self.data_volume)
+        # The prepared archive can contain links and outputs from setup. A
+        # replacement data volume needs a fresh setup from the saved project.
+        return all(self._inspect("volume", volume, "{{.Name}}") is not None for volume in volumes)
+
+    def _install_node_manager(self, plan: BuildPlan, options: list[str]) -> None:
+        manager, _, descriptor = plan.package_manager.partition("@")
+        version, _, integrity = descriptor.partition("+")
+        modern_yarn = manager == "yarn" and not version.startswith("1.")
+        package = "@yarnpkg/cli-dist" if modern_yarn else manager
+        install_source = f"{package}@{version}"
+        algorithm, _, expected = integrity.partition(".")
+
+        def bootstrap(*command: str) -> str:
+            return self.docker("exec", "--workdir", "/tmp", *options, self.name, *command, timeout=180)
+
+        try:
+            # Bootstrap through the image's npm in a fresh directory, with the
+            # official registry and executable package fixed by the plan type.
+            if integrity and not modern_yarn:
+                bootstrap("npm", "pack", "--ignore-scripts", "--pack-destination", "/tmp", install_source)
+                install_source = f"/tmp/{package}-{version}.tgz"
+                bootstrap("node", "-e", CHECK_NODE_PACKAGE, install_source, algorithm, expected)
+            bootstrap("npm", "install", "--global", "--prefix", NODE_TOOL_PREFIX, "--ignore-scripts",
+                      "--no-audit", "--no-fund", "--registry", NPM_REGISTRY, install_source)
+            if manager == "pnpm" and int(version.split(".", 1)[0]) >= 12:
+                # The official installer replaces the npm placeholders with
+                # the platform binary already installed as an npm dependency.
+                bootstrap("node", f"{NODE_TOOL_PREFIX}/lib/node_modules/pnpm/install.js")
+            if integrity and modern_yarn:
+                # Corepack records the standalone Yarn executable's digest.
+                executable = f"{NODE_TOOL_PREFIX}/lib/node_modules/@yarnpkg/cli-dist/bin/yarn.js"
+                bootstrap("node", "-e", CHECK_NODE_PACKAGE, executable, algorithm, expected)
+            if bootstrap(manager, "--version") != version:
+                raise BuildError("The installed package manager did not report the pinned version.")
+        except BuildError as exc:
+            raise RuntimeUnavailable(f"Could not prepare {manager} {version}. {exc}") from exc
 
     def prepare(self, source: Path, plan: BuildPlan, workspace: Path, update) -> None:
         update("preparing", "Preparing the isolated Linux runtime.")
         self._ensure_images(plan.image, IMAGES["python"])
-        self._create_workload(plan, plan.image)
+        if plan.services:
+            update("preparing", "Starting the app's private database services.")
+        self._create_workload(plan, plan.image, workspace)
         archive = workspace / "runner.tar"
         try:
             project_tar(source, archive)
@@ -396,17 +862,37 @@ class DockerRunner:
                             "--no-same-owner", timeout=90, stdin=stream)
         finally:
             archive.unlink(missing_ok=True)
-        if plan.install or plan.build:
+        if plan.package_manager or plan.install or plan.build:
             self._relay(plan, building=True)
-            proxy = f"http://{self._network_ip(self.relay)}:8888"
+            relay_ip = self._network_ip(self.relay)
+            proxy = f"http://{relay_ip}:8888"
             options = ["--env", f"HTTPS_PROXY={proxy}", "--env", f"https_proxy={proxy}",
                        "--env", "PIP_USER=1", "--env", "PIP_INDEX_URL=https://pypi.org/simple/",
-                       "--env", "npm_config_registry=https://registry.npmjs.org/"]
+                       "--env", f"npm_config_registry={NPM_REGISTRY}"]
+            if plan.stack == "go":
+                options.extend(["--env", f"GOPROXY=http://{relay_ip}:{GO_MODULE_PORT}"])
+            elif plan.node_manager == "yarn":
+                options.extend(["--env", f"YARN_HTTPS_PROXY={proxy}", "--env", f"TMPDIR={BUILD_CACHE_DIR}",
+                                "--env", "YARN_NETWORK_CONCURRENCY=8"])
+            if plan.package_manager:
+                update("installing", "Preparing the project's Node package manager.")
+                self._install_node_manager(plan, options)
             for stage, argv in (("installing", plan.install), ("building", plan.build)):
                 if argv:
                     update(stage, "Installing dependencies." if stage == "installing" else "Building the project.")
-                    self._exec(plan, argv, *options, timeout=360)
+                    if stage == "building" and plan.stack == "rust":
+                        argv = [*argv, "--profile", "dev"]
+                    self._exec(plan, argv, *options, workdir=plan.install_workdir if stage == "installing" else "", timeout=360)
             self._remove("container", self.relay)
+        if plan.stack == "rust":
+            self._exec(plan, ["install", "-m", "0700", "--", f"{BUILD_CACHE_DIR}/target/debug/{plan.build[3]}", NATIVE_APP])
+        if plan.stack in {"go", "rust", "dotnet"} or plan.node_manager in {"pnpm", "yarn"}:
+            self._exec(plan, ["/bin/sh", "-eu", "-c", CLEAR_BUILD_CACHE, "build-cache", BUILD_CACHE_DIR])
+        if plan.setup:
+            update("configuring", "Running the project's setup commands.")
+            self._link_data_dirs(plan)
+            for command in plan.setup:
+                self._exec(plan, command, timeout=360)
         self.docker("exec", self.name, "touch", "/tmp/autoyou-prepared")
 
     def cache_build(self, workspace: Path) -> dict[str, str] | None:
@@ -433,13 +919,14 @@ class DockerRunner:
                 and isinstance(relay_image, str) and IMAGE_ID.fullmatch(relay_image)):
             return None
         path = workspace / name
-        if not path.is_file() or path.is_symlink() or not 0 < path.stat().st_size <= MAX_PREPARED_BYTES:
+        if (not path.is_file() or path.is_symlink() or not 0 < path.stat().st_size <= MAX_PREPARED_BYTES
+                or not self._setup_data_available(plan)):
             return None
         for exact in dict.fromkeys((image, relay_image)):
             code, output = run_command(self.cli + ["image", "inspect", "--format", "{{.Id}}", exact], timeout=15)
             if code or output != exact:
                 return None
-        self._create_workload(plan, image)
+        self._create_workload(plan, image, workspace)
         with path.open("rb") as stream:
             self.docker("exec", "-i", self.name, "tar", "-xzf", "-", "-C", "/", "--no-same-owner", timeout=120, stdin=stream)
         self.docker("exec", self.name, "touch", "/tmp/autoyou-prepared")
@@ -447,17 +934,53 @@ class DockerRunner:
 
     def restart(self, plan: BuildPlan, workspace: Path) -> AppEndpoint | None:
         """Start the app in a surviving workload and retain its writable files."""
-        if not self._workload_running():
+        if not self._workload_running() or not self._setup_data_available(plan):
             return None
         prepared = self.docker("exec", self.name, "sh", "-c", "if test -f /tmp/autoyou-prepared; then echo ready; fi")
         if prepared != "ready":
             return None
+        self._ensure_services(plan, workspace)
         if plan.mode != "cli":
             self._remove("container", self.relay)
+            self._remove("container", self.loopback_bridge)
             self._exec(plan, ["/bin/sh", "-eu", "-c", STOP], timeout=12)
         return self.launch(plan, workspace)
 
+    def _wait_for_listener(self, plan: BuildPlan, deadline: float) -> tuple[int, str]:
+        project_ip = self._network_ip(self.name)
+        prefer_until = time.monotonic() + PREFERRED_PORT_WAIT
+        alternate = None
+        stable_since = 0.0
+        listeners = {}
+        while time.monotonic() < deadline:
+            output = self._exec(plan, ["sh", "-c", LISTENING_ADDRESSES], timeout=5)
+            if output == "exited":
+                raise self._serve_failure(plan, plan.port, START_COMMAND_EXITED)
+            if output == "unavailable":
+                return plan.port, ""
+            listeners = _project_listeners(output, project_ip)
+            if plan.port in listeners:
+                return plan.port, listeners[plan.port]
+            now = time.monotonic()
+            candidate = next(iter(listeners.items())) if plan.auto_port and len(listeners) == 1 else None
+            if candidate != alternate:
+                alternate, stable_since = candidate, now
+            if alternate and now >= prefer_until and now - stable_since >= LISTENER_STABILITY:
+                return alternate
+            time.sleep(0.5)
+        observed = ", ".join(str(port) for port in sorted(listeners)[:8])
+        hint = f"The project opened TCP ports {observed}." if observed else ""
+        raise self._serve_failure(plan, plan.port, hint)
+
+    def _serve_failure(self, plan: BuildPlan, port: int, hint: str = "") -> BuildError:
+        try:
+            detail = self._exec(plan, ["tail", "-c", "2000", "/tmp/autoyou-serve.log"])
+        except BuildError:
+            detail = ""
+        return BuildError(f"The project did not serve a healthy HTTP response on port {port}. {hint} {detail}".strip())
+
     def launch(self, plan: BuildPlan, workspace: Path, *, relay_image: str = IMAGES["python"]) -> AppEndpoint:
+        self._link_data_dirs(plan)
         if plan.mode == "cli":
             self.invoke(plan, ["--help"])
             return AppEndpoint(None, view="cli")
@@ -466,34 +989,49 @@ class DockerRunner:
             static = ["python", "-c", PYTHON_STATIC] if plan.stack == "python" else ["node", "-e", NODE_STATIC]
             command = ["sh", "-c", 'cd "$1" && shift && exec "$@"', "serve-static", plan.directory, *static]
         self._exec(plan, ["/usr/bin/setsid", "/bin/sh", "-c", SERVE, "serve-project", *command], "-d")
+        deadline = time.monotonic() + STARTUP_TIMEOUT
+        project_port, address = self._wait_for_listener(plan, deadline) if plan.mode == "web" else (plan.port, "")
+        relay_port = self._bridge_loopback(project_port, address, relay_image) if address else project_port
         host = self.relay if self.preview_network else LOOPBACK
         certificate_path = workspace / "relay.pem"
         certificate, private_key, fingerprint = _relay_certificate(certificate_path, host)
-        self._relay(plan, building=False, tls=(certificate, private_key), image=relay_image)
+        self._relay(plan, building=False, tls=(certificate, private_key), image=relay_image, project_port=relay_port)
         port = self._preview_port(certificate_path)
-        end = time.monotonic() + 45
+        end = max(deadline, time.monotonic() + 5)
         while time.monotonic() < end:
             health_type = probe_http(port, plan.health_path, certificate_path, host)
             root_type = health_type if plan.health_path == "/" else probe_http(port, "/", certificate_path, host)
-            if root_type and (health_type or plan.health_path == "/"):
-                return AppEndpoint(port, fingerprint, view="web" if root_type == "text/html" else "api", host=host)
-            schema_type = probe_http(port, "/openapi.json", certificate_path, host) if plan.mode == "web" and not root_type else None
-            if schema_type == "application/json" and (plan.health_path == "/" or health_type):
-                return AppEndpoint(port, fingerprint, path="/openapi.json", view="api", host=host)
+            healthy = bool(health_type) or plan.health_path == "/"
+            if root_type == "text/html" and healthy:
+                return AppEndpoint(port, fingerprint, host=host)
+            if plan.mode == "web" and healthy:
+                paths = ("/openapi.json", "/swagger.json")
+                if plan.stack == "dotnet":
+                    paths = (*paths, "/openapi/v1.json", "/swagger/v1/swagger.json")
+                if plan.openapi_path and plan.openapi_path not in paths:
+                    paths = (plan.openapi_path, *paths)
+                schema_path = _published_openapi(port, paths, certificate_path, host)
+                if schema_path:
+                    entry = "/" if root_type else plan.health_path if health_type else schema_path
+                    return AppEndpoint(port, fingerprint, path=entry, view="api", host=host, openapi_path=schema_path)
+            if root_type and healthy:
+                return AppEndpoint(port, fingerprint, view="api", host=host)
             if health_type and plan.health_path != "/":
                 return AppEndpoint(port, fingerprint, path=plan.health_path,
                                    view="web" if health_type == "text/html" else "api", host=host)
             if self._exec(plan, ["sh", "-c", "test ! -f /tmp/autoyou-serve.exit || cat /tmp/autoyou-serve.exit"], timeout=5):
-                break
+                raise self._serve_failure(plan, project_port, START_COMMAND_EXITED)
             time.sleep(0.7)
-        try:
-            detail = self._exec(plan, ["tail", "-c", "2000", "/tmp/autoyou-serve.log"])
-        except BuildError:
-            detail = ""
-        raise BuildError(f"The project did not serve a healthy HTTP response on port {plan.port}. {detail}".strip())
+        raise self._serve_failure(plan, project_port)
 
     def invoke(self, plan: BuildPlan, arguments: list[str]) -> str:
         return self._exec(plan, [*plan.run, *arguments], timeout=30)
+
+
+def _docker_env_options(values: dict[str, str]) -> list[str]:
+    # Docker reads the value from its process environment. Credentials stay
+    # out of the command line and out of unrelated Docker subprocesses.
+    return [part for name in values for part in ("--env", name)]
 
 
 def _relay_certificate(path: Path, host: str = LOOPBACK) -> tuple[str, str, str]:
@@ -515,6 +1053,34 @@ def _relay_certificate(path: Path, host: str = LOOPBACK) -> tuple[str, str, str]
 
 def verify_http(port: int, path: str, certificate: Path, host: str = LOOPBACK) -> bool:
     return probe_http(port, path, certificate, host) is not None
+
+
+def _published_openapi(port: int, paths: tuple[str, ...], certificate: Path, host: str) -> str:
+    with requests.Session() as session:
+        session.trust_env = False
+        session.verify = str(certificate)
+        for path in paths:
+            deadline = time.monotonic() + 4
+            try:
+                with session.get(f"https://{host}:{port}{path}", timeout=(2, 2), stream=True,
+                                 allow_redirects=False, headers={"Accept": "application/json"}) as response:
+                    media_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+                    if response.status_code != 200 or not (media_type == "application/json" or media_type.endswith("+json")):
+                        continue
+                    body = bytearray()
+                    for chunk in response.iter_content(chunk_size=16 * 1024):
+                        if len(body) + len(chunk) > MAX_OPENAPI_BYTES or time.monotonic() >= deadline:
+                            break
+                        body.extend(chunk)
+                    else:
+                        schema = json.loads(body)
+                        if isinstance(schema, dict) and isinstance(schema.get("paths"), dict) and schema["paths"]:
+                            version = schema.get("openapi")
+                            if (isinstance(version, str) and version.startswith("3.")) or schema.get("swagger") == "2.0":
+                                return path
+            except (requests.RequestException, ValueError, RecursionError):
+                continue
+    return ""
 
 
 def probe_http(port: int, path: str, certificate: Path, host: str = LOOPBACK) -> str | None:

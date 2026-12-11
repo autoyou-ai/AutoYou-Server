@@ -1,8 +1,8 @@
 # App Builder
 
-App Builder inherits the Website Builder install default. On distributions where Website Builder is opt-in, enable App Builder in the agent settings. Open **Website Apps > App Builder** from AutoYou on the host computer or from an owner device paired through AutoYou Cloud with the admin browser role. The server needs a local Docker Engine 28 or newer in Linux container mode. Static projects and recognized stacks can build without a model request. A local Ollama model is needed for an unknown layout or build repair. It receives up to two requests per build. App Builder prioritizes setup and run sections from long READMEs and uses a JSON schema for the plan. Internet Agent search, when enabled, receives a generic setup query without repository names or logs.
+App Builder inherits the Website Builder install default. On distributions where Website Builder is opt-in, enable App Builder in the agent settings. Open **Website Apps > App Builder** from AutoYou on the host computer or from an owner device paired through AutoYou Cloud with the admin browser role. The server needs a local Docker Engine 28 or newer in Linux container mode. When the selected engine is an installed Docker Desktop Linux engine, starting a build can launch Docker Desktop and wait for it to become ready. Static projects and recognized stacks can build without a model request. A local Ollama model is needed for an unknown layout or build repair. It receives up to two requests per build. App Builder prioritizes setup and run sections from long READMEs and uses a JSON schema for the plan. Internet Agent search, when enabled, receives a generic setup query without repository names or logs.
 
-Paste a GitHub or GitLab URL for a repository, branch, tag, or commit. Use a link to the whole ref for a branch or tag. You can also paste a public HTTPS ZIP or TAR URL or an absolute project folder on the server. Use the folder or archive upload for a project on another device. App Builder saves the source on the server and publishes the verified result in the private **Website Apps** catalog. The job view has the launch link, build status, restart, and removal controls.
+Paste a GitHub or GitLab URL for a repository, branch, tag, or commit. Use a link to the whole ref for a branch or tag. You can also paste a public HTTPS ZIP or TAR URL or an absolute project folder on the server. Use the folder or archive upload for a project on another device. Keep the page open while files transfer so App Builder can retry if the connection drops. App Builder saves the source on the server and publishes the verified result in the private **Website Apps** catalog. The job view has the launch link, build status, restart, and removal controls.
 
 To import private repositories by link, set `AUTOYOU_APP_BUILDER_GITHUB_TOKEN` or `AUTOYOU_APP_BUILDER_GITLAB_TOKEN` in the AutoYou server process environment and restart the server. Use a token scoped to the repositories to import. GitHub requires **Contents: read** and GitLab requires a token with read API access. App Builder first attempts the public download. It sends the token only to the provider's repository archive endpoint and strips authentication from download redirects. A saved private checkout also works through folder or archive import.
 
@@ -12,15 +12,41 @@ For a harness with access to the same AutoYou origin, import the [portable skill
 
 ## Supported projects
 
-- Static projects with an `index.html`, including Vite projects with a `build` script and `dist` output.
-- Node 22 HTTP apps with an npm `start` script. App Builder passes `HOST=0.0.0.0` and `PORT=8000` to the app.
+- Static projects with an `index.html`, including GitLab Pages projects that publish an existing site. App Builder also supports Vite projects with a `build` script and `dist` output, and uses a Vite project's separate production server when its `start` script defines one.
+- Node 22, 24, and 26 HTTP apps with a `start` script. App Builder passes `HOST=0.0.0.0` and `PORT=8000` to the app.
 - Python 3.12 Flask and ASGI apps with simple entry points, or Python and Node apps with a documented setup Ollama can turn into a plan.
-- HTTP APIs with a JSON entry point or an OpenAPI document. App Builder provides a form to send requests and inspect responses.
-- Python and Node command-line tools with a working `--help` command. The generated website accepts arguments for the configured command and returns text output.
+- Django apps with a standard `manage.py`. App Builder runs database migrations and supplies a local signing key. For a recognized Django Render Blueprint, it collects static assets and starts the project's ASGI app with Gunicorn inside AutoYou.
+- Go web and command-line apps with `go.mod` and a main package at the root or a single command under `cmd/`.
+- Rust web and command-line apps with a Cargo binary at the project root. Projects with multiple declared binaries can set Cargo's `default-run`.
+- ASP.NET Core web apps and .NET 10 or 11 command-line projects. App Builder reads SDK-style project files, restores public NuGet dependencies, and saves the published app for restart. It honors a compatible SDK version pinned in `global.json`. In a repository with several runnable projects, document the intended app with `dotnet run --project` in the root README.
+- HTTP APIs with a JSON entry point or a published OpenAPI or Swagger document. App Builder generates operation choices and fields for documented path parameters, query parameters, and JSON request bodies. The custom request form can also send requests to the app.
+- Command-line tools with a working `--help` command. The generated website accepts arguments for the configured command and returns text output.
 
-App Builder serves web projects in an origin-sandboxed frame through AutoYou's existing path proxy. Same-app WebSockets and server-sent events use that proxy, including on owner devices paired over WebRTC. The proxy keeps HTTP session cookies within each preview. Projects that require JavaScript-managed cookies, their own browser origin, service workers, external runtime services, host devices, or multiple containers need additional integration. Native code signing and Apple App Store or Google Play submission require their own deployment workflows. The Website Apps catalog provides the private client launch entry.
+App Builder serves web projects in an origin-sandboxed frame through AutoYou's existing path proxy. Same-app WebSockets and server-sent events use that proxy, including on owner devices paired over WebRTC. The proxy keeps HTTP session cookies within each preview. Projects that require JavaScript-managed cookies, their own browser origin, service workers, external runtime services, or host devices need additional integration. Native code signing and Apple App Store or Google Play submission require their own deployment workflows. The Website Apps catalog provides the private client launch entry.
 
-The project runs with resource limits in an unprivileged container. The build can reach the supported package registries through a restricted relay. The running app has its own isolated network. Restart preserves writable files while the workload container survives. After Docker stops the workload, opening the app restores its verified build with its installed dependencies when the saved archive and images are available. Files changed after launch live in the running container and expire when that container stops. App Builder falls back to the saved source when it needs to rebuild.
+For an automatically detected web app, App Builder prefers the planned port and can verify a single different port opened by the app. It discovers the listener again after a restart. An app that listens on localhost opens through the protected preview using a relay on its private Docker network.
+
+When a start command exits and the app reports a corrected invocation that adds options to that same command, App Builder retries it once inside the build container.
+
+App Builder can start an app with one PostgreSQL database and one Redis service on its private Docker network. It recognizes official service images referenced by Compose dependencies and PostgreSQL connections referenced by Render Blueprints. It supplies generated application credentials through the connection environment, including `DATABASE_URL` and `REDIS_URL`. The app's web preview opens through AutoYou. The services use separate data volumes and are checked before the app starts. App removal also removes those volumes.
+
+Node projects use their declared npm, pnpm, or Yarn version when the manifest pins it. App Builder also recognizes lockfiles and npm, pnpm, or Yarn workspaces with one runnable app. It installs workspace dependencies from the root and runs the app from its directory. If the package manager reports a stale lockfile, App Builder retries once in its private build container. The original checkout keeps its lockfile.
+
+App Builder recognizes standalone Node README commands such as `pnpm run db:migrate` when the repository defines the script. It runs setup after dependency installation and compilation. The verified snapshot carries the selected package manager, installed dependencies, and setup outputs into ordinary restarts. When a managed data volume needs rebuilding, App Builder restores the setup from the saved project.
+
+When a web project uses static assets from supported CDNs, App Builder saves eligible scripts, stylesheets, fonts, and images it finds in the entry page and project templates. The protected preview serves those copies, including supported relative URLs in stylesheets. Downloads use public HTTPS and are bounded by time, file count, and size. The preview uses the saved copies after a restart.
+
+The project runs with resource limits in an unprivileged container. The build can reach the supported package registries through a restricted relay. The running app has its own isolated network. After Docker stops the workload, opening the app restores its verified build and installed dependencies when the saved archive and images are available. App Builder falls back to the saved source when it needs to rebuild.
+
+Web and command-line apps have a private Docker data volume at `/data`, available through `AUTOYOU_APP_DATA_DIR` and `DATA_DIR`. App Builder links `data`, `uploads`, and `instance` in the working directory to the volume and initializes each from the project on first use. An app's saved data survives workload replacement and an AutoYou restart on the same Docker engine. Other writable runtime files expire when the workload stops. Removing the app also removes its data volume. The volume uses the Docker engine's local disk space.
+
+Go builds use the public Go module proxy and checksum database. Rust builds use crates.io. Go and Rust builds save the compiled executable in the prepared snapshot and use a separate compiler cache during the build. Dependencies from private module registries can be included in the submitted checkout as vendored dependencies.
+
+.NET builds use Microsoft's Linux SDK images and the public NuGet package endpoints. Applications run from their published DLL and restart from the saved publish output. An imported project can define local package sources for dependencies included in the checkout. For apps with no homepage, App Builder checks the standard ASP.NET Core and Swashbuckle OpenAPI routes to generate the operation form.
+
+In WSL, App Builder uses a configured local Docker engine. When the default Linux socket is absent, it can use Docker Desktop through the Windows Docker CLI on the distro's `PATH`. This requires Docker Desktop to publish loopback ports that the distro can reach. If the app relay is unreachable, enable the distro under **Settings > Resources > WSL Integration** or use a Docker engine inside the distro. [Docker Desktop WSL guide](https://docs.docker.com/desktop/features/wsl/#enable-docker-in-a-wsl-2-distribution)
+
+If WSL cannot connect to a public HTTPS archive or browser dependency, App Builder can retry through Windows `curl.exe` on the distro's `PATH`. The retry uses validated public IP addresses and verifies TLS for the original hostname. Archive redirects and download limits apply to both paths.
 
 ## Docker-hosted AutoYou
 
@@ -40,7 +66,7 @@ The compiled Linux image built with `Dockerfile.compiled-linux` defaults to the 
 
 ## Optional repository build plan
 
-Add `autoyou.app.json` at the project root when the app uses unusual directories, startup commands, or ports. Commands are argument arrays run inside the selected Python or Node container. An explicit plan for a Python HTTP app can be as simple as
+Add `autoyou.app.json` at the project root when the app uses unusual directories, startup commands, or ports. Commands are argument arrays run inside the selected container. An explicit plan for a Python HTTP app can be as simple as
 
 ```json
 {
@@ -56,6 +82,20 @@ Add `autoyou.app.json` at the project root when the app uses unusual directories
 
 `mode` can be `web`, `static`, or `cli`. Use `build` when a separate build command is needed. For `static`, set `directory` to the directory containing the built `index.html` and omit `run`. The runner checks the web entry page before adding the app to Website Apps. For `cli`, set the fixed command in `run`.
 
-Use `runtime_version` to select Python 3.11, 3.12, or 3.13, or Node 22 or 24. App Builder also recognizes those versions in `.python-version` and `.nvmrc`.
+Set `auto_port` to `true` in a web plan when the app selects its own port. App Builder passes the planned `port` in the environment and can use the app's single other listener.
+
+Use `openapi_path` if the app publishes its API schema at a custom local path, such as `/schema/v1.json`. App Builder recognizes literal FastAPI schema paths and can also discover schemas at `/openapi.json` and `/swagger.json`. Generated requests use the app's protected preview route.
+
+Use `setup` for up to four argument arrays that run after installation and build, such as `[["python", "manage.py", "migrate", "--noinput"]]`. Use repeatable commands that can run unattended in the app container.
+
+Use `data_dirs` to specify different persistent folders for an app. Each entry is a folder name directly under the working directory. Use an empty list for an app that uses `/data` directly or manages its own working-directory layout.
+
+Use `services` to declare database dependencies. Each entry has a `kind` of `postgres` or `redis` and may set its local `name` and major `version`. PostgreSQL also accepts a `database` and a `user`. Supported major versions are PostgreSQL 14 through 18 and Redis 7 and 8. Use an empty list to override discovery.
+
+Use `runtime_version` to select Python 3.11, 3.12, or 3.13, Node 22, 24, or 26, Go 1.26 or 1.27, or Rust 1.99 or 1.100. App Builder recognizes supported versions in `.python-version`, `.nvmrc`, `.node-version`, `go.mod`, and Rust toolchain files. It also recognizes simple Node engine requirements such as `26.x`.
+
+Use `package_manager` to pin a Node package manager in a supplied plan, such as `pnpm@10.33.0`. pnpm and Yarn commands require this field. An integrity hash in the pin is verified during installation. Use `install_workdir` when a workspace needs dependency installation from a different directory. Both paths are relative to the project root.
+
+Go and Rust plans use `mode` `web` or `cli` and put `/work/.autoyou-app` first in `run`. For Go, set `build` to an array such as `["go", "build", "-o", "/work/.autoyou-app", "."]`. For Rust, use `["cargo", "build", "--bin", "app"]` with the project's binary name. App Builder copies the Cargo executable into the launch path.
 
 An authenticated owner harness can send this same object as `plan` in its project submission or in a restart request for a failed build. App Builder checks the plan against the saved project and verifies the running result before adding it to Website Apps. A supplied plan uses zero local model requests.

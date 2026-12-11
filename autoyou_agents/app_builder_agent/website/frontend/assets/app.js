@@ -16,7 +16,9 @@ async function request(path, options = {}) {
   const response = await fetch(`${base}api/${path}`, {...options, headers, body, cache: "no-store"});
   const data = await response.json().catch(() => ({}));
   if (!response.ok && !(response.status === 409 && data.expected_offset)) {
-    throw new Error(data.detail || data.error || `Request failed (${response.status}).`);
+    const error = new Error(data.detail || data.error || `Request failed (${response.status}).`);
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
@@ -42,6 +44,7 @@ if (runner) {
   });
 }
 
+// A running server can still render the older API page after its assets update.
 const apiForm = byId("api-form");
 if (apiForm) {
   const method = byId("api-method");
@@ -87,6 +90,7 @@ if (form) {
   let reopen = /^[0-9a-f]{24}$/.test(requestedBuild || "");
   let busy = false;
   let last = "";
+  let idempotentUploads = false;
   const actionButtons = [form.querySelector("button"), byId("choose-folder"), byId("choose-archive")];
 
   function notice(message, isError = false) {
@@ -158,7 +162,7 @@ if (form) {
       }
       if (["ready", "failed", "uploading"].includes(job.phase) && !busy) {
         actions.append(button("Remove", () => {
-          if (window.confirm(`Remove ${job.title} and its saved project?`)) return request(`builds/${job.id}`, {method: "DELETE"});
+          if (window.confirm(`Remove ${job.title}, its saved project, and its app data?`)) return request(`builds/${job.id}`, {method: "DELETE"});
         }, "text-button"));
       }
       card.append(details, actions);
@@ -167,7 +171,8 @@ if (form) {
   }
 
   async function refresh() {
-    const data = await request("builds");
+    const data = await request("builds?capabilities=true");
+    idempotentUploads = data.idempotent_uploads === true;
     render(data.builds);
     if (reopen) {
       const job = data.builds.find((entry) => entry.id === requestedBuild);
@@ -244,38 +249,68 @@ if (form) {
     return new Blob([prefix, manifest, ...files]);
   }
 
+  async function retryUpload(action, label) {
+    for (const delay of [500, 1000, 2000, 4000, 8000, 8000, 0]) {
+      const attempt = new AbortController();
+      const timeout = setTimeout(() => attempt.abort(), 45000);
+      try {
+        return await action(attempt.signal);
+      } catch (error) {
+        const status = error.status;
+        if (!delay || (status && status < 500 && ![408, 425, 429].includes(status))) throw error;
+      } finally {
+        clearTimeout(timeout);
+      }
+      label.textContent = "Retrying the upload...";
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+
   async function send(kind, title, blob) {
     if (!blob.size || blob.size > maxBytes + (kind === "upload" ? 4 * 1024 * 1024 + 4 : 0)) {
       throw new Error("The upload is empty or larger than 256 MB.");
     }
-    const job = await request("builds", {method: "POST", body: {kind, source: title, size: blob.size}});
-    const sliceBytes = job.upload_chunk_bytes || chunkBytes;
+    const body = {kind, source: title, size: blob.size};
+    if (idempotentUploads) {
+      body.upload_key = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        (byte) => byte.toString(16).padStart(2, "0")).join("");
+    }
     const progress = byId("progress");
     const label = byId("transfer-label");
     progress.value = 0;
-    label.textContent = "Uploading to this AutoYou computer...";
+    label.textContent = "Starting the upload...";
     byId("transfer").hidden = false;
     try {
-      let offset = 0;
-      let retries = 0;
+      const create = async (signal) => {
+        const job = await request("builds", {method: "POST", body, signal});
+        if (!/^[0-9a-f]{24}$/.test(job.id) || !Number.isSafeInteger(job.uploaded) ||
+            job.uploaded < 0 || job.uploaded > blob.size) {
+          throw new Error("The server could not confirm the upload.");
+        }
+        return job;
+      };
+      const job = body.upload_key ? await retryUpload(create, label) : await create();
+      const sliceBytes = job.upload_chunk_bytes || chunkBytes;
+      let offset = job.uploaded;
+      label.textContent = "Uploading to this AutoYou computer...";
       while (offset < blob.size) {
-        try {
+        offset = await retryUpload(async (signal) => {
           const result = await request(`builds/${job.id}/upload?offset=${offset}`, {
-            method: "PUT", body: blob.slice(offset, offset + sliceBytes, "application/octet-stream"),
+            method: "PUT", body: blob.slice(offset, offset + sliceBytes, "application/octet-stream"), signal,
           });
           if (!Number.isSafeInteger(result.uploaded) || result.uploaded < 0 || result.uploaded > blob.size || result.uploaded === offset) {
             throw new Error("The server could not confirm upload progress.");
           }
-          offset = result.uploaded;
-          retries = 0;
-          progress.value = Math.floor(100 * offset / blob.size);
-          label.textContent = `${progress.value}% uploaded`;
-        } catch (error) {
-          if (++retries > 2) throw error;
-          await new Promise((resolve) => setTimeout(resolve, 750 * retries));
-        }
+          return result.uploaded;
+        }, label);
+        progress.value = Math.floor(100 * offset / blob.size);
+        label.textContent = `${progress.value}% uploaded`;
       }
-      await request(`builds/${job.id}/finish`, {method: "POST"});
+      label.textContent = "Saving the uploaded project...";
+      await retryUpload(async (signal) => {
+        const finished = await request(`builds/${job.id}/finish`, {method: "POST", signal});
+        if (finished.id !== job.id) throw new Error("The server could not confirm the saved project.");
+      }, label);
     } finally {
       byId("transfer").hidden = true;
     }

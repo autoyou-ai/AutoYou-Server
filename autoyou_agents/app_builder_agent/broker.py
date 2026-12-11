@@ -5,16 +5,37 @@
 # address. Only the build-phase relay starts the package proxy listener.
 BROKER = r'''
 import asyncio
+import contextlib
+import http.client
+import http.server
 import ipaddress
 import os
 import socket
 import ssl
+import threading
+from urllib.parse import unquote, urljoin, urlsplit
 
 MAX_CONNECTIONS = 48
 active = 0
 PACKAGE_HOSTS = {
     "pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "nodejs.org",
 }
+BUILD_STACK = os.getenv("BUILD_STACK")
+if BUILD_STACK == "node":
+    PACKAGE_HOSTS.add("registry.yarnpkg.com")
+elif BUILD_STACK == "go":
+    PACKAGE_HOSTS = {"sum.golang.org"}
+elif BUILD_STACK == "rust":
+    PACKAGE_HOSTS = {"index.crates.io", "static.crates.io"}
+elif BUILD_STACK == "dotnet":
+    PACKAGE_HOSTS = {"api.nuget.org", "globalcdn.nuget.org"}
+
+
+def public_addresses(records):
+    for _, _, _, _, address in records:
+        ip = ipaddress.ip_address(address[0])
+        if ip.is_global and not ip.is_multicast and not ip.is_reserved:
+            yield str(ip)
 
 
 async def pipe(reader, writer):
@@ -56,12 +77,9 @@ async def egress(reader, writer):
     addresses = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
         host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM), 5)
     upstream = None
-    for _, _, _, _, address in addresses:
-        ip = ipaddress.ip_address(address[0])
-        if not ip.is_global or ip.is_multicast or ip.is_reserved:
-            continue
+    for address in public_addresses(addresses):
         try:
-            upstream = await asyncio.wait_for(asyncio.open_connection(str(ip), 443), 6)
+            upstream = await asyncio.wait_for(asyncio.open_connection(address, 443), 6)
             break
         except (OSError, TimeoutError):
             continue
@@ -70,6 +88,91 @@ async def egress(reader, writer):
     writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
     await writer.drain()
     await bridge(reader, writer, *upstream)
+
+
+GO_REGISTRY = "https://proxy.golang.org"
+GO_MODULE_LIMIT = 512 * 1024 * 1024
+
+
+def go_download_target(url):
+    target = urlsplit(url)
+    if target.scheme != "https" or target.port not in (None, 443) or target.username is not None or target.fragment:
+        raise ValueError("Unexpected Go registry download URL")
+    if target.hostname == "proxy.golang.org":
+        return target
+    path = unquote(target.path)
+    if (target.hostname == "storage.googleapis.com" and path.startswith("/proxy-golang-org-prod/")
+            and "\\" not in path and not {".", ".."}.intersection(path.split("/"))):
+        return target
+    raise ValueError("Unexpected Go registry redirect")
+
+
+class PublicRegistryConnection(http.client.HTTPSConnection):
+    def connect(self):
+        records = socket.getaddrinfo(self.host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        for address in public_addresses(records):
+            try:
+                raw = socket.create_connection((address, 443), self.timeout)
+                try:
+                    self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+                except Exception:
+                    raw.close()
+                    raise
+                return
+            except OSError:
+                continue
+        raise OSError("Could not reach the public package registry")
+
+
+class GoModuleRequest(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        # The caller provides only a Go proxy protocol path. Only the official
+        # registry can send this fetcher to its signed Cloud Storage archive.
+        if not self.path.startswith("/") or self.path.startswith("//") or any(c in self.path for c in "?#\r\n\\"):
+            self.send_error(400)
+            return
+        url = GO_REGISTRY + self.path
+        headers_sent = False
+        try:
+            for _ in range(4):
+                target = go_download_target(url)
+                path = target.path + ("?" + target.query if target.query else "")
+                with contextlib.closing(PublicRegistryConnection(target.hostname, timeout=15)) as connection:
+                    connection.request("GET", path)
+                    with connection.getresponse() as response:
+                        if response.status in (301, 302, 303, 307, 308):
+                            url = urljoin(url, response.getheader("Location") or "")
+                            continue
+                        length = response.getheader("Content-Length")
+                        if length is not None and not 0 <= int(length) <= GO_MODULE_LIMIT:
+                            self.send_error(413)
+                            return
+                        self.send_response(response.status)
+                        if length is not None:
+                            self.send_header("Content-Length", str(int(length)))
+                        headers_sent = True
+                        self.end_headers()
+                        remaining = GO_MODULE_LIMIT + 1
+                        while (chunk := response.read(min(64 * 1024, remaining))) and len(chunk) < remaining:
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                        return
+            self.send_error(502)
+        except (OSError, ValueError, http.client.HTTPException):
+            if not headers_sent:
+                self.send_error(502)
+
+
+class GoModuleServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 16
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(15)
+        return connection, address
 
 
 def listen(handler):
@@ -92,6 +195,12 @@ def listen(handler):
 async def main():
     if os.getenv("BUILD_PROXY") == "1":
         server = await asyncio.start_server(listen(egress), "0.0.0.0", 8888, limit=8192)
+        if BUILD_STACK == "go":
+            modules = GoModuleServer(("0.0.0.0", 8889), GoModuleRequest)
+            threading.Thread(target=modules.serve_forever, daemon=True).start()
+    elif os.getenv("APP_LOOPBACK_BRIDGE") == "1":
+        server = await asyncio.start_server(listen(ingress), os.environ["APP_BRIDGE_IP"], 0, limit=64 * 1024)
+        print(server.sockets[0].getsockname()[1], flush=True)
     else:
         for file, variable in (("/tmp/relay.crt", "RELAY_CERT"), ("/tmp/relay.key", "RELAY_KEY")):
             with open(file, "x") as stream:
@@ -105,5 +214,6 @@ async def main():
         await server.serve_forever()
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
 '''

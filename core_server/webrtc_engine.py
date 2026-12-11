@@ -10214,6 +10214,7 @@ class WebRTCManager:
                 agent_name = ""
         if not agent_name and request_path.split("?", 1)[0].rstrip("/") not in {
             "/websites", "/agent-websites", "/agent-frontends", "/api/websites", "/api/agent-websites", "/api/agent-frontends",
+            "/api/agent-directory",
         }:
             return {}
 
@@ -10862,8 +10863,8 @@ class WebRTCManager:
                             _runtime.LOGGER.debug(
                                 "Retrying stale pooled loopback request %s %s: %s",
                                 method,
-                                url,
-                                open_err,
+                                log_url,
+                                type(open_err).__name__ if is_imported_preview else open_err,
                             )
                             continue
                         raise
@@ -11302,7 +11303,7 @@ class WebRTCManager:
                             _runtime.LOGGER.info(
                                 "HTTP %s %s -> %s (buffered textual response, source_size=%s bytes, encoded_size=%s bytes, compressed: %s) (ID: %s)",
                                 method,
-                                url,
+                                log_url,
                                 resp.status_code,
                                 len(response_body_bytes),
                                 len(encoded_response.body.encode("utf-8", errors="ignore")),

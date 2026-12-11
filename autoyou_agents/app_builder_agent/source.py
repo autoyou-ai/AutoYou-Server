@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import os
 import re
-import socket
 import stat
 import tarfile
 import unicodedata
@@ -16,11 +14,13 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
 
 import aiohttp
-from yarl import URL
+
+from .public_https import DownloadError, open_public_https
 
 
 MAX_SOURCE_BYTES = 256 * 1024 * 1024
 MAX_FILES = 12_000
+MAX_METADATA_BYTES = 128 * 1024
 UPLOAD_CHUNK_BYTES = 384 * 1024
 REMOTE_UPLOAD_CHUNK_BYTES = 32 * 1024
 OMIT_DIRS = {".git", ".hg", ".svn", "node_modules", ".venv", "__pycache__"}
@@ -32,6 +32,20 @@ GITLAB_TOKEN_ENV = "AUTOYOU_APP_BUILDER_GITLAB_TOKEN"
 
 class BuildError(ValueError):
     """A failure that can be shown to the operator."""
+
+
+def read_yaml_mapping(path: Path) -> dict:
+    import yaml
+
+    try:
+        with path.open("rb") as stream:
+            content = stream.read(MAX_METADATA_BYTES + 1)
+        if len(content) > MAX_METADATA_BYTES:
+            return {}
+        document = yaml.load(content, Loader=yaml.BaseLoader)
+    except (OSError, ValueError, yaml.YAMLError, RecursionError):
+        return {}
+    return document if isinstance(document, dict) else {}
 
 
 def https_url(value: str):
@@ -120,34 +134,6 @@ def project_url(value: str) -> tuple[str, str]:
     raise BuildError("Use a GitHub or GitLab repository, branch, tag, or commit URL, or an HTTPS ZIP or TAR link.")
 
 
-class PublicResolver(aiohttp.abc.AbstractResolver):
-    """Pin each connection to the public addresses we validated."""
-
-    async def resolve(self, host, port=0, family=socket.AF_UNSPEC):
-        answers = await asyncio.get_running_loop().getaddrinfo(host, port, family=family, type=socket.SOCK_STREAM)
-        result = []
-        for resolved_family, _, protocol, _, sockaddr in answers:
-            address = ipaddress.ip_address(sockaddr[0])
-            address = getattr(address, "ipv4_mapped", None) or address
-            if not address.is_global or address.is_multicast or address.is_reserved:
-                raise OSError("Archive server must have a public IP address")
-            result.append({"hostname": host, "host": sockaddr[0], "port": port,
-                           "family": resolved_family, "proto": protocol, "flags": socket.AI_NUMERICHOST})
-        return result
-
-    async def close(self):
-        return None
-
-
-def _reject_ip_literal(host: str) -> None:
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        return
-    # aiohttp connects to IP literals without consulting the resolver.
-    raise BuildError("Use a public archive hostname instead of an IP address.")
-
-
 def _archive_credentials(url: str) -> tuple[str, str, dict[str, str]] | None:
     """Only attach credentials to the two repository archive endpoints."""
     parsed = https_url(url)
@@ -167,10 +153,10 @@ def _archive_credentials(url: str) -> tuple[str, str, dict[str, str]] | None:
     return None
 
 
-async def _fetch_archive(session, url: str, output: Path, headers: dict[str, str] | None = None) -> int:
+async def _fetch_archive(get, url: str, output: Path, headers: dict[str, str] | None = None) -> int:
     for _ in range(5):
-        _reject_ip_literal(https_url(url).hostname)
-        async with session.get(URL(url, encoded=True), headers=headers, allow_redirects=False) as response:
+        https_url(url)
+        async with get(url, headers=headers) as response:
             if response.status in {301, 302, 303, 307, 308} and response.headers.get("Location"):
                 url = urljoin(url, response.headers["Location"])
                 headers = None
@@ -181,7 +167,7 @@ async def _fetch_archive(session, url: str, output: Path, headers: dict[str, str
                 raise BuildError("The project archive exceeds 256 MB.")
             size = 0
             with output.open("xb") as stream:
-                async for part in response.content.iter_chunked(256 * 1024):
+                async for part in response.chunks(256 * 1024):
                     size += len(part)
                     if size > MAX_SOURCE_BYTES:
                         raise BuildError("The project archive exceeds 256 MB.")
@@ -191,14 +177,9 @@ async def _fetch_archive(session, url: str, output: Path, headers: dict[str, str
 
 
 async def download_archive(url: str, output: Path) -> None:
-    connector = aiohttp.TCPConnector(resolver=PublicResolver(), use_dns_cache=False)
-    timeout = aiohttp.ClientTimeout(total=180, connect=15, sock_read=20)
     try:
-        async with asyncio.timeout(180), aiohttp.ClientSession(
-            connector=connector, timeout=timeout, trust_env=False, auto_decompress=False,
-            headers={"Accept-Encoding": "identity"}, cookie_jar=aiohttp.DummyCookieJar(),
-        ) as session:
-            status = await _fetch_archive(session, url, output)
+        async with asyncio.timeout(180), open_public_https(max_bytes=MAX_SOURCE_BYTES, seconds=180) as get:
+            status = await _fetch_archive(get, url, output)
             if status in {401, 403, 404} and (credentials := _archive_credentials(url)):
                 endpoint, variable, headers = credentials
                 token = os.environ.get(variable, "").strip()
@@ -207,13 +188,15 @@ async def download_archive(url: str, output: Path) -> None:
                 if not re.fullmatch(r"[!-~]{1,4096}", token):
                     raise BuildError(f"The server's {variable} value is invalid.")
                 headers["Authorization"] = f"Bearer {token}"
-                status = await _fetch_archive(session, endpoint, output, headers)
+                status = await _fetch_archive(get, endpoint, output, headers)
                 if status != 200:
                     raise BuildError(f"The repository or ref is unavailable (HTTP {status}). Check the link and the server token's repository access, or upload the checkout.")
             if status != 200:
                 raise BuildError(f"The archive host returned HTTP {status}. Use an accessible archive or upload the checkout.")
     except (aiohttp.ClientError, TimeoutError) as exc:
         raise BuildError("Could not download the project archive from its public HTTPS host.") from exc
+    except DownloadError as exc:
+        raise BuildError(str(exc)) from exc
 
 
 def relative_parts(name: str) -> tuple[str, ...]:

@@ -19,17 +19,24 @@ def imported_app_page(job: dict, preview_path: str = "") -> str:
     title = escape(job["title"])
     base = "/agent/app_builder_agent/"
     if preview_path and job.get("app_view") == "api":
+        schema = escape(job.get("app_openapi_path", "/openapi.json") or "", quote=True)
         content = (
-            f'<main class="cli"><form id="api-form" data-preview="{escape(preview_path, quote=True)}">'
-            '<label for="api-path">API request</label><div class="source-row">'
+            f'<main class="cli api-console"><form id="api-form" data-preview="{escape(preview_path, quote=True)}"'
+            f' data-schema="{schema}">'
+            '<div id="api-operations" hidden><label for="api-operation">Operation</label>'
+            '<select id="api-operation"></select></div>'
+            '<fieldset id="api-manual"><label for="api-path">Request path</label><div class="source-row">'
             '<select id="api-method" aria-label="HTTP method"><option>GET</option><option>POST</option>'
             '<option>PUT</option><option>PATCH</option><option>DELETE</option></select>'
             f'<input id="api-path" aria-label="API path" value="{escape(job["app_entry"], quote=True)}" required>'
-            '<button type="submit">Send</button></div>'
-            '<label class="body-label" for="request-json" hidden>Request JSON</label>'
-            '<textarea id="request-json" placeholder="{}" maxlength="64000" hidden></textarea>'
-            '</form><pre id="run-output" aria-live="polite"></pre></main>'
-            f'<script src="{base}assets/app.js" defer></script>'
+            '</div></fieldset>'
+            '<fieldset id="api-parameters" hidden><legend>Parameters</legend><div class="api-fields"></div></fieldset>'
+            '<fieldset id="api-properties" hidden><legend>Request body</legend><div class="api-fields"></div></fieldset>'
+            '<div id="api-json" hidden><label for="request-json">Request JSON</label>'
+            '<textarea id="request-json" placeholder="{}" maxlength="64000" disabled></textarea></div>'
+            '<button id="api-send" type="submit">Send request</button></form>'
+            '<pre id="run-output" aria-live="polite" hidden></pre></main>'
+            f'<script src="{base}assets/api.js" defer></script>'
         )
     elif preview_path:
         link = preview_path.rstrip("/") + job.get("app_entry", "/")

@@ -125,6 +125,20 @@ def test_the_cap_is_configurable(monkeypatch):
     assert policy.estimate_num_ctx_for_gpu(profile, weights_bytes=9 * GIB, gpu=gpu) == 65536
 
 
+@pytest.mark.parametrize("mode", ["auto", "heuristic"])
+def test_configured_ceiling_limits_cold_requests_and_previous_context_choices(monkeypatch, mode):
+    monkeypatch.setenv(policy.CONTEXT_SIZING_ENV, mode)
+    monkeypatch.setenv(policy.MAX_NUM_CTX_ENV, "4096")
+    monkeypatch.setattr(policy, "recommend_ollama_num_ctx", lambda *_: 32768)
+    model = "synthetic-model:4b"
+
+    assert policy.resolve_context_window(model)[0] == 4096
+    if mode == "auto":
+        policy.record_context_choice(model, 32768, "gpu_estimate:test")
+        assert policy.resolve_context_window(model)[0] == 4096
+    assert policy.resolve_context_window(model, override=8192) == (8192, "model_behavior.override")
+
+
 def test_cpu_selection_uses_exact_tags_and_keeps_context_override(monkeypatch):
     monkeypatch.setenv(policy.CPU_MODELS_ENV, "ollama_chat/GEMMA4:e4b, synthetic")
     monkeypatch.setattr(policy, "recommend_ollama_num_ctx", lambda *_: 32768)

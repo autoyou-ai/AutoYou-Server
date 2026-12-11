@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import shutil
 import threading
 import time
@@ -26,9 +27,11 @@ from autoyou_agents.website_agent.imported_app import imported_app_frontend
 from shared.platform_runtime import get_mutable_data_dir, get_user_data_dir
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
-from .plan import MAX_MODEL_CALLS, BuildPlan, InvalidModelPlan, detect_plan, suggested_plan
-from .runner import (LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, DockerRunner, RuntimeUnavailable,
-                     relay_name, verify_http)
+from .browser_assets import prepare_browser_assets
+from .plan import MAX_ARGUMENTS, MAX_MODEL_CALLS, BuildPlan, InvalidModelPlan, detect_plan, suggested_plan
+from .runner import (DJANGO_SIGNING_KEY, LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, START_COMMAND_EXITED,
+                     DockerRunner, RuntimeUnavailable, relay_name, verify_http)
+from .services import SERVICE_SECRET, discover_services
 from .source import (MAX_SOURCE_BYTES, BuildError, copy_folder, download_archive, extract_archive, project_root,
                      project_url, unpack_browser_folder)
 
@@ -37,7 +40,7 @@ MAX_JOBS = 20
 MAX_PENDING = 4
 MAX_UPLOAD_BYTES = MAX_SOURCE_BYTES + 4 * 1024 * 1024 + 4
 PUBLIC_FIELDS = {"id", "title", "kind", "phase", "message", "updated", "created", "model_calls", "size", "uploaded"}
-ACTIVE_PHASES = {"queued", "importing", "planning", "preparing", "installing", "building", "verifying", "repairing"}
+ACTIVE_PHASES = {"queued", "importing", "planning", "preparing", "installing", "building", "configuring", "verifying", "repairing"}
 
 
 class AppCookieJar(aiohttp.CookieJar):
@@ -107,9 +110,10 @@ def _preview_host(job: dict) -> str | None:
 
 
 def _safe_diagnostic(value: Any) -> str:
-    text = str(value)[-2200:]
+    text = DJANGO_SIGNING_KEY.sub("[redacted]", SERVICE_SECRET.sub("[redacted]", str(value)))[-2200:]
     # Never echo credentials from package URLs or token-like environment values.
-    text = re.sub(r"https?://[^\s]+", lambda match: _url_without_secrets(match[0]), text)
+    text = re.sub(r"(?:https?|postgres(?:ql)?|rediss?)://[^\s]+",
+                  lambda match: _url_without_secrets(match[0]), text, flags=re.IGNORECASE)
     text = re.sub(r"(?i)([\w.-]*(?:secret|token|password|api_key)[\w.-]*\s*[:=]\s*)[^\s,;]+", r"\1[redacted]", text)
     return text
 
@@ -129,10 +133,13 @@ async def research_failure(plan: BuildPlan, error: str) -> str:
         (("no matching distribution", "requires-python", "unsupported engine", "node-gyp"), "Linux runtime and package version compatibility"),
         (("healthy http", "connection refused", "address already"), "HTTP server binding host port"),
         (("failed building wheel", "compiler", "gcc"), "Linux wheels and build dependencies"),
+        (("nu1101", "nu1301", "netsdk1045"), "NuGet restore or SDK target framework compatibility"),
     ) if any(word in lowered for word in words)), "common dependency installation errors in Linux containers")
     # The query is entirely derived from a fixed vocabulary. README, private
     # repository names, machine paths and logs stay on the computer.
-    query = f"{'Python pip' if plan.stack == 'python' else 'Node npm'} documentation {issue}"
+    ecosystem = {"python": "Python pip", "node": f"Node {plan.node_manager}", "go": "Go modules",
+                 "rust": "Rust Cargo", "dotnet": ".NET NuGet"}[plan.stack]
+    query = f"{ecosystem} documentation {issue}"
     try:
         from autoyou_agents.internet_agent.internet_tool import internet_search
 
@@ -141,6 +148,44 @@ async def research_failure(plan: BuildPlan, error: str) -> str:
                          for item in result.get("results", [])[:3] if isinstance(item, dict))
     except Exception:
         return ""
+
+
+def _refresh_node_install(plan: BuildPlan, error: str) -> list[str] | None:
+    command = plan.install
+    if plan.stack != "node" or not command:
+        return None
+    lowered = error.lower()
+    if command[:2] == ["npm", "ci"] and any(hint in lowered for hint in ("in sync", "lockfile", "usage: npm ci")):
+        return ["npm", "install", *command[2:]]
+    if command[:2] == ["pnpm", "install"] and "--frozen-lockfile" in command and any(
+        hint in lowered for hint in ("outdated_lockfile", "lockfile_config_mismatch")
+    ):
+        return ["--no-frozen-lockfile" if arg == "--frozen-lockfile" else arg for arg in command]
+    if command[:2] == ["yarn", "install"] and (
+        ("--immutable" in command and "yn0028" in lowered)
+        or ("--frozen-lockfile" in command and "lockfile needs to be updated" in lowered)
+    ):
+        return [arg for arg in command if arg not in {"--immutable", "--frozen-lockfile"}]
+    return None
+
+
+def _retry_start_command(plan: BuildPlan, error: str) -> list[str] | None:
+    if plan.mode != "web" or not plan.run or START_COMMAND_EXITED not in error:
+        return None
+    command = re.escape(shlex.join(plan.run))
+    flag = r"--[a-zA-Z][a-zA-Z0-9-]{0,39}"
+    suggestions = {
+        tuple(match.split()) for match in re.findall(
+            rf"(?i:\b(?:use|run|try)[ \t]+)`?{command}[ \t]+((?:{flag}[ \t]+){{0,3}}{flag})"
+            rf"(?=`|\.(?=[ \t\r\n]|$)|[ \t]*(?:[\r\n]|$))", error,
+        )
+    }
+    if len(suggestions) != 1:
+        return None
+    flags, = suggestions
+    if len(plan.run) + len(flags) > MAX_ARGUMENTS or len(set(flags)) != len(flags) or set(flags).intersection(plan.run):
+        return None
+    return [*plan.run, *flags]
 
 
 class AppBuilds:
@@ -195,7 +240,8 @@ class AppBuilds:
             job.update(changes)
             return self._write(job)
 
-    def create(self, kind: str, value: str, length: int = 0, *, plan: dict | None = None) -> dict:
+    def create(self, kind: str, value: str, length: int = 0, *, plan: dict | None = None,
+               upload_key: str | None = None) -> dict:
         requested_plan = BuildPlan.parse(plan).to_dict() if plan is not None else None
         if kind == "url":
             value, title = project_url(value)
@@ -224,9 +270,19 @@ class AppBuilds:
                "size": length if pending else 0, "uploaded": 0}
         if requested_plan is not None:
             job["requested_plan"] = requested_plan
+        if upload_key is not None:
+            if not pending or not isinstance(upload_key, str) or not re.fullmatch(r"[0-9a-f]{32}", upload_key):
+                raise BuildError("The upload request ID is invalid.")
+            job["upload_key"] = upload_key
         with self.lock:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
             records = load_records(self.root)
+            if upload_key is not None:
+                existing = next((record for record in records if record.get("upload_key") == upload_key), None)
+                if existing is not None:
+                    if any(existing[key] != job[key] for key in ("kind", "title", "size")):
+                        raise BuildError("This upload request ID belongs to another project.")
+                    return self.public(existing)
             if len(records) >= MAX_JOBS:
                 raise BuildError("Remove a build before importing another project.")
             if sum(entry["phase"] in ACTIVE_PHASES | {"uploading"} for entry in records) >= MAX_PENDING:
@@ -340,11 +396,15 @@ class AppBuilds:
                 plan = BuildPlan.parse(job["plan"], source)
             elif requested_plan is not None:
                 plan = BuildPlan.parse(requested_plan, source)
+                if plan.mode != "static" and plan.services is None:
+                    plan.services = discover_services(source)
             else:
                 plan = detect_plan(source)
-            runner = await asyncio.to_thread(DockerRunner, job_id)
+            status("preparing", "Checking the local container engine.")
+            runner = await asyncio.to_thread(DockerRunner, job_id, start_engine=True)
             self.update(job_id, runtime_attempted=True)
             if plan is None:
+                status("planning", "Planning the app setup from its project files.")
                 plan = await self._ask(job_id, source, None)
             endpoint = None
             cache = job.get("prepared_build") or {}
@@ -358,13 +418,23 @@ class AppBuilds:
                         endpoint = await asyncio.to_thread(runner.restore, plan, workspace, cache)
                     except (BuildError, OSError):
                         LOGGER.info("App Builder will rebuild %s after its prepared restore failed", job_id)
-            refreshed_lock = False
+            refreshed_dependencies = False
+            retried_start = False
+            retrying_start = False
             while endpoint is None:
+                starting_app = retrying_start
                 try:
+                    if retrying_start:
+                        retrying_start = False
+                        endpoint = await asyncio.to_thread(runner.restart, plan, workspace)
+                        if endpoint is not None:
+                            break
+                    starting_app = False
                     clean_on_failure = True
                     await asyncio.to_thread(runner.prepare, source, plan, workspace, status)
                     cache = await asyncio.to_thread(runner.cache_build, workspace) or {}
                     status("verifying", "Starting the app and checking that it responds.")
+                    starting_app = True
                     endpoint = await asyncio.to_thread(runner.launch, plan, workspace)
                 except RuntimeUnavailable:
                     raise
@@ -372,26 +442,49 @@ class AppBuilds:
                     if job.get("use_saved_plan") or requested_plan is not None:
                         raise
                     error = _safe_diagnostic(exc)
-                    stale_lock = (plan.install and plan.install[:2] == ["npm", "ci"]
-                                  and ("in sync" in error.lower() or "lockfile" in error.lower() or "usage: npm ci" in error.lower()))
-                    if stale_lock and not refreshed_lock:
-                        status("repairing", "The npm lockfile is stale. Refreshing dependencies inside the build container.")
-                        refreshed_lock = True
-                        plan = replace(plan, install=["npm", "install", *plan.install[2:]])
+                    run = _retry_start_command(plan, error) if starting_app and not retried_start else None
+                    if run:
+                        status("repairing", "Retrying with the startup options reported by the project.")
+                        retried_start = True
+                        retrying_start = True
+                        plan = replace(plan, run=run)
+                        continue
+                    install = _refresh_node_install(plan, error) if not refreshed_dependencies else None
+                    if install:
+                        status("repairing", "The lockfile is stale. Refreshing dependencies inside the build container.")
+                        refreshed_dependencies = True
+                        plan = replace(plan, install=install)
+                        continue
+                    if (plan.stack == "go" and not refreshed_dependencies and "-mod=vendor" not in plan.build
+                            and "-mod=mod" not in plan.build and "missing go.sum entry" in error.lower()):
+                        status("repairing", "Completing Go module checksums inside the build container.")
+                        refreshed_dependencies = True
+                        go_options = [arg for arg in plan.build[2:] if arg != "-mod=readonly"]
+                        plan = replace(plan, build=["go", "build", "-mod=mod", *go_options])
                         continue
                     if self.read(job_id)["model_calls"] >= MAX_MODEL_CALLS:
                         raise
                     status("repairing", "Checking setup errors and asking Ollama for a revised plan.")
                     research = await research_failure(plan, error) if not self.read(job_id).get("researched") else ""
                     self.update(job_id, researched=True)
-                    revised = await self._ask(job_id, source, plan, error, research)
+                    try:
+                        revised = await self._ask(job_id, source, plan, error, research)
+                    except BuildError as repair_error:
+                        raise BuildError(f"{_safe_diagnostic(repair_error)[:300]}\n{error[-1800:]}") from repair_error
                     if revised.to_dict() == plan.to_dict():
                         raise BuildError(f"Ollama returned the same build plan. {error}") from exc
                     plan = revised
+            if endpoint.view == "web" and endpoint.port:
+                status("verifying", "Preparing the website and its browser assets.")
+                try:
+                    await prepare_browser_assets(workspace, source, f"https://{endpoint.host}:{endpoint.port}{endpoint.path}",
+                                                 endpoint.fingerprint)
+                except (OSError, ValueError):
+                    LOGGER.warning("App Builder could not prepare browser assets for %s", job_id)
             agent = scaffold_imported_app(job_id, job["title"], workspace / "agent")
             self.update(job_id, phase="ready", message="Verified and available in Website Apps.",
                         port=endpoint.port, relay_host=endpoint.host, fingerprint=endpoint.fingerprint,
-                        app_entry=endpoint.path, app_view=endpoint.view,
+                        app_entry=endpoint.path, app_view=endpoint.view, app_openapi_path=endpoint.openapi_path,
                         plan=plan.to_dict(), agent=agent, prepared_build=cache, use_saved_plan=False, requested_plan=None)
         except Exception as exc:
             if runner is not None and clean_on_failure:
@@ -452,7 +545,8 @@ class AppBuilds:
         health = job["plan"]["health_path"]
         if health == "/":
             health = job.get("app_entry", "/")
-        return runner.running(job["port"]) and (job["port"] is None or (
+        service_kinds = tuple(service["kind"] for service in job["plan"].get("services") or ())
+        return runner.running(job["port"], service_kinds=service_kinds) and (job["port"] is None or (
             host is not None and certificate.is_file() and verify_http(job["port"], health, certificate, host)
         ))
 
@@ -473,7 +567,7 @@ class AppBuilds:
         try:
             if job["phase"] != "uploading" and job.get("runtime_attempted"):
                 runner = await asyncio.to_thread(DockerRunner, job_id)
-                await asyncio.to_thread(runner.clean)
+                await asyncio.to_thread(runner.clean, remove_data=True)
             await asyncio.to_thread(self._remove_tree, self.path(job_id))
         finally:
             self.removing.discard(job_id)
