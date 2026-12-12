@@ -13,9 +13,10 @@
 RealtimeSTT 1.x fixed the import-time wake-word dependency problem by making
 Porcupine/openWakeWord lazy optional extras. Its core wheel still declares
 ``websockets==16.0`` and upstream PyAudio, which conflicts with the AutoYou
-server's Google ADK runtime and Windows PyAudioWPatch audio binding. Server
-bootstrap/build paths therefore install the wheel without dependencies and
-patch only the installed METADATA for the runtime AutoYou actually ships.
+server's Google ADK runtime and Windows PyAudioWPatch audio binding. Its
+SciPy, SoundFile, and websocket-client pins also predate the versions used by
+the server. Bootstrap and release builds install the wheel without dependencies
+and adjust its installed METADATA for the runtime AutoYou ships.
 """
 from __future__ import annotations
 
@@ -35,6 +36,15 @@ __debug_provenance_f__ = "AUTOYOU-PROVENANCE-F-tenpercent-fd2496a491fa1211157b29
 REALTIMESTT_VERSION = "1.0.4"
 REALTIMESTT_SPEC = f"RealtimeSTT=={REALTIMESTT_VERSION}"
 PATCH_SENTINEL = "AutoYou-RealtimeSTT-Metadata-Patch: 2026-08-08"
+
+# Keep the upstream versions usable and cap the ranges at the versions tested
+# with requirements/voice.txt.
+RUNTIME_REQUIREMENT_REPLACEMENTS = {
+    "Requires-Dist: websockets==16.0": "Requires-Dist: websockets<16,>=15.0.1",
+    "Requires-Dist: scipy==1.17.1": "Requires-Dist: scipy>=1.17.1,<=1.18.1",
+    "Requires-Dist: soundfile==0.13.1": "Requires-Dist: soundfile>=0.13.1,<=0.14.0",
+    "Requires-Dist: websocket-client==1.9.0": "Requires-Dist: websocket-client>=1.9.0,<=1.9.2",
+}
 
 WAKE_EXTRA_NAMES = {
     "openwakeword",
@@ -74,8 +84,8 @@ def patch_metadata_text(text: str) -> tuple[str, bool]:
             changed = True
             continue
 
-        if line == "Requires-Dist: websockets==16.0":
-            output.append("Requires-Dist: websockets<16,>=15.0.1")
+        if replacement := RUNTIME_REQUIREMENT_REPLACEMENTS.get(line):
+            output.append(replacement)
             changed = True
             continue
 

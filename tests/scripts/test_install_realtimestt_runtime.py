@@ -17,9 +17,12 @@ def test_realtimestt_metadata_patch_keeps_server_runtime_legal_and_consistent():
         [
             "Metadata-Version: 2.4",
             "Name: RealtimeSTT",
-            "Version: 1.0.2",
+            "Version: 1.0.4",
             "Requires-Dist: PyAudio==0.2.14",
             "Requires-Dist: websockets==16.0",
+            "Requires-Dist: scipy==1.17.1",
+            "Requires-Dist: soundfile==0.13.1",
+            "Requires-Dist: websocket-client==1.9.0",
             "Requires-Dist: faster-whisper==1.2.1; extra == \"faster-whisper\"",
             "Provides-Extra: porcupine",
             "Requires-Dist: pvporcupine==1.9.5; extra == \"porcupine\"",
@@ -41,7 +44,11 @@ def test_realtimestt_metadata_patch_keeps_server_runtime_legal_and_consistent():
     assert 'Requires-Dist: PyAudioWPatch==0.2.12.8; platform_system == "Windows"' in patched
     assert 'Requires-Dist: PyAudio==0.2.14; platform_system != "Windows"' in patched
     assert "Requires-Dist: websockets<16,>=15.0.1" in patched
+    assert "Requires-Dist: scipy>=1.17.1,<=1.18.1" in patched
+    assert "Requires-Dist: soundfile>=0.13.1,<=0.14.0" in patched
+    assert "Requires-Dist: websocket-client>=1.9.0,<=1.9.2" in patched
     assert "faster-whisper==1.2.1" in patched
     assert "pvporcupine" not in patched.lower()
     assert "openwakeword" not in patched.lower()
     assert installer.PATCH_SENTINEL in patched
+    assert installer.patch_metadata_text(patched) == (patched, False)
