@@ -615,9 +615,12 @@ STDLIB_ROOT="$("$PYTHON_CMD" -c "import sysconfig; print(sysconfig.get_path('std
 if [[ -d "$STDLIB_ROOT" ]]; then
     rm -rf "${FINAL_BACKEND_ROOT}/runtime_stdlib"
     mkdir -p "${FINAL_BACKEND_ROOT}/runtime_stdlib"
+    # Do not ship Python startup hooks from the build machine.
     tar \
         --exclude='site-packages' \
         --exclude='dist-packages' \
+        --exclude='sitecustomize.py' \
+        --exclude='usercustomize.py' \
         --exclude='__pycache__' \
         --exclude='*.pyc' \
         --exclude='*.pyo' \

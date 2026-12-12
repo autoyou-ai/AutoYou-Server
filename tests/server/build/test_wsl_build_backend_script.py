@@ -70,6 +70,8 @@ def test_wsl_build_backend_uses_packaged_runtime_builder_and_hardening():
     assert "--verify-runtime-import autoyou_agents.admin_agent.agent" in text
     assert "--verify-runtime-import autoyou_agents.admin_agent.settings_tools" in text
     assert "--exclude='site-packages'" in text
+    assert "--exclude='sitecustomize.py'" in text
+    assert "--exclude='usercustomize.py'" in text
     assert "--nofollow-imports" in text
     assert '${EXTRA_SOURCES_ARGS[@]+"${EXTRA_SOURCES_ARGS[@]}"}' in text
     assert "--include-sibling-agents" not in text
