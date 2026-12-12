@@ -110,6 +110,10 @@ def _api(data, status: int = 200) -> JSONResponse:
     return JSONResponse(data, status_code=status, headers=NO_STORE)
 
 
+def _upload_chunk_bytes(request: Request) -> int:
+    return REMOTE_UPLOAD_CHUNK_BYTES if request.headers.get(REMOTE_BROWSER_HEADER) else UPLOAD_CHUNK_BYTES
+
+
 def _target_path(path: str) -> str:
     if "\\" in path or any(part in {".", ".."} for part in path.split("/")):
         raise HTTPException(400, "Invalid app path.")
@@ -679,9 +683,10 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
         @app.get("/api/builds")
         async def list_builds(request: Request, capabilities: bool = False):
             _authorize(request)
-            result: dict[str, object] = {"builds": builds.list()}
+            result: dict[str, object] = {"builds": builds.list(include_upload_receipt=capabilities)}
             if capabilities:
                 result["idempotent_uploads"] = True
+                result["upload_chunk_bytes"] = _upload_chunk_bytes(request)
             return _api(result)
 
         @app.post("/api/builds")
@@ -694,7 +699,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
             created = builds.create(kind, value.strip(), payload.get("size", 0), plan=payload.get("plan"),
                                     upload_key=payload.get("upload_key"))
             if kind in {"upload", "archive"}:
-                created["upload_chunk_bytes"] = REMOTE_UPLOAD_CHUNK_BYTES if request.headers.get(REMOTE_BROWSER_HEADER) else UPLOAD_CHUNK_BYTES
+                created["upload_chunk_bytes"] = _upload_chunk_bytes(request)
             return _api(created, 202)
 
         @app.get("/api/builds/{job_id}")

@@ -2692,6 +2692,125 @@ def test_preview_rebases_credentialed_absolute_rpc_requests(tmp_path, monkeypatc
     assert all(headers["connect-protocol-version"] == "1" and "cookie" not in headers for _, headers in forwarded)
 
 
+def test_paired_browser_resumes_folder_upload_after_reopening(tmp_path, monkeypatch):
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse
+
+    from autoyou_agents.shared_tools import scheduler_mission_control
+
+    playwright_api = pytest.importorskip("playwright.sync_api")
+    project = tmp_path / "Fixture"
+    (project / "data").mkdir(parents=True)
+    (project / "index.html").write_text("<!doctype html><h1>Project recovered</h1>", encoding="utf-8")
+    contents = hashlib.shake_256(b"app-builder-transfer-fixture").digest(96 * 1024)
+    (project / "data" / "sample.bin").write_bytes(contents)
+    manager = builds.AppBuilds(tmp_path / "builds")
+
+    def authenticated(*_args):
+        return {"authenticated": True}
+
+    monkeypatch.setattr(website, "_describe_chat_auth_state", authenticated)
+    monkeypatch.setattr(scheduler_mission_control, "_describe_chat_auth_state", authenticated)
+    mounted = FastAPI()
+    mounted.mount(website.BASE.rstrip("/"), website.create_app(manager))
+    interrupted_link = threading.Event()
+    interrupted_link.set()
+
+    @mounted.middleware("http")
+    async def interrupt_upload(request: Request, call_next):
+        if (interrupted_link.is_set() and request.method == "PUT" and request.url.path.endswith("/upload")
+                and request.query_params.get("offset") != "0"):
+            return JSONResponse({"detail": "Connection interrupted."}, status_code=503)
+        return await call_next(request)
+
+    with playwright_api.sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("requires the optional Playwright Chromium browser")
+        with serve(mounted) as port, playwright.chromium.launch() as browser:
+            context = browser.new_context(extra_http_headers=OWN_REMOTE)
+            url = f"http://127.0.0.1:{port}{website.BASE}"
+            checkpoint = source.REMOTE_UPLOAD_CHUNK_BYTES
+            first = context.new_page()
+            first.goto(url)
+            with first.expect_response(f"**/upload?offset={checkpoint}") as unavailable:
+                first.locator("#folder-input").set_input_files(str(project))
+            assert unavailable.value.status == 503
+            interrupted, = manager.list()
+            assert interrupted["phase"] == "uploading" and interrupted["uploaded"] == checkpoint
+            first.close()
+
+            def different_computer(route):
+                response = route.fetch()
+                data = response.json()
+                for build in data["builds"]:
+                    build["upload_receipt"] = "0" * 64
+                route.fulfill(response=response, json=data)
+
+            other = context.new_page()
+            wrong_computer_requests = []
+
+            def record_writes(request):
+                if request.method in {"POST", "PUT"}:
+                    wrong_computer_requests.append(request.method)
+
+            other.on("request", record_writes)
+            other.route("**/api/builds?capabilities=true", different_computer)
+            other.goto(url)
+            other.wait_for_load_state("networkidle")
+            with other.expect_response("**/api/builds?capabilities=true"):
+                pass
+            assert wrong_computer_requests == []
+            assert manager.list()[0]["uploaded"] == checkpoint
+            other.close()
+
+            interrupted_link.clear()
+            resumed = context.new_page()
+            with resumed.expect_response(f"**/upload?offset={checkpoint}") as next_chunk:
+                resumed.goto(url)
+            assert next_chunk.value.status == 200
+            assert next_chunk.value.json() == {"uploaded": checkpoint * 2}
+            playwright_api.expect(resumed.get_by_role("link", name="Open app")).to_be_visible()
+            playwright_api.expect(resumed.locator("#notice")).to_have_text("Project submitted. Track it in Your builds.")
+            assert resumed.evaluate("uploadCache()") is None
+            resumed.get_by_role("link", name="Open app").click()
+            playwright_api.expect(resumed.frame_locator("iframe").get_by_role("heading", name="Project recovered")).to_be_visible()
+
+    job, = manager.list()
+    assert job["id"] == interrupted["id"] and job["model_calls"] == 0
+    assert (manager.path(job["id"]) / "source/Fixture/data/sample.bin").read_bytes() == contents
+
+
+def test_removing_a_partial_upload_blocks_resume_and_finish(tmp_path, monkeypatch):
+    manager = builds.AppBuilds(tmp_path / "builds")
+    job_id = manager.create("upload", "Fixture", 1)["id"]
+    manager.upload(job_id, 0, b"x")
+    start_removal = threading.Event()
+    finish_removal = threading.Event()
+    remove_tree = manager._remove_tree
+
+    def wait_to_remove(path):
+        start_removal.set()
+        assert finish_removal.wait(timeout=5)
+        remove_tree(path)
+
+    monkeypatch.setattr(manager, "_remove_tree", wait_to_remove)
+
+    async def remove_while_reconnecting():
+        removal = asyncio.create_task(manager.remove(job_id))
+        try:
+            assert await asyncio.to_thread(start_removal.wait, 5)
+            with pytest.raises(source.BuildError, match="being removed"):
+                manager.upload(job_id, 0, b"x")
+            with pytest.raises(source.BuildError, match="being removed"):
+                manager.finish_upload(job_id)
+        finally:
+            finish_removal.set()
+            await removal
+
+    asyncio.run(remove_while_reconnecting())
+    assert manager.list() == []
+
+
 def test_browser_storage_is_bounded_and_scoped_to_one_launch(tmp_path):
     manager = builds.AppBuilds(tmp_path / "builds")
     job_id = manager.create("upload", "Fixture", 64)["id"]
@@ -2773,12 +2892,20 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
     })
     with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
         upload = {"kind": "upload", "source": "Fixture", "size": len(payload), "upload_key": "b" * 32}
-        assert client.get("/api/builds?capabilities=true").json()["idempotent_uploads"] is True
+        capabilities = "/api/builds?capabilities=true"
+        assert client.get(capabilities).json()["idempotent_uploads"] is True
+        assert client.get(capabilities).json()["upload_chunk_bytes"] == source.REMOTE_UPLOAD_CHUNK_BYTES
         assert client.post("/api/builds", json={**upload, "upload_key": "../invalid"}).status_code == 422
         created = client.post("/api/builds", json=upload)
         assert created.status_code == 202
         assert created.json()["upload_chunk_bytes"] == 32 * 1024
         assert "upload_key" not in created.json()
+        receipt = created.json()["upload_receipt"]
+        assert re.fullmatch("[0-9a-f]{64}", receipt)
+        cached_job, = client.get(capabilities).json()["builds"]
+        assert cached_job["upload_receipt"] == receipt and "upload_key" not in cached_job
+        assert "upload_receipt" not in client.get("/api/builds").json()["builds"][0]
+        assert client.get(capabilities, headers=SHARED_REMOTE).status_code == 403
         job_id = created.json()["id"]
         path = f"/api/builds/{job_id}"
         first = client.put(f"{path}/upload?offset=0", content=payload[:8])
@@ -2794,6 +2921,7 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
         assert client.post(f"{path}/finish").status_code == 202
         job = wait_ready(client, path)
         assert client.post(f"{path}/finish").json()["id"] == job_id
+        assert "upload_receipt" not in client.get(capabilities).json()["builds"][0]
         assert len(client.get("/api/builds").json()["builds"]) == 1
         assert job["model_calls"] == 0
         generated = manager.path(job_id) / "agent" / job["agent_name"] / "agent.py"
