@@ -21,6 +21,7 @@ NGINX_IMAGE = re.compile(
     r"(?:docker\.io/library/)?nginx(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?"
     r"(?:@sha256:[0-9a-f]{64})?(?:\s+[Aa][Ss]\s+[A-Za-z0-9_-]+)?"
 )
+FRONTEND_API_PREFIX = r"/(?:[A-Za-z0-9][A-Za-z0-9_-]{0,62}/){1,4}"
 RUNNER_ENV = {"HOST": "0.0.0.0", "PYTHONUNBUFFERED": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "BROWSER": "none"}
 RECIPE_ENVIRONMENT = {"NODE_ENV": ("production", "development", "test"), "PYTHONDONTWRITEBYTECODE": ("1",)}
 APP_SERVICE_FIELDS = {
@@ -246,20 +247,28 @@ def _read_recipe(instructions: list[tuple[str, str]], context: Path, versions: d
     return recipe
 
 
-def _nginx_document_root(recipe: Recipe, instructions: list[tuple[str, str]]) -> str:
+def _nginx_output(recipe: Recipe, instructions: list[tuple[str, str]], *, with_proxy: bool) -> tuple[str, str]:
     if recipe.stack != "node" or not recipe.build or not NGINX_IMAGE.fullmatch(instructions[0][1]):
         raise ValueError("Static Docker recipes need a Node build stage followed by Nginx")
     directory = ""
+    config = ""
     for instruction, value in instructions[1:]:
         if instruction in {"LABEL", "MAINTAINER"} or (instruction == "EXPOSE" and value in {"80", "80/tcp"}):
             continue
         if instruction == "CMD" and value.startswith("[") and _arguments(value) == ["nginx", "-g", "daemon off;"]:
             continue
-        if instruction != "COPY" or directory:
+        if instruction != "COPY":
             raise ValueError("The Nginx stage requires a custom runtime")
+        if with_proxy and not config and not value.startswith("--"):
+            source, destination = _arguments(value)
+            if destination != "/etc/nginx/conf.d/default.conf":
+                raise ValueError("The Nginx stage must replace its default site configuration")
+            config = _relative(source)
+            continue
         selector, assets = value.split(maxsplit=1)
         valid_stages = {"0", recipe.alias.lower()} - {""}
-        if not selector.startswith("--from=") or selector.removeprefix("--from=").lower() not in valid_stages:
+        if (directory or not selector.startswith("--from=")
+                or selector.removeprefix("--from=").lower() not in valid_stages):
             raise ValueError("The Nginx stage must copy from the Node build stage")
         source, destination = _arguments(assets)
         if destination.rstrip("/") != "/usr/share/nginx/html":
@@ -267,81 +276,192 @@ def _nginx_document_root(recipe: Recipe, instructions: list[tuple[str, str]]) ->
         directory = _relative(PurePosixPath(source).relative_to(recipe.workdir).as_posix())
         if directory == ".":
             raise ValueError("The Nginx stage must publish a dedicated build output directory")
-    if not directory:
+    if not directory or (with_proxy and not config):
         raise ValueError("The Nginx stage does not publish a build output")
-    return directory
+    return directory, config
+
+
+def _nginx_directives(source: str) -> dict[str, str]:
+    directives = {}
+    *statements, tail = source.split(";")
+    if tail.strip():
+        raise ValueError("Incomplete Nginx directive")
+    for statement in statements:
+        kind, *arguments = statement.split()
+        if kind == "proxy_set_header" and arguments:
+            kind += f" {arguments.pop(0).lower()}"
+        if not arguments or kind in directives:
+            raise ValueError("Ambiguous Nginx directive")
+        directives[kind] = " ".join(arguments)
+    return directives
+
+
+def _nginx_routes(path: Path, backend_name: str, port: int) -> dict:
+    with path.open("rb") as stream:
+        data = stream.read(MAX_METADATA_BYTES + 1)
+    if len(data) > MAX_METADATA_BYTES:
+        raise ValueError("Nginx configuration exceeds the metadata limit")
+    content = re.sub(r"#[^\n]*", "", data.decode("utf-8"))
+    server = re.fullmatch(r"\s*server\s*\{(.*)\}\s*", content, re.DOTALL)
+    if not server:
+        raise ValueError("The frontend needs one Nginx server block")
+    blocks = re.compile(r"\blocation\s+(/[^\s{}]*)\s*\{([^{}]*)\}")
+    routes = blocks.findall(server[1])
+    paths = dict(routes)
+    prefixes = paths.keys() - {"/"}
+    if len(routes) != 2 or "/" not in paths or len(prefixes) != 1:
+        raise ValueError("The frontend needs one static location and one API location")
+    prefix = prefixes.pop()
+    if not re.fullmatch(FRONTEND_API_PREFIX, prefix):
+        raise ValueError("The frontend API location must be a local path with a trailing slash")
+    settings = _nginx_directives(blocks.sub("", server[1]))
+    static = _nginx_directives(paths["/"])
+    fallback = static.pop("try_files", "")
+    if (settings.pop("listen", "80") not in {"80", "80 default_server"}
+            or settings.pop("server_name", "_") not in {"_", "localhost"}
+            or fallback not in {"", "$uri =404", "$uri $uri/ =404", "$uri /index.html", "$uri $uri/ /index.html"}):
+        raise ValueError("The frontend requires custom web server settings")
+    for directives in (settings, static):
+        if (directives.pop("root", "/usr/share/nginx/html") != "/usr/share/nginx/html"
+                or directives.pop("index", "index.html") not in {"index.html", "index.html index.htm"}
+                or directives):
+            raise ValueError("The frontend requires custom document settings")
+    api = _nginx_directives(paths[prefix])
+    destination = api.pop("proxy_pass", "")
+    upstream = f"http://{backend_name}:{port}"
+    if destination not in {upstream, upstream + "/"}:
+        raise ValueError("The frontend must proxy to the declared Compose API")
+    headers = {
+        "proxy_http_version": {"1.1"}, "proxy_buffering": {"off"},
+        "proxy_set_header host": {"$host", "$http_host"},
+        "proxy_set_header upgrade": {"$http_upgrade"},
+        "proxy_set_header connection": {'"upgrade"', "upgrade"},
+        "proxy_set_header x-real-ip": {"$remote_addr"},
+        "proxy_set_header x-forwarded-for": {"$proxy_add_x_forwarded_for"},
+        "proxy_set_header x-forwarded-proto": {"$scheme"},
+    }
+    if any(value not in headers.get(name, ()) for name, value in api.items()):
+        raise ValueError("The Nginx API location requires a custom proxy")
+    return {"api_prefix": prefix, "strip_prefix": destination.endswith("/"), "spa": fallback.endswith(" /index.html")}
+
+
+def _deployment_recipe(source: Path, service: dict) -> tuple[str, Path, list[tuple[str, str]], list[int]]:
+    build = service.get("build", ".")
+    if isinstance(build, str):
+        build = {"context": build}
+    if not isinstance(build, dict) or build.keys() - {"context", "dockerfile"}:
+        raise ValueError("Docker recipe requires a custom build context")
+    base = _relative(build.get("context", "."))
+    context = (source / base).resolve(strict=True)
+    if not context.is_dir() or not context.is_relative_to(source.resolve()):
+        raise ValueError("Docker recipe context must be inside the project")
+    filename = _relative(build.get("dockerfile", "Dockerfile"))
+    if "dockerfile" not in build and not (context / filename).is_file() and (context / "Containerfile").is_file():
+        filename = "Containerfile"
+    path = (context / filename).resolve(strict=True)
+    if not path.is_file() or not path.is_relative_to(context):
+        raise ValueError("Docker recipe must be inside its build context")
+    instructions = _instructions(path)
+    stages = [index for index, (kind, _) in enumerate(instructions) if kind == "FROM"]
+    return base, context, instructions, stages
+
+
+def _recipe_fields(recipe: Recipe, base: str) -> dict:
+    return {"workdir": base, "runtime_version": recipe.runtime_version, "install": recipe.install,
+            "build": recipe.build, "native_toolchain": recipe.native_toolchain,
+            "environment": {key: value for key, value in recipe.environment.items() if key in RECIPE_ENVIRONMENT}}
+
+
+def _dependencies(service: dict) -> set[str]:
+    dependencies = service.get("depends_on", [])
+    if not isinstance(dependencies, (list, dict)) or any(not isinstance(name, str) for name in dependencies):
+        raise ValueError("Docker Compose needs named app dependencies")
+    return set(dependencies)
+
+
+def _web_plan(recipe: Recipe, base: str, service: dict, source: Path) -> dict:
+    if service.keys() - APP_SERVICE_FIELDS or ("working_dir" in service and PurePosixPath(service["working_dir"]) != recipe.workdir):
+        raise ValueError("Docker Compose requires custom app settings")
+    _set_environment(recipe, _runtime_environment(service.get("environment", {})))
+    port = _compose_port(service)
+    declared_port = recipe.environment.get("PORT")
+    if port is None and len(recipe.ports) == 1:
+        port = next(iter(recipe.ports))
+    if port is None and not recipe.ports and declared_port is not None:
+        port = _tcp_port(declared_port)
+    if port is None or (declared_port is not None and _tcp_port(declared_port) != port):
+        raise ValueError("Docker recipe needs one app port")
+    entrypoint = _arguments(service["entrypoint"]) if "entrypoint" in service else recipe.entrypoint
+    command = _arguments(service["command"]) if "command" in service else ([] if "entrypoint" in service else recipe.command)
+    run = [*entrypoint, *command]
+    if recipe.stack == "python" and run and run[0] in PYTHON_SERVERS:
+        run = ["python", "-m", *run]
+    plan = {**_recipe_fields(recipe, base), "stack": recipe.stack, "mode": "web", "run": run, "port": port}
+    if service:
+        dependencies = _dependencies(service)
+        companions = [item for item in discover_services(source) if item.name in dependencies] if dependencies else []
+        if {item.name for item in companions} != dependencies:
+            raise ValueError("Docker Compose needs an unsupported dependency")
+        plan["services"] = [asdict(item) for item in companions]
+    return plan
+
+
+def _static_plan(service: dict, recipe_data: tuple, versions: dict[str, set[str]], *, with_proxy: bool = False):
+    base, context, instructions, stages = recipe_data
+    fields = NGINX_SERVICE_FIELDS | ({"depends_on"} if with_proxy else set())
+    if service.keys() - fields or _compose_port(service, minimum=1) not in {None, 80}:
+        raise ValueError("Docker Compose requires custom frontend settings")
+    runtime_index = stages[-1]
+    recipe = _read_recipe(instructions[:runtime_index], context, versions)
+    directory, config = _nginx_output(recipe, instructions[runtime_index:], with_proxy=with_proxy)
+    plan = {**_recipe_fields(recipe, base), "stack": recipe.stack, "mode": "static", "directory": directory,
+            "port": _tcp_port(recipe.environment.get("PORT", "8000"))}
+    return plan, config
+
+
+def _split_plan(source: Path, entries: dict, apps: dict, versions: dict[str, set[str]]) -> dict:
+    recipes = {name: _deployment_recipe(source, service) for name, service in apps.items()}
+    frontend_names = [name for name, data in recipes.items() if len(data[3]) == 2]
+    if len(frontend_names) != 1:
+        raise ValueError("Expected one Node-to-Nginx frontend and one Compose API")
+    frontend_name = frontend_names[0]
+    backend_name = next(name for name in apps if name != frontend_name)
+    if (not isinstance(backend_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", backend_name)
+            or _dependencies(apps[frontend_name]) - {backend_name}):
+        raise ValueError("The frontend must depend only on its API")
+    base, context, instructions, _ = recipes[backend_name]
+    backend = _web_plan(_read_recipe(instructions, context, versions), base, apps[backend_name], source)
+    known = apps.keys() | {item["name"] for item in backend["services"]}
+    if any(name not in known and (not isinstance(item, dict) or not item.get("profiles"))
+           for name, item in entries.items()):
+        raise ValueError("The Compose project needs additional workloads")
+    plan, config = _static_plan(apps[frontend_name], recipes[frontend_name], versions, with_proxy=True)
+    context = recipes[frontend_name][1]
+    path = (context / config).resolve(strict=True)
+    if not path.is_file() or not path.is_relative_to(context):
+        raise ValueError("Nginx configuration must be inside its build context")
+    for field in ("stack", "mode", "port"):
+        plan.pop(field)
+    backend["frontend"] = {**plan, **_nginx_routes(path, backend_name, backend["port"])}
+    return backend
 
 
 def dockerfile_plan(source: Path, versions: dict[str, set[str]]) -> dict | None:
-    """Read a single service and recipe that map to the existing app workload."""
+    """Translate supported Docker deployment layouts without building their images."""
     try:
         compose = compose_manifest(source)
         entries = compose.get("services")
-        apps = ([entry for entry in entries.values() if isinstance(entry, dict) and "build" in entry]
-                if isinstance(entries, dict) else [])
-        if len(apps) > 1 or (apps and "include" in compose):
+        apps = ({name: entry for name, entry in entries.items() if isinstance(entry, dict) and "build" in entry}
+                if isinstance(entries, dict) else {})
+        if len(apps) > 2 or (apps and "include" in compose):
             return None
-        service = apps[0] if apps else {}
-        if service.keys() - APP_SERVICE_FIELDS:
-            return None
-        build = service.get("build", ".")
-        if isinstance(build, str):
-            build = {"context": build}
-        if not isinstance(build, dict) or build.keys() - {"context", "dockerfile"}:
-            return None
-        base = _relative(build.get("context", "."))
-        context = (source / base).resolve(strict=True)
-        if not context.is_dir() or not context.is_relative_to(source.resolve()):
-            return None
-        filename = _relative(build.get("dockerfile", "Dockerfile"))
-        if "dockerfile" not in build and not (context / filename).is_file() and (context / "Containerfile").is_file():
-            filename = "Containerfile"
-        path = (context / filename).resolve(strict=True)
-        if not path.is_file() or not path.is_relative_to(context):
-            return None
-        instructions = _instructions(path)
-        stages = [index for index, (kind, _) in enumerate(instructions) if kind == "FROM"]
+        if len(apps) == 2:
+            return _split_plan(source, entries, apps, versions)
+        service = next(iter(apps.values()), {})
+        data = _deployment_recipe(source, service)
+        base, context, instructions, stages = data
         if len(stages) == 2:
-            if service.keys() - NGINX_SERVICE_FIELDS or _compose_port(service, minimum=1) not in {None, 80}:
-                return None
-            runtime_stage = stages[-1]
-            recipe = _read_recipe(instructions[:runtime_stage], context, versions)
-            directory = _nginx_document_root(recipe, instructions[runtime_stage:])
-            return {"stack": recipe.stack, "mode": "static", "workdir": base, "directory": directory,
-                    "runtime_version": recipe.runtime_version, "install": recipe.install, "build": recipe.build,
-                    "native_toolchain": recipe.native_toolchain,
-                    "port": _tcp_port(recipe.environment.get("PORT", "8000")),
-                    "environment": {key: value for key, value in recipe.environment.items() if key in RECIPE_ENVIRONMENT}}
-        recipe = _read_recipe(instructions, context, versions)
-        if "working_dir" in service and PurePosixPath(service["working_dir"]) != recipe.workdir:
-            return None
-        _set_environment(recipe, _runtime_environment(service.get("environment", {})))
-        port = _compose_port(service)
-        declared_port = recipe.environment.get("PORT")
-        if port is None and len(recipe.ports) == 1:
-            port = next(iter(recipe.ports))
-        if port is None and not recipe.ports and declared_port is not None:
-            port = _tcp_port(declared_port)
-        if port is None or (declared_port is not None and _tcp_port(declared_port) != port):
-            return None
-        entrypoint = _arguments(service["entrypoint"]) if "entrypoint" in service else recipe.entrypoint
-        command = _arguments(service["command"]) if "command" in service else ([] if "entrypoint" in service else recipe.command)
-        run = [*entrypoint, *command]
-        if recipe.stack == "python" and run and run[0] in PYTHON_SERVERS:
-            run = ["python", "-m", *run]
-
-        plan = {"stack": recipe.stack, "mode": "web", "workdir": base, "runtime_version": recipe.runtime_version,
-                "install": recipe.install, "build": recipe.build, "run": run, "port": port,
-                "native_toolchain": recipe.native_toolchain,
-                "environment": {key: value for key, value in recipe.environment.items() if key in RECIPE_ENVIRONMENT}}
-        if apps:
-            dependencies = service.get("depends_on", [])
-            if not isinstance(dependencies, (list, dict)) or any(not isinstance(name, str) for name in dependencies):
-                return None
-            companions = [item for item in discover_services(source) if item.name in dependencies]
-            if {item.name for item in companions} != set(dependencies):
-                return None
-            plan["services"] = [asdict(item) for item in companions]
-        return plan
+            return _static_plan(service, data, versions)[0]
+        return _web_plan(_read_recipe(instructions, context, versions), base, service, source)
     except (OSError, ValueError, TypeError, RecursionError):
         return None

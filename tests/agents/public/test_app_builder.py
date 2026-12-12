@@ -104,6 +104,177 @@ def wait_ready(client, path, seconds=60):
     pytest.fail(f"Timed out waiting for build {path}")
 
 
+def compose_frontend_files(*, strip_api=True):
+    upstream = "/" if strip_api else ""
+    return {
+        "README.md": "# Example full-stack app\n\nStart the frontend and API with Docker Compose.\n",
+        "compose.yaml": """services:
+  frontend:
+    build: ./frontend
+    ports:
+      - "8081:80"
+    depends_on:
+      - api
+  api:
+    build: ./backend
+    expose:
+      - "8000"
+""",
+        "frontend/Dockerfile": """FROM node:22-bookworm-slim AS build
+WORKDIR /app
+COPY package.json ./
+RUN npm install
+COPY . .
+RUN npm run build
+FROM nginx:alpine
+COPY --from=build /app/dist /usr/share/nginx/html
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+""",
+        "frontend/nginx.conf": f"""server {{
+    listen 80;
+    root /usr/share/nginx/html;
+    index index.html;
+    location / {{
+        try_files $uri $uri/ /index.html;
+    }}
+    location /api/ {{
+        proxy_pass http://api:8000{upstream};
+        proxy_set_header Host $host;
+    }}
+}}
+""",
+        "frontend/package.json": '{"name":"compose-fixture","scripts":{"build":"node build.cjs"},"dependencies":{"is-number":"7.0.0"}}',
+        "frontend/build.cjs": """const fs = require('node:fs');
+if (!require('is-number')(3)) throw new Error('Frontend package missing');
+fs.mkdirSync('dist/assets', {recursive: true});
+fs.writeFileSync('dist/index.html', '<main>Compose frontend</main><script src="/assets/client.js"></script>');
+fs.writeFileSync('dist/assets/client.js', 'fetch("/api/state").then(r => r.json()).then(x => document.body.dataset.count = x.count);');
+""",
+        "backend/Dockerfile": """FROM python:3.12-slim-bookworm
+WORKDIR /app
+COPY . .
+EXPOSE 8000
+CMD ["python", "server.py"]
+""",
+        "backend/server.py": """from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json, os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+state = Path(os.environ["DATA_DIR"]) / "count"
+
+class Handler(BaseHTTPRequestHandler):
+    def respond(self, *, increment=False):
+        path = urlsplit(self.path).path
+        if path not in {"/", "/state", "/api/", "/api/state"}:
+            self.send_error(404)
+            return
+        count = int(state.read_text()) if state.exists() else 0
+        if increment:
+            count += 1
+            state.write_text(str(count))
+        body = json.dumps({"count": count, "path": path}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.respond()
+
+    def do_POST(self):
+        self.respond(increment=True)
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+""",
+    }
+
+
+def write_compose_frontend(tmp_path, *, strip_api=True):
+    for name, content in compose_frontend_files(strip_api=strip_api).items():
+        destination = tmp_path / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(content, encoding="ascii")
+
+
+@pytest.mark.parametrize("strip_api", [True, False])
+def test_compose_plans_a_frontend_and_private_api(tmp_path, strip_api):
+    write_compose_frontend(tmp_path, strip_api=strip_api)
+    plan = detect_plan(tmp_path)
+    assert (plan.stack, plan.mode, plan.workdir, plan.port) == ("python", "web", "backend", 8000)
+    frontend = plan.frontend
+    assert (frontend.workdir, frontend.directory, frontend.api_prefix) == ("frontend", "dist", "/api/")
+    assert frontend.strip_prefix is strip_api
+    assert frontend.build == ["npm", "run", "build"]
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).frontend == frontend
+
+
+def test_compose_frontend_cannot_proxy_an_undeclared_service(tmp_path):
+    write_compose_frontend(tmp_path)
+    config = tmp_path / "frontend/nginx.conf"
+    config.write_text(config.read_text().replace("http://api:8000/", "http://other:8000/"))
+    assert detect_plan(tmp_path) is None
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+@pytest.mark.parametrize("strip_api", [True, False])
+def test_compose_frontend_serves_its_api_and_restores_both_parts(tmp_path, monkeypatch, strip_api):
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    files = compose_frontend_files(strip_api=strip_api)
+    if not strip_api:
+        files["frontend/Dockerfile"] = files["frontend/Dockerfile"].replace("RUN npm install", "RUN npm ci")
+        files["backend/server.py"] = files["backend/server.py"].replace('"/api/"', '"/api/healthz"')
+    data = folder_upload({f"Compose demo/{name}": value.encode("ascii") for name, value in files.items()})
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        created = client.post("/api/builds", json={"kind": "upload", "source": "Compose demo", "size": len(data)})
+        assert created.status_code == 202, created.text
+        job_id = created.json()["id"]
+        status = f"/api/builds/{job_id}"
+        runner = DockerRunner(job_id)
+
+        def preview_root(launch):
+            page = client.get(launch)
+            assert page.status_code == 200
+            return re.search(r'<iframe[^>]+src="([^"]+)"', page.text)[1].removeprefix("/agent/app_builder_agent")
+
+        try:
+            assert client.put(status + "/upload?offset=0", content=data).status_code == 200
+            assert client.post(status + "/finish").status_code == 202
+            job = wait_ready(client, status, seconds=220)
+            assert job["model_calls"] == 0
+            launch = job["launch_path"].removeprefix("/agent/app_builder_agent")
+            preview = preview_root(launch)
+            assert "<main>Compose frontend</main>" in client.get(preview).text
+            assert "<main>Compose frontend</main>" in client.get(preview + "dashboard").text
+            assert 'fetch("/api/state")' in client.get(preview + "assets/client.js").text
+            expected_path = "/state" if strip_api else "/api/state"
+            assert client.post(preview + "api/state").json() == {"count": 1, "path": expected_path}
+            assert runner.docker("port", runner.name) == ""
+            assert runner.docker("port", runner.frontend_name) == ""
+            record = manager.read(job_id)
+            assert record["runtime_health_path"] == ("/api/" if strip_api else "/api/healthz")
+            assert record["plan"]["frontend"]["install"][:2] == ["npm", "install"]
+            cache = record["prepared_build"]
+            assert cache["archive"] and cache["frontend"]
+            assert client.get(status + "/verify").json()["ready"] is True
+            runner.docker("stop", "--time", "3", runner.name, timeout=25)
+
+            def fail_prepare(*_args, **_kwargs):
+                raise AssertionError("The saved frontend and backend should restart without a rebuild")
+
+            monkeypatch.setattr(DockerRunner, "prepare", fail_prepare)
+            assert client.get(launch, follow_redirects=False).status_code == 303
+            wait_ready(client, status, seconds=95)
+            restored = preview_root(launch)
+            assert restored != preview
+            assert "<main>Compose frontend</main>" in client.get(restored).text
+            assert client.get(restored + "api/state").json() == {"count": 1, "path": expected_path}
+        finally:
+            runner.clean(remove_data=True)
+
+
 @pytest.mark.parametrize(("requirement", "version"), [
     ("^8.2", "8.4"),
     ("~8.3.0", "8.3"),

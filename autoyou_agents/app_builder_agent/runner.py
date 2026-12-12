@@ -36,15 +36,19 @@ from shared.secure_storage import SecureStorageError, load_secure_json, save_sec
 from .broker import BROKER
 from .php_runtime import LARAVEL_APP_KEY, LARAVEL_INITIALIZE, PHP_RECIPE_LABEL, php_image_recipe
 from .plan import (BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, DEFAULT_IMAGE_VERSIONS, IMAGES, MAVEN_APP, NATIVE_APP,
-                   RUNNER_USER_BIN, UV_ENV_DIR, BuildPlan)
+                   RUNNER_USER_BIN, UV_ENV_DIR, BuildPlan, FrontendPlan)
 from .services import MYSQL_SERVICES, SERVICE_VERSIONS, CompanionService, service_password
-from .source import BuildError, project_tar
+from .source import MAX_SOURCE_BYTES, BuildError, extract_archive, project_tar
+from .static_site import verify_static_site
 
 
 LOG_BYTES = 20_000
 MAX_PREPARED_BYTES = 512 * 1024 * 1024
 MAX_OPENAPI_BYTES = 1024 * 1024
 PREPARED_NAME = re.compile(r"prepared-[a-f0-9]{16}\.tar\.gz")
+FRONTEND_NAME = re.compile(r"frontend-[a-f0-9]{16}\.tar")
+FRONTEND_IMAGE = "nginx:stable-alpine"
+MAX_FRONTEND_ARCHIVE_BYTES = MAX_SOURCE_BYTES + 32 * 1024 * 1024
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 DJANGO_SIGNING_KEY = re.compile(r"autoyou-django-[a-f0-9]{64}")
 DOCKER_LABEL = "com.autoyou.app-builder"
@@ -122,6 +126,48 @@ class SelectArtifact {
 CONTAINER_LIMITS = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                     "--read-only", "--init", "--log-driver", "local",
                     "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--log-opt", "compress=false"]
+FRONTEND_CONFIG = """
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log stderr warn;
+events {{ worker_connections 64; }}
+http {{
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    server_tokens off;
+    access_log off;
+    client_body_temp_path /tmp/client;
+    proxy_temp_path /tmp/proxy;
+    fastcgi_temp_path /tmp/fastcgi;
+    uwsgi_temp_path /tmp/uwsgi;
+    scgi_temp_path /tmp/scgi;
+    client_max_body_size 2m;
+    map $http_upgrade $connection_upgrade {{
+        default upgrade;
+        '' close;
+    }}
+    server {{
+        listen {port};
+        root /site;
+        index index.html;
+        disable_symlinks on;
+        absolute_redirect off;
+        location / {{
+            try_files $uri $uri/ {fallback};
+        }}
+        location {prefix} {{
+            proxy_pass http://{backend}{rewrite};
+            proxy_http_version 1.1;
+            proxy_set_header Host $http_host;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_buffering off;
+            proxy_ignore_headers X-Accel-Redirect;
+            proxy_read_timeout 300s;
+        }}
+    }}
+}}
+"""
 POSTGRES_HEALTH = 'pg_isready -q -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 POSTGRES_SETUP = r'''
 psql --no-psqlrc --quiet --host /var/run/postgresql --username "$POSTGRES_USER" --dbname postgres \
@@ -297,6 +343,12 @@ class DockerCommandError(BuildError):
         self.output = output
 
 
+class FrontendBuildError(BuildError):
+    def __init__(self, cause: BuildError):
+        super().__init__(f"The frontend build failed. {cause}")
+        self.cause = cause
+
+
 @dataclass(frozen=True)
 class AppEndpoint:
     port: int | None
@@ -305,6 +357,7 @@ class AppEndpoint:
     view: str = "web"
     host: str = LOOPBACK
     openapi_path: str = ""
+    health_path: str = ""
 
 
 def _project_listeners(output: str, project_ip: str) -> dict[int, str]:
@@ -425,6 +478,9 @@ class DockerRunner:
         self.name = f"autoyou-app-{job_id}"
         self.relay = relay_name(job_id)
         self.loopback_bridge = f"{self.name}-loopback"
+        self.frontend_name = f"{self.name}-frontend"
+        self.frontend_archive = ""
+        self.prepared_frontend: FrontendPlan | None = None
         self.network = f"{self.name}-net"
         self.data_volume = f"{self.name}-data"
         self.preview_network = os.getenv(PREVIEW_NETWORK_ENV, "").strip()
@@ -587,6 +643,7 @@ class DockerRunner:
 
     def clean(self, *, remove_data: bool = False) -> None:
         self._remove("container", self.relay)
+        self._remove("container", self.frontend_name)
         self._remove("container", self.loopback_bridge)
         self._remove("container", self.name)
         for kind in SERVICE_VERSIONS:
@@ -625,7 +682,7 @@ class DockerRunner:
             raise BuildError("A Docker container is disconnected from its App Builder network.") from exc
 
     def _relay(self, plan: BuildPlan, *, building: bool, tls: tuple[str, str] | None = None,
-               image: str = IMAGES["python"], project_port: int | None = None) -> None:
+               image: str = IMAGES["python"], project_port: int | None = None, project_container: str = "") -> None:
         network = "bridge"
         if building:
             options = ["--env", "BUILD_PROXY=1", "--env", f"BUILD_STACK={plan.stack}"]
@@ -640,7 +697,8 @@ class DockerRunner:
         self.docker("run", "-d", "--name", self.relay, "--label", f"{DOCKER_LABEL}={self.name}", "--network", network,
                     "--pull", "never",
                     *CONTAINER_LIMITS, "--user", RUNNER_USER, "--memory", "128m", "--pids-limit", "48", "--cpus", "0.5", *options,
-                    "--env", f"PROJECT_IP={self._network_ip(self.name)}", "--env", f"PROJECT_PORT={project_port or plan.port}",
+                    "--env", f"PROJECT_IP={self._network_ip(project_container or self.name)}",
+                    "--env", f"PROJECT_PORT={project_port or plan.port}",
                     image, "python", "-B", "-c", BROKER)
         self.docker("network", "connect", self.network, self.relay)
         if building:
@@ -980,6 +1038,23 @@ class DockerRunner:
             raise RuntimeUnavailable(f"Could not prepare {manager} {version}. {exc}") from exc
 
     def prepare(self, source: Path, plan: BuildPlan, workspace: Path, update) -> None:
+        if not plan.frontend:
+            self.frontend_archive = ""
+            self.prepared_frontend = None
+        elif self.prepared_frontend != plan.frontend or self._frontend_artifact(workspace) is None:
+            update("preparing", "Preparing the separate frontend build.")
+            frontend = plan.frontend.node_plan()
+            try:
+                self._prepare_workload(source, frontend, workspace, update)
+                self._save_frontend(frontend, workspace)
+            except RuntimeUnavailable:
+                raise
+            except BuildError as exc:
+                raise FrontendBuildError(exc) from exc
+            self.prepared_frontend = plan.frontend
+        self._prepare_workload(source, plan, workspace, update)
+
+    def _prepare_workload(self, source: Path, plan: BuildPlan, workspace: Path, update) -> None:
         update("preparing", "Preparing the isolated Linux runtime.")
         if plan.stack == "php":
             self._ensure_php_image(plan)
@@ -1059,24 +1134,77 @@ class DockerRunner:
                 self._exec(plan, command, timeout=360)
         self.docker("exec", self.name, "touch", "/tmp/autoyou-prepared")
 
+    def _save_frontend(self, plan: BuildPlan, workspace: Path) -> None:
+        name = f"frontend-{secrets.token_hex(8)}.tar"
+        with tempfile.TemporaryDirectory(dir=workspace, prefix="frontend-stage-") as scratch:
+            path = Path(scratch) / "output.tar"
+            with path.open("wb") as archive:
+                try:
+                    self._exec(plan, ["tar", "-cf", "-", "-C", plan.directory, "."], timeout=90, archive=archive)
+                except DockerCommandError as exc:
+                    raise BuildError("The frontend build did not produce the configured output directory.") from exc
+            site = Path(scratch) / "site"
+            extract_archive(path, site)
+            if not verify_static_site(site, "/"):
+                raise BuildError("The frontend build needs an index.html in its output directory.")
+            project_tar(site, workspace / name)
+        self.frontend_archive = name
+
+    def _frontend_artifact(self, workspace: Path) -> Path | None:
+        if not isinstance(self.frontend_archive, str) or not FRONTEND_NAME.fullmatch(self.frontend_archive):
+            return None
+        path = workspace / self.frontend_archive
+        if path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= MAX_FRONTEND_ARCHIVE_BYTES:
+            return path
+        return None
+
+    def _start_frontend(self, plan: FrontendPlan, workspace: Path, backend_port: int) -> None:
+        artifact = self._frontend_artifact(workspace)
+        if artifact is None:
+            raise BuildError("The prepared frontend files are unavailable.")
+        self._ensure_images(FRONTEND_IMAGE)
+        self._remove("container", self.frontend_name)
+        config = FRONTEND_CONFIG.format(port=RELAY_PORT, backend=f"{self._network_ip(self.name)}:{backend_port}",
+                                        prefix=plan.api_prefix, rewrite="/" if plan.strip_prefix else "",
+                                        fallback="/index.html" if plan.spa else "=404")
+        self.docker("run", "-d", "--name", self.frontend_name, "--label", f"{DOCKER_LABEL}={self.name}",
+                    "--network", self.network, "--pull", "never", *CONTAINER_LIMITS, "--user", RUNNER_USER,
+                    "--memory", "384m", "--memory-swap", "384m", "--pids-limit", "32", "--cpus", "0.5",
+                    "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=8m,uid=1000,gid=1000,mode=0700",
+                    "--tmpfs", "/site:rw,nosuid,nodev,noexec,size=280m,uid=1000,gid=1000,mode=0700",
+                    "--entrypoint", "/bin/sh", FRONTEND_IMAGE, "-eu", "-c",
+                    'while [ ! -f /tmp/start ]; do sleep 0.2; done; exec nginx -c /tmp/autoyou.conf -g "daemon off;"')
+        with artifact.open("rb") as stream:
+            self.docker("exec", "-i", self.frontend_name, "tar", "-xf", "-", "-C", "/site", "--strip-components=1",
+                        "--no-same-owner", timeout=90, stdin=stream)
+        with tempfile.TemporaryFile() as stream:
+            stream.write(config.encode("ascii"))
+            stream.seek(0)
+            self.docker("exec", "-i", self.frontend_name, "/bin/sh", "-eu", "-c",
+                        "cat > /tmp/autoyou.conf && nginx -t -c /tmp/autoyou.conf && touch /tmp/start", stdin=stream)
+
     def cache_build(self, workspace: Path) -> dict[str, str] | None:
         """Save the prepared files as an opaque archive. Only a container restores it."""
+        cache = {"frontend": self.frontend_archive} if self.frontend_archive else {}
         name = f"prepared-{secrets.token_hex(8)}.tar.gz"
         path = workspace / name
         try:
             image = self.docker("container", "inspect", "--format", "{{.Image}}", self.name)
             relay_image = self.docker("image", "inspect", "--format", "{{.Id}}", IMAGES["python"])
             if not IMAGE_ID.fullmatch(image) or not IMAGE_ID.fullmatch(relay_image):
-                return None
+                return cache or None
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
             with os.fdopen(fd, "wb") as archive:
                 self.docker("exec", self.name, "/bin/sh", "-c", ARCHIVE, timeout=120, archive=archive)
-            return {"archive": name, "image": image, "relay_image": relay_image}
+            return {**cache, "archive": name, "image": image, "relay_image": relay_image}
         except (BuildError, OSError):
             path.unlink(missing_ok=True)
-            return None
+            return cache or None
 
     def restore(self, plan: BuildPlan, workspace: Path, cache: dict) -> AppEndpoint | None:
+        self.frontend_archive = cache.get("frontend", "") if plan.frontend else ""
+        if plan.frontend and self._frontend_artifact(workspace) is None:
+            return None
         name, image, relay_image = (cache.get(field, "") for field in ("archive", "image", "relay_image"))
         if not (isinstance(name, str) and PREPARED_NAME.fullmatch(name)
                 and isinstance(image, str) and IMAGE_ID.fullmatch(image)
@@ -1098,7 +1226,8 @@ class DockerRunner:
 
     def restart(self, plan: BuildPlan, workspace: Path) -> AppEndpoint | None:
         """Start the app in a surviving workload and retain its writable files."""
-        if not self._workload_running() or not self._setup_data_available(plan):
+        if ((plan.frontend and self._frontend_artifact(workspace) is None)
+                or not self._workload_running() or not self._setup_data_available(plan)):
             return None
         prepared = self.docker("exec", self.name, "sh", "-c", "if test -f /tmp/autoyou-prepared; then echo ready; fi")
         if prepared != "ready":
@@ -1156,39 +1285,56 @@ class DockerRunner:
         deadline = time.monotonic() + STARTUP_TIMEOUT
         project_port, address = self._wait_for_listener(plan, deadline) if plan.mode == "web" else (plan.port, "")
         relay_port = self._bridge_loopback(project_port, address, relay_image) if address else project_port
+        target = self.name
+        frontend_health = ()
+        if plan.frontend:
+            self._start_frontend(plan.frontend, workspace, relay_port)
+            target, relay_port = self.frontend_name, RELAY_PORT
+            paths = (plan.health_path,)
+            if plan.health_path == "/":
+                paths += ("/health", "/healthz", "/readyz", plan.openapi_path or "/openapi.json")
+            frontend_health = tuple(dict.fromkeys(plan.frontend.preview_path(path) for path in paths))
         host = self.relay if self.preview_network else LOOPBACK
         certificate_path = workspace / "relay.pem"
         certificate, private_key, fingerprint = _relay_certificate(certificate_path, host)
-        self._relay(plan, building=False, tls=(certificate, private_key), image=relay_image, project_port=relay_port)
+        self._relay(plan, building=False, tls=(certificate, private_key), image=relay_image,
+                    project_port=relay_port, project_container=target)
         port = self._preview_port(certificate_path)
         end = max(deadline, time.monotonic() + 5)
         while time.monotonic() < end:
-            health_type = probe_http(port, plan.health_path, certificate_path, host)
-            root_type = health_type if plan.health_path == "/" else probe_http(port, "/", certificate_path, host)
-            healthy = bool(health_type) or plan.health_path == "/"
-            if root_type == "text/html" and healthy:
-                return AppEndpoint(port, fingerprint, host=host)
-            if plan.mode == "web" and healthy:
-                paths = ("/openapi.json", "/swagger.json")
-                if plan.stack == "dotnet":
-                    paths = (*paths, "/openapi/v1.json", "/swagger/v1/swagger.json")
-                elif plan.stack == "java":
-                    paths = (*paths, "/v3/api-docs")
-                if plan.openapi_path and plan.openapi_path not in paths:
-                    paths = (plan.openapi_path, *paths)
-                schema_path = _published_openapi(port, paths, certificate_path, host)
-                if schema_path:
-                    entry = "/" if root_type else plan.health_path if health_type else schema_path
-                    return AppEndpoint(port, fingerprint, path=entry, view="api", host=host, openapi_path=schema_path)
-            if root_type and healthy:
-                return AppEndpoint(port, fingerprint, view="api", host=host)
-            if health_type and plan.health_path != "/":
-                return AppEndpoint(port, fingerprint, path=plan.health_path,
-                                   view="web" if health_type == "text/html" else "api", host=host)
+            if frontend_health:
+                if probe_http(port, "/", certificate_path, host) == "text/html":
+                    for health_path in frontend_health:
+                        if probe_http(port, health_path, certificate_path, host):
+                            return AppEndpoint(port, fingerprint, host=host, health_path=health_path)
+            else:
+                health_type = probe_http(port, plan.health_path, certificate_path, host)
+                root_type = health_type if plan.health_path == "/" else probe_http(port, "/", certificate_path, host)
+                healthy = bool(health_type) or plan.health_path == "/"
+                if root_type == "text/html" and healthy:
+                    return AppEndpoint(port, fingerprint, host=host)
+                if plan.mode == "web" and healthy:
+                    paths = ("/openapi.json", "/swagger.json")
+                    if plan.stack == "dotnet":
+                        paths = (*paths, "/openapi/v1.json", "/swagger/v1/swagger.json")
+                    elif plan.stack == "java":
+                        paths = (*paths, "/v3/api-docs")
+                    if plan.openapi_path and plan.openapi_path not in paths:
+                        paths = (plan.openapi_path, *paths)
+                    schema_path = _published_openapi(port, paths, certificate_path, host)
+                    if schema_path:
+                        entry = "/" if root_type else plan.health_path if health_type else schema_path
+                        return AppEndpoint(port, fingerprint, path=entry, view="api", host=host, openapi_path=schema_path)
+                if root_type and healthy:
+                    return AppEndpoint(port, fingerprint, view="api", host=host)
+                if health_type and plan.health_path != "/":
+                    return AppEndpoint(port, fingerprint, path=plan.health_path,
+                                       view="web" if health_type == "text/html" else "api", host=host)
             if self._exec(plan, ["sh", "-c", "test ! -f /tmp/autoyou-serve.exit || cat /tmp/autoyou-serve.exit"], timeout=5):
                 raise self._serve_failure(plan, project_port, START_COMMAND_EXITED)
             time.sleep(0.7)
-        raise self._serve_failure(plan, project_port)
+        hint = f"The frontend and a healthy route under {plan.frontend.api_prefix} must both respond." if plan.frontend else ""
+        raise self._serve_failure(plan, project_port, hint)
 
     def invoke(self, plan: BuildPlan, arguments: list[str]) -> str:
         return self._exec(plan, [*plan.run, *arguments], timeout=30)

@@ -32,8 +32,8 @@ from .php_runtime import LARAVEL_APP_KEY
 from .plan import (MAX_ARGUMENTS, MAX_MODEL_CALLS, NATIVE_IMAGE_PATTERNS, BuildPlan, InvalidModelPlan, detect_plan,
                    read_text, suggested_plan)
 from .repository import stage_project_url
-from .runner import (DJANGO_SIGNING_KEY, LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, START_COMMAND_EXITED,
-                     AppEndpoint, DockerCommandError, DockerRunner, RuntimeUnavailable, relay_name, verify_http)
+from .runner import (DJANGO_SIGNING_KEY, FRONTEND_NAME, LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, START_COMMAND_EXITED,
+                     AppEndpoint, DockerCommandError, DockerRunner, FrontendBuildError, RuntimeUnavailable, relay_name, verify_http)
 from .services import SERVICE_SECRET, discover_services
 from .source import (MAX_SOURCE_BYTES, ArchiveLocation, BuildError, copy_folder, extract_archive, project_archives,
                      project_root, relative_parts,
@@ -471,6 +471,8 @@ class AppBuilds:
             endpoint = None
             cache = job.get("prepared_build") or {}
             if job.get("use_saved_plan"):
+                if plan.frontend:
+                    runner.frontend_archive = cache.get("frontend", "")
                 status("verifying", "Restarting the app and checking that it responds.")
                 endpoint = await asyncio.to_thread(runner.restart, plan, workspace)
                 if endpoint is None and cache:
@@ -480,8 +482,8 @@ class AppBuilds:
                         endpoint = await asyncio.to_thread(runner.restore, plan, workspace, cache)
                     except (BuildError, OSError):
                         LOGGER.info("App Builder will rebuild %s after its prepared restore failed", job_id)
-            refreshed_dependencies = False
-            retried_native_toolchain = False
+            refreshed_dependencies = set()
+            retried_native_toolchain = set()
             retried_start = False
             retrying_start = False
             while endpoint is None:
@@ -503,12 +505,17 @@ class AppBuilds:
                     raise
                 except BuildError as exc:
                     progress = self.read(job_id)
-                    diagnostic = exc.output if isinstance(exc, DockerCommandError) else str(exc)
-                    if (not retried_native_toolchain and not plan.native_toolchain and plan.stack in NATIVE_IMAGE_PATTERNS
+                    frontend_failed = isinstance(exc, FrontendBuildError)
+                    failed_plan = plan.frontend.node_plan() if frontend_failed else plan
+                    cause = exc.cause if frontend_failed else exc
+                    diagnostic = cause.output if isinstance(cause, DockerCommandError) else str(cause)
+                    if (frontend_failed not in retried_native_toolchain and not failed_plan.native_toolchain
+                            and failed_plan.stack in NATIVE_IMAGE_PATTERNS
                             and progress["phase"] in {"installing", "building"} and NATIVE_TOOLCHAIN_ERROR.search(diagnostic)):
                         status("repairing", "Retrying with Linux compilers and development libraries.")
-                        retried_native_toolchain = True
-                        plan = replace(plan, native_toolchain=True)
+                        retried_native_toolchain.add(frontend_failed)
+                        plan = (replace(plan, frontend=replace(plan.frontend, native_toolchain=True)) if frontend_failed
+                                else replace(plan, native_toolchain=True))
                         continue
                     if job.get("use_saved_plan") or requested_plan is not None:
                         raise
@@ -520,23 +527,25 @@ class AppBuilds:
                         retrying_start = True
                         plan = replace(plan, run=run)
                         continue
-                    install = _refresh_install(plan, error) if not refreshed_dependencies else None
+                    dependency_error = _safe_diagnostic(diagnostic)
+                    install = _refresh_install(failed_plan, dependency_error) if frontend_failed not in refreshed_dependencies else None
                     if install:
                         status("repairing", "The lockfile is stale. Refreshing dependencies inside the build container.")
-                        refreshed_dependencies = True
-                        plan = replace(plan, install=install)
+                        refreshed_dependencies.add(frontend_failed)
+                        plan = (replace(plan, frontend=replace(plan.frontend, install=install)) if frontend_failed
+                                else replace(plan, install=install))
                         continue
-                    if (plan.stack == "go" and not refreshed_dependencies and "-mod=vendor" not in plan.build
+                    if (failed_plan.stack == "go" and frontend_failed not in refreshed_dependencies and "-mod=vendor" not in plan.build
                             and "-mod=mod" not in plan.build and "missing go.sum entry" in error.lower()):
                         status("repairing", "Completing Go module checksums inside the build container.")
-                        refreshed_dependencies = True
+                        refreshed_dependencies.add(frontend_failed)
                         go_options = [arg for arg in plan.build[2:] if arg != "-mod=readonly"]
                         plan = replace(plan, build=["go", "build", "-mod=mod", *go_options])
                         continue
                     if progress["model_calls"] >= MAX_MODEL_CALLS:
                         raise
                     status("repairing", "Checking setup errors and asking Ollama for a revised plan.")
-                    research = await research_failure(plan, error) if not progress.get("researched") else ""
+                    research = await research_failure(failed_plan, error) if not progress.get("researched") else ""
                     self.update(job_id, researched=True)
                     try:
                         revised = await self._ask(job_id, source, plan, error, research)
@@ -565,11 +574,13 @@ class AppBuilds:
             self.update(job_id, phase="failed", message=message, port=None)
         finally:
             with suppress(KeyError, SecureStorageError):
-                saved = (self.read(job_id).get("prepared_build") or {}).get("archive")
-                for path in workspace.glob("prepared-*.tar.gz"):
-                    if path.name != saved and PREPARED_NAME.fullmatch(path.name):
-                        with suppress(OSError):
-                            path.unlink(missing_ok=True)
+                saved = self.read(job_id).get("prepared_build") or {}
+                for field, pattern, mask in (("archive", PREPARED_NAME, "prepared-*.tar.gz"),
+                                             ("frontend", FRONTEND_NAME, "frontend-*.tar")):
+                    for path in workspace.glob(mask):
+                        if path.name != saved.get(field) and pattern.fullmatch(path.name):
+                            with suppress(OSError):
+                                path.unlink(missing_ok=True)
 
     def _publish_ready(self, job: dict, plan: BuildPlan, endpoint: AppEndpoint, cache: dict,
                        *, static_directory: str | None = None) -> None:
@@ -578,6 +589,7 @@ class AppBuilds:
         self.update(job_id, phase="ready", message="Verified and available in Website Apps.",
                     port=endpoint.port, relay_host=endpoint.host, fingerprint=endpoint.fingerprint,
                     app_entry=endpoint.path, app_view=endpoint.view, app_openapi_path=endpoint.openapi_path,
+                    runtime_health_path=endpoint.health_path,
                     plan=plan.to_dict(), agent=agent, prepared_build=cache, use_saved_plan=False, requested_plan=None,
                     static_directory=static_directory)
 
@@ -621,7 +633,7 @@ class AppBuilds:
         runner = DockerRunner(job["id"])
         certificate = self.path(job["id"]) / "relay.pem"
         host = _preview_host(job)
-        health = job["plan"]["health_path"]
+        health = job.get("runtime_health_path") or job["plan"]["health_path"]
         if health == "/":
             health = job.get("app_entry", "/")
         service_kinds = tuple(service["kind"] for service in job["plan"].get("services") or ())

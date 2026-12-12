@@ -26,6 +26,8 @@ Set `auto_port` to `true` in a web plan when the app chooses its own listener. A
 
 Set `openapi_path` to the app's local schema endpoint when its published JSON schema uses a custom path. App Builder builds an operation form from a published schema when the app has an API entry point.
 
+For a separate Node frontend, describe the API as the main web plan. Set `frontend` to a Node build with `workdir`, `install`, `build`, `directory`, and an `api_prefix` ending in `/`, such as `/api/`. Set `strip_prefix` when requests to `/api/health` should reach `/health` on the backend. Set `spa` if frontend routes fall back to `index.html`. The main plan's `health_path` is the backend route App Builder verifies through the mount.
+
 For repeatable migrations or other unattended setup, send `setup` as a list of up to four argument arrays. For example, `[["npm", "run", "db:migrate"]]` runs the project's migration script after the build and before the app opens. App Builder saves setup outputs with the verified build.
 
 For persistent files, use `/data` or the `AUTOYOU_APP_DATA_DIR` environment variable. The `data_dirs` plan field can name any direct working-directory folders that should use this volume. The default folder names are `data`, `uploads`, and `instance`.

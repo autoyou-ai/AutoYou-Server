@@ -15,9 +15,9 @@ from typing import Any
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
-from .dockerfile_plan import RECIPE_ENVIRONMENT, dockerfile_plan
+from .dockerfile_plan import FRONTEND_API_PREFIX, RECIPE_ENVIRONMENT, dockerfile_plan
 from .php_runtime import PHP_RUN, PHP_VERSION, PHP_VERSIONS
-from .services import SERVICES_FORMAT, CompanionService, discover_services, parse_services, render_blueprint
+from .services import COMPOSE_FILES, SERVICES_FORMAT, CompanionService, discover_services, parse_services, render_blueprint
 from .source import BuildError, is_runtime_entry, read_yaml_mapping, relative_parts
 from .static_site import verify_static_site
 
@@ -111,6 +111,19 @@ PLAN_FORMAT = {
     "required": ["stack", "mode", "install", "build", "run", "setup", "port"],
     "additionalProperties": False,
 }
+FRONTEND_BUILD_FIELDS = ("workdir", "directory", "runtime_version", "install", "build", "environment",
+                         "native_toolchain", "package_manager", "install_workdir")
+PLAN_FORMAT["properties"]["frontend"] = {
+    "type": "object",
+    "properties": {
+        **{name: PLAN_FORMAT["properties"][name] for name in FRONTEND_BUILD_FIELDS},
+        "api_prefix": {"type": "string", "pattern": f"^{FRONTEND_API_PREFIX}$"},
+        "strip_prefix": {"type": "boolean"},
+        "spa": {"type": "boolean"},
+    },
+    "required": ["directory", "build", "api_prefix"],
+    "additionalProperties": False,
+}
 REPAIR_FORMAT = {**PLAN_FORMAT, "required": []}
 README_NAMES = {"readme", "readme.md", "readme.markdown", "readme.rst", "readme.txt"}
 DOCUMENT_NAMES = {"package.json", "requirements.txt", "pyproject.toml", "dockerfile", "go.mod", "cargo.toml",
@@ -197,6 +210,48 @@ def _argv(value: Any, stack: str, field: str) -> list[str]:
 
 
 @dataclass
+class FrontendPlan:
+    api_prefix: str
+    directory: str
+    build: list[str]
+    workdir: str = "."
+    install: list[str] | None = None
+    runtime_version: str = ""
+    environment: dict[str, str] | None = None
+    native_toolchain: bool = False
+    package_manager: str = ""
+    install_workdir: str = ""
+    strip_prefix: bool = False
+    spa: bool = False
+
+    @classmethod
+    def parse(cls, payload: Any, source: Path | None) -> FrontendPlan:
+        fields = PLAN_FORMAT["properties"]["frontend"]["properties"]
+        if not isinstance(payload, dict) or set(payload) - fields.keys():
+            raise BuildError("Use a Node frontend build and one local API route.")
+        prefix = payload.get("api_prefix")
+        strip = payload.get("strip_prefix", False)
+        spa = payload.get("spa", False)
+        if (not isinstance(prefix, str) or not re.fullmatch(FRONTEND_API_PREFIX, prefix)
+                or type(strip) is not bool or type(spa) is not bool):
+            raise BuildError("The frontend needs a local API path such as /api/.")
+        build = BuildPlan.parse({"stack": "node", "mode": "static",
+                                 **{key: payload[key] for key in FRONTEND_BUILD_FIELDS if key in payload}}, source)
+        if not build.build or build.directory == ".":
+            raise BuildError("The frontend must build into a dedicated output folder.")
+        return cls(api_prefix=prefix, strip_prefix=strip, spa=spa,
+                   **{key: getattr(build, key) for key in FRONTEND_BUILD_FIELDS})
+
+    def node_plan(self) -> BuildPlan:
+        return BuildPlan("node", "static", **{key: getattr(self, key) for key in FRONTEND_BUILD_FIELDS})
+
+    def preview_path(self, backend_path: str) -> str:
+        if not self.strip_prefix and backend_path.startswith(self.api_prefix):
+            return backend_path
+        return self.api_prefix + backend_path.lstrip("/")
+
+
+@dataclass
 class BuildPlan:
     stack: str
     mode: str
@@ -218,6 +273,7 @@ class BuildPlan:
     openapi_path: str = ""
     environment: dict[str, str] | None = None
     native_toolchain: bool = False
+    frontend: FrontendPlan | None = None
 
     @classmethod
     def parse(cls, payload: Any, source: Path | None = None) -> BuildPlan:
@@ -287,6 +343,10 @@ class BuildPlan:
             plan.services = parse_services(plan.services)
             if plan.mode == "static" and plan.services:
                 raise BuildError("Managed database services are available for web and CLI apps.")
+        if plan.frontend is not None:
+            if plan.mode != "web":
+                raise BuildError("A separate frontend needs an HTTP backend.")
+            plan.frontend = FrontendPlan.parse(plan.frontend, source)
         if plan.stack in {"go", "rust"} and (plan.mode == "static" or plan.run[0] != NATIVE_APP):
             raise BuildError(f"Go and Rust web or CLI plans must run the compiled app at {NATIVE_APP}.")
         if plan.stack == "dotnet" and plan.mode == "static":
@@ -324,7 +384,10 @@ class BuildPlan:
         return plan
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        if self.frontend is None:
+            payload.pop("frontend")
+        return payload
 
     @property
     def node_manager(self) -> str:
@@ -1273,7 +1336,7 @@ def _detect_plan(source: Path) -> BuildPlan | None:
             deployment = BuildPlan.parse(recipe, source)
         except BuildError:
             pass
-    if deployment and deployment.mode == "static":
+    if deployment and (deployment.mode == "static" or deployment.frontend):
         return deployment
 
     package = _json_file(source / "package.json")
@@ -1345,6 +1408,9 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
     readme = next((path for path in files if path.name.lower() in README_NAMES and path.is_file()), None)
     context: dict[str, object] = {path.name: read_text(path, 1600) for path in files
                                   if path.name.lower() in DOCUMENT_NAMES and path.is_file()}
+    compose = next((source / name for name in COMPOSE_FILES if (source / name).is_file()), None)
+    if compose:
+        context[compose.name] = read_text(compose, 1600)
     dotnet_projects = sorted(path for path in source.rglob("*.*proj") if path.suffix.lower() in DOTNET_PROJECT_TYPES)
     context.update({path.relative_to(source).as_posix(): read_text(path, 1000)
                     for path in dotnet_projects[:4] if path.is_file()})
@@ -1410,6 +1476,11 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
         prompt += " Return only the fields that need to change. Omit commands that should stay the same."
     if prior is not None and prior.stack in NATIVE_IMAGE_PATTERNS:
         prompt += " For Python, Node, and Rust, native_toolchain selects the Linux runtime with compilers and development libraries."
+    if compose or (prior and prior.frontend):
+        prompt += (" For a documented Node build with a separate HTTP API, use frontend.workdir, build, and directory. "
+                   "Set frontend.api_prefix to the local mount with a trailing slash, such as /api/. "
+                   "Set strip_prefix if the upstream receives paths without that mount. "
+                   "Set spa for a frontend that routes unknown paths to index.html. health_path refers to the API.")
     if (source / "uv.lock").is_file() or (prior is not None and prior.uses_uv):
         prompt += " For uv.lock, use uv sync --locked --no-dev for install and run Python directly from the prepared environment."
     if "pom.xml" in context or (prior and prior.stack == "java"):
@@ -1425,6 +1496,8 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
         )
     diagnostics = {"error": error[-2400:], "research": research[:1200],
                    "failed_plan": excerpt_text(json.dumps(prior.to_dict(), ensure_ascii=False), 500) if prior else ""}
+    if prior and prior.frontend:
+        diagnostics["failed_frontend"] = excerpt_text(json.dumps(asdict(prior.frontend), ensure_ascii=False), 500)
     try:
         api_base = os.getenv("OLLAMA_API_BASE", "http://127.0.0.1:11434")
         preferred = _ollama_model()
@@ -1485,6 +1558,12 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
                 if command is None:
                     continue
                 payload[field] = _model_command(command, field)
+            if isinstance(frontend := payload.get("frontend"), dict):
+                for field in ("install", "build"):
+                    if frontend.get(field) is not None:
+                        frontend[field] = _model_command(frontend[field], field)
+                if prior and prior.frontend:
+                    payload["frontend"] = {**prior.to_dict()["frontend"], **frontend}
             setup_commands = payload.get("setup")
             if setup_commands is not None:
                 if not isinstance(setup_commands, list) or len(setup_commands) > MAX_SETUP_COMMANDS:

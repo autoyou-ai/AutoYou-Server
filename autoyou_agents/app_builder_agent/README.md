@@ -21,7 +21,8 @@ For a harness with access to the same AutoYou origin, import the [portable skill
 - Static projects with an `index.html`, including GitHub Pages projects with `docs/index.html` and `docs/.nojekyll` and GitLab Pages projects that publish an existing site. App Builder also supports Vite projects with a `build` script and `dist` output, and uses a Vite project's separate production server when its `start` script defines one.
 - Node 22, 24, and 26 HTTP apps with a `start` script. App Builder passes `HOST=0.0.0.0` and `PORT=8000` to the app.
 - Single-stage Python and Node Dockerfiles with a supported base image, local `COPY` instructions that keep project paths, supported package install and build commands, an exec-form start command, and one app port. A Compose file can set the build context, launch command, internal port, and managed database dependencies. App Builder uses its private network for the resulting workload.
-- Two-stage Dockerfiles that build a frontend in a supported Node image and copy the built directory into the default Nginx document root. App Builder runs the build and serves the specified output through the protected preview. A Compose file can supply the build context and map the default Nginx port. Custom Nginx configuration and additional runtime services require a separate plan.
+- Two-stage Dockerfiles that build a frontend in a supported Node image and copy the built directory into the default Nginx document root. App Builder runs the build and serves the specified output through the protected preview. A Compose file can supply the build context and map the default Nginx port.
+- Compose projects with that Node frontend and a separate supported Python or Node HTTP API. The frontend's Nginx site can specify a static root and one local API mount, such as `/api/`, targeting the API service's internal port. App Builder builds both parts, serves them through one protected URL, and saves the frontend output and backend snapshot for restart. The API can use the managed databases below. A successful preview requires an HTTP success at the mounted API root, a conventional health or schema route, or the plan's explicit health path. App Builder derives the routing from the Compose files and runs its own gateway configuration.
 - Python 3.11, 3.12, and 3.13 Flask and ASGI apps. App Builder recognizes FastAPI's `pyproject.toml` entrypoint or one Uvicorn launch command documented in the README, including a local `--app-dir`. It selects the runtime from `.python-version` or compatible `requires-python` metadata when available.
 - Django apps with a standard `manage.py`. App Builder runs database migrations and supplies a local signing key. For a recognized Django Render Blueprint, it collects static assets and starts the project's ASGI app with Gunicorn inside AutoYou.
 - Go web and command-line apps with `go.mod` and a main package at the root or a single command under `cmd/`.
@@ -129,4 +130,20 @@ For Maven, set `stack` to `java` and use `["mvn", "--batch-mode", "-DskipTests",
 
 For PHP, set `stack` to `php` and use `["composer", "install", "--no-interaction", "--prefer-dist", "--no-dev"]` when the app has Composer dependencies. A web plan sets `directory` to the document root within `workdir` and runs `["apache2", "-f", "/etc/apache2/autoyou.conf", "-DFOREGROUND"]`. A CLI plan runs `php` with the project entry file. For Laravel, set `framework` to `laravel`, include `storage` in `data_dirs`, and use `["php", "artisan", "migrate", "--force", "--no-interaction"]` as a setup command. Use `["npm", "run", "build"]` in `build` when the app has that asset script.
 
-An authenticated owner harness can send this same object as `plan` in its project submission or in a restart request for a failed build. App Builder checks the plan against the saved project and verifies the running result before adding it to Website Apps. A supplied plan uses zero local model requests.
+For a separately built Node frontend, use the API as the main web plan and add a `frontend` object.
+
+```json
+{
+  "workdir": "frontend",
+  "install": ["npm", "ci"],
+  "build": ["npm", "run", "build"],
+  "directory": "dist",
+  "api_prefix": "/api/",
+  "strip_prefix": true,
+  "spa": true
+}
+```
+
+The frontend makes requests to the same origin under `api_prefix`. With `strip_prefix` enabled, a request to `/api/health` reaches `/health` on the backend. Set the parent plan's `health_path` to the reachable backend path, such as `/health` for this example. Set `spa` to serve `index.html` for frontend routes without a matching file.
+
+An authenticated owner harness can send the complete build plan as `plan` in its project submission or in a restart request for a failed build. App Builder checks the plan against the saved project and verifies the running result before adding it to Website Apps. A supplied plan uses zero local model requests.
