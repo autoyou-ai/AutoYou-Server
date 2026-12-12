@@ -2,8 +2,10 @@
 
 const base = location.pathname.startsWith("/agent/app_builder_agent") ? "/agent/app_builder_agent/" : "/";
 const chunkBytes = 384 * 1024;
+const remoteChunkBytes = 32 * 1024;
 const maxBytes = 256 * 1024 * 1024;
 const maxFiles = 12000;
+const uploadCacheAge = 24 * 60 * 60 * 1000;
 const byId = (id) => document.getElementById(id);
 
 async function request(path, options = {}) {
@@ -13,7 +15,7 @@ async function request(path, options = {}) {
     headers.set("Content-Type", "application/json");
     body = JSON.stringify(body);
   }
-  const response = await fetch(`${base}api/${path}`, {...options, headers, body, cache: "no-store"});
+  const response = await fetch(`${base}api/${path}`, {...options, headers, body, cache: "no-store", redirect: "error"});
   const data = await response.json().catch(() => ({}));
   if (!response.ok && !(response.status === 409 && data.expected_offset)) {
     const error = new Error(data.detail || data.error || `Request failed (${response.status}).`);
@@ -21,6 +23,51 @@ async function request(path, options = {}) {
     throw error;
   }
   return data;
+}
+
+// Keep one pending project in this browser. A blocked or full cache leaves the
+// ordinary upload available for as long as the page stays open.
+function uploadCache(update) {
+  return new Promise((resolve) => {
+    let open;
+    try {
+      open = indexedDB.open("autoyou-app-builder", 1);
+    } catch (_) {
+      resolve(null);
+      return;
+    }
+    open.onupgradeneeded = () => open.result.createObjectStore("uploads");
+    open.onerror = () => resolve(null);
+    let blocked = false;
+    open.onblocked = () => {
+      blocked = true;
+      resolve(null);
+    };
+    open.onsuccess = () => {
+      const database = open.result;
+      if (blocked) {
+        database.close();
+        return;
+      }
+      const transaction = database.transaction("uploads", update ? "readwrite" : "readonly");
+      const store = transaction.objectStore("uploads");
+      const saved = store.get("pending");
+      saved.onsuccess = () => {
+        if (!update) return;
+        const next = update(saved.result);
+        if (next === null) store.delete("pending");
+        else if (next !== undefined) store.put(next, "pending");
+      };
+      transaction.oncomplete = () => {
+        database.close();
+        resolve(saved.result || null);
+      };
+      transaction.onabort = () => {
+        database.close();
+        resolve(null);
+      };
+    };
+  });
 }
 
 const initialLogin = byId("initial-app-login");
@@ -104,11 +151,16 @@ if (form) {
   const folder = byId("folder-input");
   const archive = byId("archive-input");
   const zone = byId("drop-zone");
+  const transferStatus = byId("transfer");
+  const progress = byId("progress");
+  const transferLabel = byId("transfer-label");
   const requestedBuild = new URLSearchParams(location.search).get("build");
   let reopen = /^[0-9a-f]{24}$/.test(requestedBuild || "");
   let busy = false;
   let last = "";
   let idempotentUploads = false;
+  let pendingUpload;
+  let resumeAfter = 0;
   const actionButtons = [form.querySelector("button"), byId("choose-folder"), byId("choose-archive")];
 
   function notice(message, isError = false) {
@@ -179,8 +231,11 @@ if (form) {
         actions.append(button(job.phase === "ready" ? "Restart" : "Retry", () => request(`builds/${job.id}/restart`, {method: "POST"})));
       }
       if (["ready", "failed", "uploading"].includes(job.phase) && !busy) {
-        actions.append(button("Remove", () => {
-          if (window.confirm(`Remove ${job.title}, its saved project, and its app data?`)) return request(`builds/${job.id}`, {method: "DELETE"});
+        actions.append(button("Remove", async () => {
+          if (window.confirm(`Remove ${job.title}, its saved project, and its app data?`)) {
+            await request(`builds/${job.id}`, {method: "DELETE"});
+            if (job.phase === "uploading") await forgetUpload(job.id);
+          }
         }, "text-button"));
       }
       card.append(details, actions);
@@ -209,13 +264,14 @@ if (form) {
         if (!recentlyReopened) location.replace(launch);
       }
     }
-    return data.builds;
+    return data;
   }
 
   async function poll() {
     let delay = 4500;
     try {
-      const jobs = await refresh();
+      const {builds: jobs, upload_chunk_bytes: limit} = await refresh();
+      await resumeUpload(jobs, limit);
       if (jobs.some((job) => !["ready", "failed", "uploading"].includes(job.phase))) delay = 1400;
     } catch (error) {
       notice(error.message, true);
@@ -237,6 +293,7 @@ if (form) {
     } catch (error) {
       notice(error.message, true);
     } finally {
+      transferStatus.hidden = true;
       busy = false;
       last = "";
       actionButtons.forEach((control) => { control.disabled = false; });
@@ -288,49 +345,87 @@ if (form) {
     if (!blob.size || blob.size > maxBytes + (kind === "upload" ? 4 * 1024 * 1024 + 4 : 0)) {
       throw new Error("The upload is empty or larger than 256 MB.");
     }
-    const body = {kind, source: title, size: blob.size};
-    if (idempotentUploads) {
-      body.upload_key = Array.from(crypto.getRandomValues(new Uint8Array(16)),
-        (byte) => byte.toString(16).padStart(2, "0")).join("");
-    }
-    const progress = byId("progress");
-    const label = byId("transfer-label");
+    const key = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const body = {kind, source: title, size: blob.size, upload_key: key};
     progress.value = 0;
-    label.textContent = "Starting the upload...";
-    byId("transfer").hidden = false;
+    transferLabel.textContent = "Starting the upload...";
+    transferStatus.hidden = false;
+    const create = async (signal) => {
+      const job = await request("builds", {method: "POST", body, signal});
+      if (!/^[0-9a-f]{24}$/.test(job.id) || job.size !== blob.size || !validOffset(job.uploaded, blob)) {
+        throw new Error("The server could not confirm the upload.");
+      }
+      return job;
+    };
+    const job = idempotentUploads ? await retryUpload(create, transferLabel) : await create();
+    if (/^[0-9a-f]{64}$/.test(job.upload_receipt)) {
+      const saved = {id: job.id, receipt: job.upload_receipt, kind, blob, expires: Date.now() + uploadCacheAge};
+      pendingUpload = saved;
+      await uploadCache(() => saved);
+    }
+    await uploadFrom(job, blob, job.upload_chunk_bytes);
+  }
+
+  function validOffset(offset, blob) {
+    return Number.isSafeInteger(offset) && offset >= 0 && offset <= blob.size;
+  }
+
+  async function forgetUpload(id) {
+    if (pendingUpload?.id === id) pendingUpload = null;
+    await uploadCache((saved) => saved?.id === id ? null : undefined);
+  }
+
+  async function resumeUpload(jobs, limit) {
+    if (busy || Date.now() < resumeAfter) return;
+    if (pendingUpload === undefined) pendingUpload = await uploadCache();
+    if (busy || !pendingUpload) return;
+    const {id, receipt, kind, blob, expires} = pendingUpload;
+    if (expires <= Date.now() || !(blob instanceof Blob)) {
+      await forgetUpload(id);
+      return;
+    }
+    // A paired browser can reuse its origin for a different computer. Match the
+    // receipt from the authenticated build list before sending any saved files.
+    const job = jobs.find((entry) => entry.id === id);
+    if (!job) return;
+    if (job.phase !== "uploading") {
+      await forgetUpload(id);
+      return;
+    }
+    if (job.upload_receipt !== receipt || job.kind !== kind || job.size !== blob.size || !validOffset(job.uploaded, blob)) return;
+    await submit(() => uploadFrom(job, blob, limit, true));
+  }
+
+  async function uploadFrom(job, blob, limit, resumed = false) {
+    const sliceBytes = Number.isInteger(limit) && limit > 0 && limit <= chunkBytes ? limit : remoteChunkBytes;
+    let offset = job.uploaded;
+    progress.value = Math.floor(100 * offset / blob.size);
+    transferLabel.textContent = resumed ? "Resuming the upload..." : "Uploading to this AutoYou computer...";
+    transferStatus.hidden = false;
     try {
-      const create = async (signal) => {
-        const job = await request("builds", {method: "POST", body, signal});
-        if (!/^[0-9a-f]{24}$/.test(job.id) || !Number.isSafeInteger(job.uploaded) ||
-            job.uploaded < 0 || job.uploaded > blob.size) {
-          throw new Error("The server could not confirm the upload.");
-        }
-        return job;
-      };
-      const job = body.upload_key ? await retryUpload(create, label) : await create();
-      const sliceBytes = job.upload_chunk_bytes || chunkBytes;
-      let offset = job.uploaded;
-      label.textContent = "Uploading to this AutoYou computer...";
       while (offset < blob.size) {
         offset = await retryUpload(async (signal) => {
           const result = await request(`builds/${job.id}/upload?offset=${offset}`, {
             method: "PUT", body: blob.slice(offset, offset + sliceBytes, "application/octet-stream"), signal,
           });
-          if (!Number.isSafeInteger(result.uploaded) || result.uploaded < 0 || result.uploaded > blob.size || result.uploaded === offset) {
+          if (!validOffset(result.uploaded, blob) || result.uploaded === offset) {
             throw new Error("The server could not confirm upload progress.");
           }
           return result.uploaded;
-        }, label);
+        }, transferLabel);
         progress.value = Math.floor(100 * offset / blob.size);
-        label.textContent = `${progress.value}% uploaded`;
+        transferLabel.textContent = `${progress.value}% uploaded`;
       }
-      label.textContent = "Saving the uploaded project...";
+      transferLabel.textContent = "Saving the uploaded project...";
       await retryUpload(async (signal) => {
         const finished = await request(`builds/${job.id}/finish`, {method: "POST", signal});
         if (finished.id !== job.id) throw new Error("The server could not confirm the saved project.");
-      }, label);
-    } finally {
-      byId("transfer").hidden = true;
+      }, transferLabel);
+      if (pendingUpload?.id === job.id) await forgetUpload(job.id);
+    } catch (error) {
+      resumeAfter = Date.now() + 30000;
+      throw error;
     }
   }
 

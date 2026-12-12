@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -261,16 +262,18 @@ class AppBuilds:
         return job
 
     @staticmethod
-    def public(job: dict) -> dict:
+    def public(job: dict, *, include_upload_receipt: bool = False) -> dict:
         result = {key: value for key, value in job.items() if key in PUBLIC_FIELDS}
         if job["phase"] == "ready":
             result["launch_path"] = job["agent"]["launch_path"]
             result["agent_name"] = job["agent"]["agent_name"]
             result["mode"] = job["plan"]["mode"]
+        elif include_upload_receipt and job["phase"] == "uploading" and job.get("upload_key"):
+            result["upload_receipt"] = hashlib.sha256(f"upload:{job['id']}:{job['upload_key']}".encode()).hexdigest()
         return result
 
-    def list(self) -> list[dict]:
-        return [self.public(job) for job in load_records(self.root)]
+    def list(self, *, include_upload_receipt: bool = False) -> list[dict]:
+        return [self.public(job, include_upload_receipt=include_upload_receipt) for job in load_records(self.root)]
 
     def _write(self, job: dict) -> dict:
         folder = self.path(job["id"])
@@ -330,7 +333,7 @@ class AppBuilds:
                 if existing is not None:
                     if any(existing[key] != job[key] for key in ("kind", "title", "size")):
                         raise BuildError("This upload request ID belongs to another project.")
-                    return self.public(existing)
+                    return self.public(existing, include_upload_receipt=True)
             if len(records) >= MAX_JOBS:
                 raise BuildError("Remove a build before importing another project.")
             if sum(entry["phase"] in ACTIVE_PHASES | {"uploading"} for entry in records) >= MAX_PENDING:
@@ -339,10 +342,12 @@ class AppBuilds:
             self._write(job)
         if not pending:
             self.schedule(job["id"])
-        return self.public(job)
+        return self.public(job, include_upload_receipt=True)
 
     def upload(self, job_id: str, offset: int, data: bytes) -> dict:
         with self.lock:
+            if job_id in self.removing:
+                raise BuildError("This project is being removed.")
             job = self.read(job_id)
             if job["phase"] != "uploading":
                 raise BuildError("This upload is already complete.")
@@ -358,6 +363,8 @@ class AppBuilds:
 
     def finish_upload(self, job_id: str) -> dict:
         with self.lock:
+            if job_id in self.removing:
+                raise BuildError("This project is being removed.")
             job = self.read(job_id)
             if job["phase"] != "uploading":
                 return self.public(job)
@@ -684,17 +691,19 @@ class AppBuilds:
             return False
 
     async def remove(self, job_id: str) -> None:
-        job = self.read(job_id)
-        if job["phase"] in ACTIVE_PHASES or job_id in self.active_cli or job_id in self.removing:
-            raise BuildError("Wait for the current build or command to finish.")
-        self.removing.add(job_id)
+        with self.lock:
+            job = self.read(job_id)
+            if job["phase"] in ACTIVE_PHASES or job_id in self.active_cli or job_id in self.removing:
+                raise BuildError("Wait for the current build or command to finish.")
+            self.removing.add(job_id)
         try:
             if job["phase"] != "uploading" and job.get("runtime_attempted"):
                 runner = await asyncio.to_thread(DockerRunner, job_id)
                 await asyncio.to_thread(runner.clean, remove_data=True)
             await asyncio.to_thread(self._remove_tree, self.path(job_id))
         finally:
-            self.removing.discard(job_id)
+            with self.lock:
+                self.removing.discard(job_id)
 
     async def invoke(self, job_id: str, args: list[str]) -> str:
         job = self.read(job_id)
