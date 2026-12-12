@@ -44,6 +44,8 @@ For an automatically detected web app, App Builder prefers the planned port and 
 
 When a start command exits and the app reports a corrected invocation that adds options to that same command, App Builder retries it once inside the build container.
 
+When a build error points to project code, App Builder can include a short excerpt in its local Ollama repair request. A repair can make up to three exact text replacements in existing source files or build manifests. App Builder packages the revised files in the isolated build and saves successful repairs for future restarts and rebuilds.
+
 App Builder can start one PostgreSQL, MySQL, or MariaDB database and one Redis service on the app's private Docker network. It recognizes official service images referenced by Compose dependencies and PostgreSQL connections referenced by Render Blueprints. It generates credentials for the app's own database and provides `DATABASE_URL` and `REDIS_URL` as applicable. MySQL and MariaDB apps also receive `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, and `DB_PASSWORD`. The services use separate data volumes and are checked before the app starts. App removal also removes those volumes.
 
 JavaScript projects use their declared npm, pnpm, Yarn, or Bun version when the manifest pins it. App Builder also recognizes lockfiles and workspaces with one runnable app. It installs workspace dependencies from the root and runs the app from its directory. If the package manager reports a stale lockfile, App Builder retries once in its private build container. The original checkout keeps its lockfile.

@@ -40,6 +40,7 @@ from .fastapi_project import ADAPT_FRONTEND, INITIAL_EMAIL, credentials
 from .php_runtime import LARAVEL_APP_KEY, LARAVEL_INITIALIZE, PHP_RECIPE_LABEL, php_image_recipe
 from .plan import (BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, DEFAULT_IMAGE_VERSIONS, IMAGES, MAVEN_APP, NATIVE_APP,
                    RUNNER_USER_BIN, UV_ENV_DIR, BuildPlan, FrontendPlan)
+from .project_edits import ProjectEdit, edited_files
 from .services import MYSQL_SERVICES, SERVICE_VERSIONS, CompanionService, service_password
 from .source import MAX_SOURCE_BYTES, BuildError, extract_archive, project_tar
 from .static_site import verify_static_site
@@ -485,7 +486,7 @@ class DockerRunner:
         self.frontend_archive = ""
         self.container_cache: dict[str, str] = {}
         self.container_secrets: tuple[str, ...] = ()
-        self.prepared_frontend: FrontendPlan | None = None
+        self.prepared_frontend: tuple[FrontendPlan, tuple[ProjectEdit, ...]] | None = None
         self.network = f"{self.name}-net"
         self.data_volume = f"{self.name}-data"
         self.preview_network = os.getenv(PREVIEW_NETWORK_ENV, "").strip()
@@ -1176,23 +1177,27 @@ class DockerRunner:
             update("preparing", "Pulling and preparing the project's published container.")
             self._create_published(plan, workspace)
             return
-        if not plan.frontend:
+        replacements = edited_files(source, plan.edits)
+        frontend_key = (plan.frontend, tuple(plan.edits or ())) if plan.frontend else None
+        if frontend_key is None:
             self.frontend_archive = ""
             self.prepared_frontend = None
-        elif self.prepared_frontend != plan.frontend or self._frontend_artifact(workspace) is None:
+        elif self.prepared_frontend != frontend_key or self._frontend_artifact(workspace) is None:
             update("preparing", "Preparing the separate frontend build.")
-            frontend = plan.frontend.node_plan()
+            frontend = frontend_key[0].node_plan()
             try:
-                self._prepare_workload(source, frontend, workspace, update, adapt_frontend=plan.framework == "fastapi-project")
+                self._prepare_workload(source, frontend, workspace, update, replacements,
+                                       adapt_frontend=plan.framework == "fastapi-project")
                 self._save_frontend(frontend, workspace)
             except RuntimeUnavailable:
                 raise
             except BuildError as exc:
                 raise FrontendBuildError(exc) from exc
-            self.prepared_frontend = plan.frontend
-        self._prepare_workload(source, plan, workspace, update)
+            self.prepared_frontend = frontend_key
+        self._prepare_workload(source, plan, workspace, update, replacements)
 
-    def _prepare_workload(self, source: Path, plan: BuildPlan, workspace: Path, update, *, adapt_frontend: bool = False) -> None:
+    def _prepare_workload(self, source: Path, plan: BuildPlan, workspace: Path, update, replacements: dict[str, bytes],
+                          *, adapt_frontend: bool = False) -> None:
         update("preparing", "Preparing the isolated Linux runtime.")
         if plan.stack == "php":
             self._ensure_php_image(plan)
@@ -1204,7 +1209,7 @@ class DockerRunner:
         self._create_workload(plan, plan.image, workspace)
         archive = workspace / "runner.tar"
         try:
-            project_tar(source, archive)
+            project_tar(source, archive, replacements=replacements)
             with archive.open("rb") as stream:
                 self.docker("exec", "-i", self.name, "tar", "-xf", "-", "-C", "/work", "--strip-components=1",
                             "--no-same-owner", timeout=90, stdin=stream)

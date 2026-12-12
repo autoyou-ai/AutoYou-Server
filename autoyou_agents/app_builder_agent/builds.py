@@ -30,7 +30,7 @@ from shared.secure_storage import SecureStorageError, load_secure_json, save_sec
 from .browser_assets import MAX_DOCUMENT_BYTES, prepare_browser_assets
 from .fastapi_project import FASTAPI_SECRET
 from .php_runtime import LARAVEL_APP_KEY
-from .plan import (MAX_ARGUMENTS, MAX_MODEL_CALLS, NATIVE_IMAGE_PATTERNS, BuildPlan, InvalidModelPlan, detect_plan,
+from .plan import (MAX_ARGUMENTS, MAX_MODEL_CALLS, NATIVE_IMAGE_PATTERNS, BuildPlan, InvalidModelPlan, NoSourceRepair, detect_plan,
                    read_text, suggested_plan)
 from .repository import stage_project_url
 from .runner import (DJANGO_SIGNING_KEY, FRONTEND_NAME, LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, START_COMMAND_EXITED,
@@ -155,6 +155,7 @@ async def research_failure(plan: BuildPlan, error: str) -> str:
     issue = next((label for words, label in (
         (("lockfile", "package-lock", "eresolve"), "lockfile dependency resolution"),
         (("no matching distribution", "requires-python", "unsupported engine", "node-gyp"), "Linux runtime and package version compatibility"),
+        (("cannot import name", "modulenotfounderror", "err_module_not_found"), "module imports and library version compatibility"),
         (("healthy http", "connection refused", "address already"), "HTTP server binding host port"),
         (("failed building wheel", "compiler", "gcc"), "Linux wheels and build dependencies"),
         (("nu1101", "nu1301", "netsdk1045"), "NuGet restore or SDK target framework compatibility"),
@@ -166,14 +167,24 @@ async def research_failure(plan: BuildPlan, error: str) -> str:
     ecosystem = {"python": "Python pip", "node": f"Node {plan.node_manager}", "go": "Go modules",
                  "rust": "Rust Cargo", "dotnet": ".NET NuGet", "java": "Java Maven", "php": "PHP Composer Laravel"}[plan.stack]
     query = f"{ecosystem} documentation {issue}"
+    guidance = ""
+    # Flask and Jinja release notes direct callers to MarkupSafe for these exports.
+    if plan.stack == "python" and (move := re.search(
+        r"\bImportError: cannot import name ['\"](Markup|escape)['\"] from ['\"](flask|jinja2)['\"]", error
+    )):
+        symbol, library = move.groups()
+        query = f"{library} documentation {symbol} import from MarkupSafe"
+        guidance = (f"Use 'from markupsafe import {symbol}' to keep {symbol} available. "
+                    f"Keep the other names in the existing {library} import.")
     try:
         from autoyou_agents.internet_agent.internet_tool import internet_search
 
         result = await asyncio.wait_for(internet_search(query, max_results=3), timeout=15)
-        return "\n".join(str(item.get("snippet") or item.get("title") or "")[:400]
-                         for item in result.get("results", [])[:3] if isinstance(item, dict))
+        snippets = [str(item.get("snippet") or item.get("title") or "")[:400]
+                    for item in result.get("results", [])[:3] if isinstance(item, dict)]
     except Exception:
-        return ""
+        snippets = []
+    return "\n".join(filter(None, [guidance, *snippets]))
 
 
 def _refresh_install(plan: BuildPlan, error: str) -> list[str] | None:
@@ -448,6 +459,8 @@ class AppBuilds:
                 plan = BuildPlan.parse(requested_plan, source)
                 if plan.mode != "static" and plan.services is None:
                     plan.services = discover_services(source)
+            elif job.get("pending_model_plan"):
+                plan = BuildPlan.parse(job["pending_model_plan"], source)
             else:
                 member = job.get("workspace_member", "")
                 plan = detect_plan(source, workspace_member=member) if member else detect_plan(source)
@@ -457,7 +470,7 @@ class AppBuilds:
                     status("planning", "Planning the app setup from its project files.")
                     plan = await self._ask(job_id, source, None)
             if (plan.mode == "static" and not job.get("runtime_attempted")
-                    and not (plan.install or plan.build or plan.setup or plan.package_manager)):
+                    and not (plan.install or plan.build or plan.setup or plan.package_manager or plan.edits)):
                 status("verifying", "Preparing the saved website files.")
                 relative = (source / plan.workdir / plan.directory).relative_to(workspace / "source").as_posix()
                 published = static_directory(workspace, relative)
@@ -564,8 +577,6 @@ class AppBuilds:
                         revised = await self._ask(job_id, source, plan, error, research)
                     except BuildError as repair_error:
                         raise BuildError(f"{_safe_diagnostic(repair_error)[:300]}\n{error[-1800:]}") from repair_error
-                    if revised.to_dict() == plan.to_dict():
-                        raise BuildError(f"Ollama returned the same build plan. {error}") from exc
                     plan = revised
             if endpoint.view == "web" and endpoint.port:
                 status("verifying", "Preparing the website and its browser assets.")
@@ -604,17 +615,26 @@ class AppBuilds:
                     app_entry=endpoint.path, app_view=endpoint.view, app_openapi_path=endpoint.openapi_path,
                     runtime_health_path=endpoint.health_path,
                     plan=plan.to_dict(), agent=agent, prepared_build=cache, use_saved_plan=False, requested_plan=None,
+                    pending_model_plan=None,
                     static_directory=static_directory)
 
     async def _ask(self, job_id: str, source: Path, prior: BuildPlan | None, error: str = "", research: str = "") -> BuildPlan:
         job = self.read(job_id)
+        options = {}
         for used in range(job["model_calls"], MAX_MODEL_CALLS):
             self.update(job_id, model_calls=used + 1)
             try:
-                return await suggested_plan(source, prior, error, research)
+                plan = await suggested_plan(source, prior, error, research, **options)
+                selected = plan.to_dict()
+                if prior is not None and selected == prior.to_dict():
+                    raise InvalidModelPlan("Ollama returned the same build plan. Address the reported error.")
+                self.update(job_id, pending_model_plan=selected)
+                return plan
             except InvalidModelPlan as exc:
                 if used + 1 == MAX_MODEL_CALLS:
                     raise
+                if isinstance(exc, NoSourceRepair):
+                    options["prefer_source_edits"] = False
                 self.update(job_id, phase="repairing", message="Correcting the build plan.")
                 error = f"{error}\n{exc}".strip()
         raise BuildError("The build used its two Ollama requests. " + error)
@@ -636,7 +656,7 @@ class AppBuilds:
                 raise BuildError("The build queue is full. Try again after a build finishes.")
             job = self.update(job_id, phase="queued", message="Queued for restart.", model_calls=0, researched=False,
                               port=None, use_saved_plan=bool(job.get("plan")) and requested_plan is None,
-                              requested_plan=requested_plan or job.get("requested_plan"))
+                              requested_plan=requested_plan or job.get("requested_plan"), pending_model_plan=None)
         self.schedule(job_id)
         return self.public(job)
 

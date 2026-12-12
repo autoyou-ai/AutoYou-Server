@@ -24,12 +24,15 @@ from starlette.websockets import WebSocketDisconnect
 from yarl import URL
 
 from autoyou_agents.app_builder_agent import broker, browser_assets, builds, public_https, runner as runtime, source
+from autoyou_agents.app_builder_agent.builds import research_failure
 from autoyou_agents.app_builder_agent.container_plan import ContainerPlan, published_app_environment, published_app_secrets
 from autoyou_agents.app_builder_agent.fastapi_project import credentials as fastapi_credentials
 from autoyou_agents.app_builder_agent.php_runtime import PHP_RUN
 from autoyou_agents.app_builder_agent.plan import (
-    BUILD_CACHE_DIR, DOTNET_PUBLISH_DIR, MAVEN_APP, NATIVE_APP, BuildPlan, InvalidModelPlan, detect_plan, suggested_plan,
+    BUILD_CACHE_DIR, DOTNET_PUBLISH_DIR, MAVEN_APP, NATIVE_APP, BuildPlan, InvalidModelPlan, NoSourceRepair,
+    detect_plan, suggested_plan,
 )
+from autoyou_agents.app_builder_agent.project_edits import edited_files
 from autoyou_agents.app_builder_agent.runner import PREVIEW_NETWORK_ENV, AppEndpoint, DockerRunner
 from autoyou_agents.app_builder_agent.services import CompanionService, service_password
 from autoyou_agents.app_builder_agent.website.backend import app as website
@@ -127,6 +130,57 @@ def test_preview_redirects_next_location_writes_without_editing_literals():
     result = website._rewrite_next_navigation(prefix + direct)
     assert result == prefix + b'window.__autoyouPreviewRedirect.href=(useElsewhere,"/login");'
     assert website._rewrite_next_navigation(result) == result
+
+
+def test_source_edits_are_packaged_once_and_preserve_line_endings(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    script = project / "app.py"
+    original = b'from older_library import feature\r\nprint(feature())\r\n'
+    script.write_bytes(original)
+    actions = [{"path": "app.py", "before": "from older_library import feature",
+                "after": "from newer_library import feature\n# Updated import"}]
+    plan = BuildPlan.parse({"stack": "python", "mode": "cli", "run": ["python", "app.py"], "edits": actions}, project)
+    archive = tmp_path / "build.tar"
+    source.project_tar(project, archive, replacements=edited_files(project, plan.edits))
+    with tarfile.open(archive) as package:
+        assert package.getnames().count("work/app.py") == 1
+        member = package.getmember("work/app.py")
+        assert member.uid == member.gid == 1000
+        assert package.extractfile(member).read() == (
+            b'from newer_library import feature\r\n# Updated import\r\nprint(feature())\r\n'
+        )
+    assert BuildPlan.parse(plan.to_dict(), project) == plan
+    assert script.read_bytes() == original
+
+
+@pytest.mark.parametrize("path", ["../app.py", "/app.py", ".env", ".git/config.json", "node_modules/lib/app.js"])
+def test_source_edits_reject_paths_outside_project_source(tmp_path, path):
+    with pytest.raises(source.BuildError):
+        BuildPlan.parse({"stack": "python", "mode": "cli", "run": ["python", "app.py"],
+                         "edits": [{"path": path, "before": "old", "after": "new"}]}, tmp_path)
+
+
+@pytest.mark.parametrize("before", ["aba", "missing"])
+def test_source_edits_require_an_unambiguous_text_match(tmp_path, before):
+    script = tmp_path / "app.py"
+    script.write_text("# abababa\n", encoding="ascii")
+    with pytest.raises(source.BuildError, match="occur exactly once"):
+        BuildPlan.parse({"stack": "python", "mode": "cli", "run": ["python", "app.py"],
+                         "edits": [{"path": "app.py", "before": before, "after": "new"}]}, tmp_path)
+    assert script.read_text(encoding="ascii") == "# abababa\n"
+
+
+def test_source_edits_keep_used_python_imports_bound(tmp_path):
+    script = tmp_path / "app.py"
+    script.write_bytes(b"from older_library import display\n\ndef greet():\n    return display('fixture')\n")
+    base = {"stack": "python", "mode": "web", "run": ["python", "app.py"]}
+    remove = {"path": "app.py", "before": "from older_library import display\n", "after": ""}
+    with pytest.raises(source.BuildError, match="still uses display"):
+        BuildPlan.parse({**base, "edits": [remove]}, tmp_path)
+    replace = {**remove, "after": "from newer_library import display\n"}
+    plan = BuildPlan.parse({**base, "edits": [replace]}, tmp_path)
+    assert b"from newer_library import display\n" in edited_files(tmp_path, plan.edits)["app.py"]
 
 
 def test_docker_jobs_use_the_mounted_user_data_directory(tmp_path, monkeypatch):
@@ -2271,6 +2325,36 @@ async def test_runtime_repair_preserves_the_existing_package_manager_pin(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_ollama_repair_gets_traceback_context_and_keeps_prior_edits(tmp_path, monkeypatch):
+    from autoyou_agents import model_config
+    from shared import ollama_gateway
+
+    script = tmp_path / "app.py"
+    script.write_bytes(b"from older_library import old_api\nold_api()\n")
+    first = {"path": "app.py", "before": "older_library", "after": "newer_library"}
+    second = {"path": "app.py", "before": "import old_api", "after": "import new_api as old_api"}
+    prior = BuildPlan.parse({"stack": "python", "mode": "web", "run": ["python", "app.py"], "edits": [first]}, tmp_path)
+    monkeypatch.setattr(model_config, "resolve_ollama_num_ctx", lambda name: (4096, "fixture"))
+
+    async def probe(_base):
+        return {"models": ["synthetic:3b"]}
+
+    async def chat(**request):
+        user_content = request["messages"][-1]["content"]
+        assert "Build diagnostics" in user_content and '"path": "app.py"' in user_content
+        assert "from newer_library import old_api" in user_content
+        assert set(request["response_format"]["properties"]) == {"edits"}
+        return {"response": json.dumps({"edits": [second]})}
+
+    monkeypatch.setattr(ollama_gateway, "probe_ollama", probe)
+    monkeypatch.setattr(ollama_gateway, "call_ollama_gateway", chat)
+    repaired = await suggested_plan(tmp_path, prior, 'File "/work/app.py", line 1\nImportError: old_api')
+    assert repaired.run == prior.run and len(repaired.edits) == 2
+    assert edited_files(tmp_path, repaired.edits)["app.py"] == b"from newer_library import new_api as old_api\nold_api()\n"
+    assert script.read_bytes() == b"from older_library import old_api\nold_api()\n"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("instructions", "model_mode", "schema_hint", "expected_mode", "expected_schema"),
     [
@@ -3187,7 +3271,7 @@ def test_repository_import_verifies_tracked_git_lfs_objects(tmp_path, monkeypatc
         assert calls == [(url, {}) for url in replies]
 
 
-@pytest.mark.parametrize("repair", ["revised", "invalid", "unavailable"])
+@pytest.mark.parametrize("repair", ["revised", "invalid", "unavailable", "source_declined"])
 def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypatch, repair):
     class FailingRunner:
         def __init__(self, _job_id, *, start_engine=False):
@@ -3203,7 +3287,7 @@ def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypat
     calls = []
     searches = []
 
-    async def suggest(_project, prior, failure, research):
+    async def suggest(_project, prior, failure, research, **options):
         assert "dependency" in failure
         calls.append(research)
         if repair == "unavailable":
@@ -3212,6 +3296,10 @@ def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypat
             if len(calls) == 1:
                 raise InvalidModelPlan("The plan needs a numeric port.")
             assert "numeric port" in failure
+        if repair == "source_declined":
+            if len(calls) == 1:
+                raise NoSourceRepair("The app needs a dependency change.")
+            assert options == {"prefer_source_edits": False}
         return BuildPlan("python", "static", directory=f"attempt-{len(calls)}")
 
     async def search(_plan, _error):
@@ -3244,9 +3332,83 @@ def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypat
             assert calls == ["test research"]
         else:
             assert job["model_calls"] == 2
-            assert calls == ["test research", "test research" if repair == "invalid" else ""]
+            assert calls == ["test research", "test research" if repair in {"invalid", "source_declined"} else ""]
         assert searches == [True]
         assert builds.catalog_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_build_resumes_an_accepted_repair_without_another_model_call(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_bytes(b"print('old value')\n")
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(manager, "schedule", lambda *_: None)
+    job_id = manager.create("folder", str(project), 0)["id"]
+    snapshot = await manager._stage(manager.read(job_id))
+    prior = BuildPlan("python", "cli", run=["python", "app.py"])
+
+    async def propose(root, *_args):
+        return BuildPlan.parse({**prior.to_dict(),
+                                "edits": [{"path": "app.py", "before": "old value", "after": "new value"}]}, root)
+
+    monkeypatch.setattr(builds, "suggested_plan", propose)
+    selected = await manager._ask(job_id, snapshot, prior)
+    assert manager.read(job_id)["pending_model_plan"] == selected.to_dict()
+
+    class RecoveredRunner:
+        def prepare(self, root, plan, *_args):
+            assert edited_files(root, plan.edits)["app.py"] == b"print('new value')\n"
+            assert (root / "app.py").read_bytes() == b"print('old value')\n"
+
+        def cache_build(self, _workspace):
+            return {}
+
+        def launch(self, _plan, _workspace):
+            return AppEndpoint(None, view="cli")
+
+    async def redundant_model_call(*_args):
+        pytest.fail("The interrupted build already has an accepted repair.")
+
+    monkeypatch.setattr(builds, "suggested_plan", redundant_model_call)
+    monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: RecoveredRunner())
+    resumed = builds.AppBuilds(manager.root)
+    await resumed._build(job_id)
+    saved = resumed.read(job_id)
+    assert saved["phase"] == "ready" and saved["model_calls"] == 1
+    assert saved["pending_model_plan"] is None
+    assert saved["plan"] == selected.to_dict()
+
+
+@pytest.mark.asyncio
+async def test_repair_research_uses_generic_import_failure_terms(monkeypatch):
+    from autoyou_agents.internet_agent import internet_tool
+
+    async def search(query, *, max_results):
+        assert query == "Python pip documentation module imports and library version compatibility"
+        assert max_results == 3
+        return {"results": [{"snippet": "Check the supported package imports."}]}
+
+    monkeypatch.setattr(internet_tool, "internet_search", search)
+    plan = BuildPlan("python", "web", run=["python", "app.py"])
+    details = await research_failure(plan, "Healthy HTTP check failed. ImportError: cannot import name 'fixture'")
+    assert details == "Check the supported package imports."
+
+
+@pytest.mark.asyncio
+async def test_repair_keeps_known_import_guidance_when_search_is_unavailable(monkeypatch):
+    from autoyou_agents.internet_agent import internet_tool
+
+    async def search(query, *, max_results):
+        assert query == "jinja2 documentation Markup import from MarkupSafe"
+        assert max_results == 3
+        raise TimeoutError
+
+    monkeypatch.setattr(internet_tool, "internet_search", search)
+    plan = BuildPlan("python", "web", run=["python", "app.py"])
+    details = await research_failure(plan, "ImportError: cannot import name 'Markup' from 'jinja2' (/work/fixture.py)")
+    assert "from markupsafe import Markup" in details
+    assert "fixture" not in details
 
 
 def test_harness_plan_retries_saved_source_without_ollama(tmp_path, monkeypatch):

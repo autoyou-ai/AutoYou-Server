@@ -10,6 +10,7 @@ import stat
 import tarfile
 import unicodedata
 import zipfile
+from io import BytesIO
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable, NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
@@ -444,16 +445,30 @@ def is_runtime_entry(name: str) -> bool:
     return name not in OMIT_DIRS and name != ".env" and not name.startswith(".env.")
 
 
-def project_tar(source: Path, output: Path) -> None:
+def project_tar(source: Path, output: Path, *, replacements: dict[str, bytes] | None = None) -> None:
     # Supply ownership for the unprivileged build user. Never package VCS metadata,
     # local dependency trees, or conventional dotenv credentials into the runner.
+    repaired = {}
+
     def select(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
         if not is_runtime_entry(PurePosixPath(info.name).name):
             return None
         info.uid = info.gid = 1000
         info.uname = info.gname = ""
         info.mode = 0o755 if info.isdir() or info.mode & 0o111 else 0o644
+        relative = info.name.removeprefix("work/")
+        if replacements and relative in replacements:
+            if not info.isfile():
+                raise BuildError("A repaired build file must be a regular project file.")
+            repaired[relative] = info
+            return None
         return info
 
     with tarfile.open(output, "w") as package:
         package.add(source, arcname="work", filter=select)
+        for relative, content in (replacements or {}).items():
+            if relative not in repaired:
+                raise BuildError("A repaired file is missing from the build copy.")
+            info = repaired[relative]
+            info.size = len(content)
+            package.addfile(info, BytesIO(content))
