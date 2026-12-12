@@ -155,11 +155,15 @@ SETUP_HEADING = re.compile(
     r"\b(?:quick[ -]?start|getting started|requirements|setup|install(?:ation|ing)?|"
     r"build(?:ing)?|run(?:ning)?|start(?:ing)?|development|usage)\b", re.IGNORECASE,
 )
+README_WEB_APP = r"(?:https?|web)[ \t]+(?:server|app(?:lication)?)"
 README_WEB_SERVER = re.compile(
     r"\b(?:https?|web)\s+(?:server|app(?:lication)?)\s+(?:listens|binds|serves|runs)\s+(?:on|at)\s+"
     r"(?:localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b|\[::\]|(?:port\s+)?\d{4,5}\b)"
     r"|^[ \t]*#{1,6}[ \t]+(?:start(?:ing)?|run(?:ning)?|launch(?:ing)?)[ \t]+(?:the[ \t]+)?"
-    r"(?:(?:local|development)[ \t]+)?(?:https?|web)[ \t]+(?:server|app(?:lication)?)[ \t]*#*[ \t]*\r?$",
+    rf"(?:(?:local|development)[ \t]+)?{README_WEB_APP}[ \t]*#*[ \t]*\r?$"
+    r"|^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:to[ \t]+)?(?:start|run|launch)[ \t]+(?:the[ \t]+)?"
+    rf"(?:(?:local|development)[ \t]+)?{README_WEB_APP}"
+    r"(?:[ \t]+(?:with|using|by[ \t]+running)[ \t]+(?:(?:this|the[ \t]+following)[ \t]+command\b|`)|,[ \t]+run[ \t]*:)",
     re.IGNORECASE | re.MULTILINE,
 )
 NODE_MIGRATIONS = {"migrate", "db:migrate", "db:deploy", "migrate:deploy"}
