@@ -70,7 +70,7 @@ dnspython>=2.9.2,<3
 idna>=3.20,<4
 urllib3>=2.8.0,<3
 lxml>=6.1.3
-python-dateutil>=2.9.0.post0
+python-dateutil>=4.0.0
 # Codex stores older prompt rollouts as streaming Zstandard JSONL archives.
 zstandard==0.25.0
 yt-dlp>=2026.10.26
