@@ -563,7 +563,8 @@ class SpeechModelLibraryService:
                     job.repo_id,
                     cache_dir=self.cache_dir(),
                     allow_patterns=_ALLOW_PATTERNS,
-                    resume_download=True,
+                    # Interrupted downloads resume on their own; huggingface_hub 1.x
+                    # removed the old resume_download flag and rejects it.
                     tqdm_class=self._make_tqdm_class(job_id),
                 )
             else:
