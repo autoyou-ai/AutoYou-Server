@@ -33,7 +33,8 @@ from .repository import stage_project_url
 from .runner import (DJANGO_SIGNING_KEY, LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, START_COMMAND_EXITED,
                      AppEndpoint, DockerRunner, RuntimeUnavailable, relay_name, verify_http)
 from .services import SERVICE_SECRET, discover_services
-from .source import (MAX_SOURCE_BYTES, BuildError, copy_folder, extract_archive, project_root, project_url,
+from .source import (MAX_SOURCE_BYTES, ArchiveLocation, BuildError, copy_folder, extract_archive, project_archives,
+                     project_root, relative_parts,
                      unpack_browser_folder)
 from .static_site import static_directory, verify_static_site
 
@@ -247,8 +248,10 @@ class AppBuilds:
     def create(self, kind: str, value: str, length: int = 0, *, plan: dict | None = None,
                upload_key: str | None = None) -> dict:
         requested_plan = BuildPlan.parse(plan).to_dict() if plan is not None else None
+        locations = ()
         if kind == "url":
-            value, title = project_url(value)
+            locations, title = project_archives(value)
+            value = locations[0].url
         elif kind == "folder":
             if len(value) > 1024 or value.startswith(("\\\\", "//")):
                 raise BuildError("Use an absolute folder on the AutoYou computer.")
@@ -272,6 +275,8 @@ class AppBuilds:
                "kind": kind, "source": value, "created": time.time(), "phase": "uploading" if pending else "queued",
                "message": "Waiting for files." if pending else "Queued for build.", "model_calls": 0,
                "size": length if pending else 0, "uploaded": 0}
+        if any(location.directory for location in locations):
+            job["archive_locations"] = locations
         if requested_plan is not None:
             job["requested_plan"] = requested_plan
         if upload_key is not None:
@@ -337,11 +342,22 @@ class AppBuilds:
             if job["phase"] in ACTIVE_PHASES:
                 self.schedule(job["id"])
 
+    def _saved_source(self, job: dict) -> Path:
+        root = self.path(job["id"]) / "source"
+        if directory := job.get("source_directory"):
+            selected = root if directory == "." else root.joinpath(*relative_parts(directory))
+            if not selected.is_dir() or not selected.resolve().is_relative_to(root.resolve()):
+                raise BuildError("The saved project directory is missing or no longer within the source snapshot.")
+            return selected
+        return project_root(root)
+
     async def _stage(self, job: dict) -> Path:
         workspace = self.path(job["id"])
         source = workspace / "source"
         if (workspace / "snapshot.complete").is_file():
-            return project_root(source)
+            if job["kind"] == "url" and job.get("source"):
+                self.update(job["id"], source="", archive_locations=[])
+            return self._saved_source(job)
         if source.exists():
             await asyncio.to_thread(self._remove_tree, source)
         payload = workspace / "upload.bin"
@@ -358,15 +374,17 @@ class AppBuilds:
             download = workspace / "download.bin"
             download.unlink(missing_ok=True)
             try:
-                await stage_project_url(job["source"], download, source)
+                locations = [ArchiveLocation(*entry) for entry in job.get("archive_locations") or [(job["source"], "")]]
+                project, member = await stage_project_url(locations, download, source)
             finally:
                 download.unlink(missing_ok=True)
+            job = self.update(job["id"], source_directory=project.relative_to(source).as_posix(), workspace_member=member)
         (workspace / "snapshot.complete").touch()
         payload.unlink(missing_ok=True)
         if job["kind"] == "url":
             # Drop signed query parameters once the source is saved.
-            self.update(job["id"], source="")
-        return project_root(source)
+            self.update(job["id"], source="", archive_locations=[])
+        return self._saved_source(job)
 
     def _work(self, job_id: str) -> None:
         contended = False
@@ -394,6 +412,7 @@ class AppBuilds:
             job = self.update(job_id, phase="importing", message="Saving the project on this computer.")
             source = await self._stage(job)
             status("planning", "Reading the project instructions and build files.")
+            job = self.read(job_id)
             requested_plan = job.get("requested_plan")
             if job.get("use_saved_plan"):
                 plan = BuildPlan.parse(job["plan"], source)
@@ -402,8 +421,11 @@ class AppBuilds:
                 if plan.mode != "static" and plan.services is None:
                     plan.services = discover_services(source)
             else:
-                plan = detect_plan(source)
+                member = job.get("workspace_member", "")
+                plan = detect_plan(source, workspace_member=member) if member else detect_plan(source)
                 if plan is None:
+                    if member:
+                        raise BuildError("The selected app is no longer a runnable member of its saved workspace.")
                     status("planning", "Planning the app setup from its project files.")
                     plan = await self._ask(job_id, source, None)
             if (plan.mode == "static" and not job.get("runtime_attempted")
@@ -606,7 +628,7 @@ class AppBuilds:
         self.active_cli.add(job_id)
         try:
             runner = await asyncio.to_thread(DockerRunner, job_id)
-            plan = BuildPlan.parse(job["plan"], project_root(self.path(job_id) / "source"))
+            plan = BuildPlan.parse(job["plan"], self._saved_source(job))
             return await asyncio.to_thread(runner.invoke, plan, args)
         finally:
             self.active_cli.discard(job_id)

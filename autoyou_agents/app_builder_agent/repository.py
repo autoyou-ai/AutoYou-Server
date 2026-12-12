@@ -16,7 +16,7 @@ import aiohttp
 
 from . import git_lfs, source
 from .public_https import DownloadError
-from .source import BuildError, SourceTree
+from .source import ArchiveLocation, ArchiveUnavailable, BuildError, SourceTree
 
 
 MAX_SUBMODULES = 24
@@ -181,20 +181,54 @@ def _extract_submodule(archive: Path, tree: SourceTree, location: Path, commit: 
         source.extract_zip(package, tree, mount=mount)
 
 
-async def stage_project_url(url: str, archive: Path, destination: Path) -> None:
-    headers = await source.download_archive(url, archive)
-    tree = await asyncio.to_thread(source.extract_archive, archive, destination)
-    repository = _archive_repository(url)
-    root = source.project_root(destination)
-    if repository is None:
-        return
+async def _download_selection(locations: list[ArchiveLocation], archive: Path) -> tuple[ArchiveLocation, dict | None]:
     try:
         async with asyncio.timeout(180):
-            await _stage_dependencies(tree, root, repository, archive, headers)
+            for index, location in enumerate(locations):
+                try:
+                    return location, await source.download_archive(location.url, archive)
+                except ArchiveUnavailable as exc:
+                    if exc.status != 404 or index + 1 == len(locations):
+                        raise
+    except TimeoutError as exc:
+        raise BuildError("Could not download the project archive from its public HTTPS host.") from exc
+    raise BuildError("The repository link has no archive location.")
+
+
+def _workspace_scope(root: Path, directory: Path) -> tuple[Path, str]:
+    from .plan import detect_plan
+
+    if directory.is_dir() and not (directory / "autoyou.app.json").is_file():
+        for ancestor in directory.parents:
+            if not ancestor.is_relative_to(root):
+                break
+            member = directory.relative_to(ancestor).as_posix()
+            if detect_plan(ancestor, workspace_member=member):
+                return ancestor, member
+    return directory, ""
+
+
+async def stage_project_url(
+    locations: list[ArchiveLocation], archive: Path, destination: Path,
+) -> tuple[Path, str]:
+    location, headers = await _download_selection(locations, archive)
+    tree = await asyncio.to_thread(source.extract_archive, archive, destination)
+    repository = _archive_repository(location.url)
+    root = source.project_root(destination)
+    if repository is None:
+        return root, ""
+    directory = root.joinpath(*source.relative_parts(location.directory)) if location.directory else root
+    build_root, member = (await asyncio.to_thread(_workspace_scope, root, directory)) if location.directory else (root, "")
+    try:
+        async with asyncio.timeout(180):
+            await _stage_dependencies(tree, root, repository, archive, headers, scope=build_root if location.directory else None)
     except (aiohttp.ClientError, DownloadError, TimeoutError) as exc:
         raise BuildError("Could not download the project's pinned dependencies over HTTPS.") from exc
     except (zipfile.BadZipFile, EOFError, RuntimeError, NotImplementedError) as exc:
         raise BuildError("Could not extract a pinned submodule archive.") from exc
+    if location.directory and (directory.relative_to(destination).as_posix(), True) not in tree.paths.values():
+        raise BuildError("The linked project folder does not exist at this repository ref. Open its folder page and copy that URL.")
+    return build_root, member
 
 
 async def _stage_lfs(
@@ -230,6 +264,7 @@ async def _stage_lfs(
 
 async def _stage_dependencies(
     tree: SourceTree, root: Path, repository: Repository, archive: Path, headers: dict[str, str] | None,
+    *, scope: Path | None = None,
 ) -> None:
     pending = [(root, repository, "", 0, headers)]
     remaining_bytes = source.MAX_SOURCE_BYTES - archive.stat().st_size
@@ -238,7 +273,12 @@ async def _stage_dependencies(
     while pending:
         directory, parent, revision, depth, parent_headers = pending.pop()
         modules = await asyncio.to_thread(_submodules, directory / ".gitmodules")
-        pointers = await asyncio.to_thread(git_lfs.pointers, directory)
+        descendant = scope if scope is not None and scope != directory and scope.is_relative_to(directory) else None
+        if descendant is not None:
+            modules = {name: remote for name, remote in modules.items()
+                       if (path := directory.joinpath(*name.split("/"))).is_relative_to(descendant)
+                       or descendant.is_relative_to(path)}
+        pointers = await asyncio.to_thread(git_lfs.pointers, directory, descendant)
         if not modules and not pointers:
             continue
         if not revision:

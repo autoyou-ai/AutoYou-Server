@@ -696,15 +696,16 @@ def _node_app_plan(root: Path, source: Path, package: dict, pin: str, runtime: s
     return None
 
 
-def _node_plan(source: Path, package: dict) -> BuildPlan | None:
+def _node_plan(source: Path, package: dict, member: Path | None = None) -> BuildPlan | None:
     pin = _node_package_manager(source, package)
     if pin is None:
         return None
     runtime = _node_runtime(source, package)
-    if plan := _node_app_plan(source, source, package, pin, runtime):
+    if member is None and (plan := _node_app_plan(source, source, package, pin, runtime)):
         return plan
     candidates = _workspace_packages(source, package, pin.partition("@")[0] or "npm")
-    plans = [plan for path, metadata in candidates if (plan := _node_app_plan(source, path, metadata, pin, runtime))]
+    plans = [plan for path, metadata in candidates if (member is None or path == member)
+             and (plan := _node_app_plan(source, path, metadata, pin, runtime))]
     return plans[0] if len(plans) == 1 else None
 
 
@@ -984,11 +985,14 @@ def _maven_app_plan(source: Path, directory: Path, projects: dict[Path, ET.Eleme
                      run=["java", "-jar", MAVEN_APP], runtime_version=runtime)
 
 
-def _maven_plan(source: Path) -> BuildPlan | None:
+def _maven_plan(source: Path, member: Path | None = None) -> BuildPlan | None:
     if not (source / "pom.xml").is_file():
         return None
     source = source.resolve()
     projects = _maven_projects(source)
+    if member is not None:
+        member = member.resolve()
+        return _maven_app_plan(source, member, projects) if member in projects else None
     candidates = [(path, plan) for path in projects if (plan := _maven_app_plan(source, path, projects))]
     if len(candidates) == 1:
         return candidates[0][1]
@@ -1003,10 +1007,15 @@ def _maven_plan(source: Path) -> BuildPlan | None:
     return web[0] if len(web) == 1 else None
 
 
-def detect_plan(source: Path) -> BuildPlan | None:
-    plan = _detect_plan(source)
+def detect_plan(source: Path, *, workspace_member: str = "") -> BuildPlan | None:
+    if workspace_member:
+        member = source.joinpath(*relative_parts(workspace_member))
+        package = _json_file(source / "package.json")
+        plan = (_node_plan(source, package, member) if isinstance(package, dict) else None) or _maven_plan(source, member)
+    else:
+        plan = _detect_plan(source)
     if plan:
-        if plan.mode == "web" and not (source / "autoyou.app.json").is_file():
+        if plan.mode == "web" and (workspace_member or not (source / "autoyou.app.json").is_file()):
             plan.auto_port = True
         if plan.mode != "static" and plan.services is None:
             plan.services = discover_services(source)

@@ -113,7 +113,7 @@ def _pointer(path: Path, root: Path) -> LFSPointer | None:
     return LFSPointer(path, oid[1].decode("ascii"), int(size[0]), len(raw))
 
 
-def pointers(root: Path) -> list[LFSPointer]:
+def pointers(root: Path, scope: Path | None = None) -> list[LFSPointer]:
     root_attributes = _attributes(root / ".gitattributes")
     macros = {}
     for pattern, *tokens in root_attributes:
@@ -129,6 +129,10 @@ def pointers(root: Path) -> list[LFSPointer]:
             (pattern, value) for pattern, *tokens in attributes
             if not pattern.startswith("[attr]") and (value := _filter(tokens, macros)) is not None
         ]
+        if scope is not None and directory != scope and scope.is_relative_to(directory):
+            # Walk the selected branch of the tree and keep its inherited rules.
+            dirs[:] = [name for name in dirs if scope.is_relative_to(directory / name)]
+            continue
         for name in sorted(files):
             path = directory / name
             if (is_runtime_entry(name) and _tracked(path, rules) and 0 < path.stat().st_size < POINTER_LIMIT

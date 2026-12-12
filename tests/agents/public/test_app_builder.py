@@ -262,6 +262,17 @@ def test_project_url_rejects_invalid_refs(suffix):
         source.project_url(f"https://github.com/example/demo/{suffix}")
 
 
+def test_project_archive_candidates_keep_gitlab_ref_type_and_encoded_slashes():
+    url = "https://gitlab.com/example/site/-/tree/release%2Fui/examples/Static%20Site?ref_type=tags"
+    locations, title = source.project_archives(url)
+    prefix = "https://gitlab.com/api/v4/projects/example%2Fsite/repository/archive.zip?sha="
+    assert title == "site"
+    assert locations == (
+        (prefix + "release%2Fui%2Fexamples&ref_type=tags", "Static Site"),
+        (prefix + "release%2Fui&ref_type=tags", "examples/Static Site"),
+    )
+
+
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize(("repo", "variable", "endpoint"), [
     ("https://github.com/example/demo/tree/feature/ui", source.GITHUB_TOKEN_ENV,
@@ -1126,6 +1137,7 @@ def test_maven_reactor_prefers_the_documented_runnable_module(tmp_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(contents, encoding="ascii")
     assert detect_plan(tmp_path) is None
+    assert detect_plan(tmp_path, workspace_member="apps/other").workdir == "apps/other"
     (tmp_path / "README.md").write_text("## Run\n\n`./mvnw --projects :web --also-make package`\n", encoding="ascii")
 
     plan = detect_plan(tmp_path)
@@ -1919,6 +1931,145 @@ def repository_archive(wrapper, commit, files):
 def lfs_pointer(payload):
     return ("version https://git-lfs.github.com/spec/v1\n"
             f"oid sha256:{hashlib.sha256(payload).hexdigest()}\nsize {len(payload)}\n").encode("ascii")
+
+
+@pytest.mark.parametrize("first_status", [404, 403])
+def test_repository_folder_saves_the_longest_ref_and_scopes_dependencies(tmp_path, monkeypatch, first_status):
+    ref = "d" * 40
+    folder = "examples/Selected App"
+    payload = b"Example data from the linked folder" * 400
+    archive = repository_archive("site-fixture", ref, {
+        "index.html": "Repository homepage",
+        ".gitattributes": "/examples/** filter=lfs\n",
+        ".gitmodules": '[submodule "unrelated"]\npath = vendor/other\nurl = https://github.com/example/private\n',
+        f"{folder}/index.html": '<main>Selected folder</main><a href="/asset.bin">Open data</a>',
+        f"{folder}/asset.bin": lfs_pointer(payload),
+        "examples/Other/asset.bin": lfs_pointer(b"Unrelated data"),
+    })
+    prefix = "https://codeload.github.com/example/site/zip/"
+    object_url = f"https://media.githubusercontent.com/media/example/site/{ref}/examples/Selected%20App/asset.bin"
+    responses = {
+        prefix + "feature/ui/examples": (first_status, b""),
+        prefix + "feature/ui": (200, archive),
+        object_url: (200, payload),
+    }
+    calls = []
+
+    @asynccontextmanager
+    async def https(**_options):
+        @asynccontextmanager
+        async def get(url, headers=None):
+            assert not headers
+            calls.append(url)
+            status, body = responses[url]
+
+            async def chunks(_limit):
+                yield body
+
+            yield public_https.Response(status, {}, len(body), chunks)
+
+        yield get
+
+    monkeypatch.setattr(source, "open_public_https", https)
+    monkeypatch.delenv(source.GITHUB_TOKEN_ENV, raising=False)
+    monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    manager = builds.AppBuilds(tmp_path / "builds")
+    link = "https://github.com/example/site/tree/feature%2Fui/examples/Selected%20App"
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        response = client.post("/api/builds", json={"kind": "url", "source": link})
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+        path = f"/api/builds/{job_id}"
+        if first_status == 403:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                job = client.get(path).json()
+                if job["phase"] == "failed":
+                    break
+                time.sleep(0.1)
+            assert job["phase"] == "failed" and "HTTP 403" in job["message"]
+            assert calls == [prefix + "feature/ui/examples"]
+            return
+        for restart in (False, True):
+            if restart:
+                assert client.post(path + "/restart").status_code == 202
+            job = wait_ready(client, path)
+            assert job["mode"] == "static" and job["model_calls"] == 0
+            document = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent")).text
+            preview = re.search(r'<iframe[^>]+src="([^"]+)"', document)[1].removeprefix("/agent/app_builder_agent")
+            assert "Selected folder" in client.get(preview).text
+            assert client.get(preview + "asset.bin").content == payload
+            assert client.get(preview + "examples/Other/asset.bin").status_code == 404
+            assert client.get(preview, headers=SHARED_REMOTE).status_code == 404
+        record = manager.read(job_id)
+        assert record["static_directory"] == f"site-fixture/{folder}"
+        assert not record["source"] and not record["archive_locations"]
+        assert calls == list(responses)
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+def test_repository_folder_builds_the_selected_workspace_member(tmp_path, monkeypatch):
+    archive = repository_archive("workspace-fixture", "d" * 40, {
+        "package.json": '{"name":"fixture","private":true,"workspaces":["apps/*","packages/*"]}',
+        "apps/other/package.json": '{"name":"other","scripts":{"start":"node -e \'process.exit(1)\'"}}',
+        "apps/selected/package.json": json.dumps({
+            "name": "selected", "scripts": {"start": "node server.cjs"}, "dependencies": {"fixture-shared": "1.0.0"},
+        }),
+        "apps/selected/server.cjs": '''const http = require('node:http');
+const shared = require('fixture-shared');
+http.createServer((req, res) => {
+  res.setHeader('content-type', 'text/html');
+  res.end('<main>' + shared + '</main>');
+}).listen(Number(process.env.PORT), '0.0.0.0');
+''',
+        "packages/shared/package.json": '{"name":"fixture-shared","version":"1.0.0","main":"index.cjs"}',
+        "packages/shared/index.cjs": "module.exports = 'Shared workspace package';",
+    })
+    root_url = "https://codeload.github.com/example/workspace/zip/main"
+
+    @asynccontextmanager
+    async def https(**_options):
+        @asynccontextmanager
+        async def get(url, headers=None):
+            assert url.startswith(root_url) and not headers
+            status = 200 if url == root_url else 404
+
+            async def chunks(_limit):
+                yield archive if status == 200 else b""
+
+            yield public_https.Response(status, {}, None, chunks)
+
+        yield get
+
+    monkeypatch.setattr(source, "open_public_https", https)
+    monkeypatch.delenv(source.GITHUB_TOKEN_ENV, raising=False)
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    manager = builds.AppBuilds(tmp_path / "builds")
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        link = "https://github.com/example/workspace/tree/main/apps/selected"
+        response = client.post("/api/builds", json={"kind": "url", "source": link})
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+        path = f"/api/builds/{job_id}"
+        try:
+            job = wait_ready(client, path, seconds=180)
+            assert job["model_calls"] == 0 and client.get(path + "/verify").json() == {"ready": True}
+            record = manager.read(job_id)
+            assert record["source_directory"] == "workspace-fixture" and record["workspace_member"] == "apps/selected"
+            assert record["plan"]["install_workdir"] == "."
+            runner = DockerRunner(job_id)
+            for restart in (False, True):
+                if restart:
+                    runner.docker("stop", "--time", "2", runner.name)
+                    monkeypatch.setattr(DockerRunner, "prepare", lambda *_args: pytest.fail("The workspace rebuilt during recovery"))
+                    assert client.post(path + "/restart").status_code == 202
+                    job = wait_ready(client, path)
+                shell = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent"))
+                preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
+                assert "Shared workspace package" in client.get(preview).text
+        finally:
+            assert client.delete(path).json() == {"removed": True}
 
 
 @pytest.mark.parametrize("result", ["ready", "private-submodule", "wrong-revision"])

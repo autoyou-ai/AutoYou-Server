@@ -11,6 +11,7 @@ import tarfile
 import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Callable, NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
 
 import aiohttp
@@ -21,6 +22,7 @@ from .public_https import DownloadError, open_public_https
 MAX_SOURCE_BYTES = 256 * 1024 * 1024
 MAX_FILES = 12_000
 MAX_METADATA_BYTES = 128 * 1024
+MAX_PATH_PARTS = 30
 UPLOAD_CHUNK_BYTES = 384 * 1024
 REMOTE_UPLOAD_CHUNK_BYTES = 32 * 1024
 OMIT_DIRS = {".git", ".hg", ".svn", "node_modules", ".venv", "__pycache__"}
@@ -32,6 +34,17 @@ GITLAB_TOKEN_ENV = "AUTOYOU_APP_BUILDER_GITLAB_TOKEN"
 
 class BuildError(ValueError):
     """A failure that can be shown to the operator."""
+
+
+class ArchiveUnavailable(BuildError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class ArchiveLocation(NamedTuple):
+    url: str
+    directory: str = ""
 
 
 def read_yaml_mapping(path: Path) -> dict:
@@ -90,7 +103,26 @@ def _gitlab_archive(project: str, ref: str = "", ref_type: str = "") -> str:
     return url
 
 
-def project_url(value: str) -> tuple[str, str]:
+def _tree_archives(route: str, archive_url: Callable[[str], str]) -> tuple[ArchiveLocation, ...]:
+    pieces = route.split("/")
+    candidates = []
+    # Resolve the whole ref first, then the longest ref that leaves a valid folder path.
+    for split in range(len(pieces), max(0, len(pieces) - MAX_PATH_PARTS - 1), -1):
+        try:
+            ref = _git_ref("/".join(pieces[:split]))
+            tail = [unquote(part, errors="strict") for part in pieces[split:]]
+            directory = "/".join(tail)
+            if tail and (relative_parts(directory) != tuple(tail) or not all(map(is_runtime_entry, tail))):
+                continue
+        except (BuildError, UnicodeDecodeError):
+            continue
+        candidates.append(ArchiveLocation(archive_url(ref), directory))
+    if not candidates:
+        raise BuildError("Use a valid branch, tag, commit, or repository folder link.")
+    return tuple(candidates)
+
+
+def project_archives(value: str) -> tuple[tuple[ArchiveLocation, ...], str]:
     value = value.strip().split("#", 1)[0]
     if re.match(r"^(?:github|gitlab)\.com/", value, re.I):
         value = "https://" + value
@@ -100,17 +132,18 @@ def project_url(value: str) -> tuple[str, str]:
         owner, repo = parts[0], parts[1].removesuffix(".git")
         if all(re.fullmatch(REPO_COMPONENT, part) for part in (owner, repo)):
             route = parts[2:]
+            prefix = f"https://codeload.github.com/{owner}/{repo}/zip/"
             ref = ""
             if not route:
                 ref = "HEAD"
             elif route[0] == "tree" and len(route) > 1:
-                ref = _git_ref("/".join(route[1:]))
+                return _tree_archives("/".join(route[1:]), lambda ref: prefix + quote(ref, safe="/")), repo
             elif route[:2] == ["releases", "tag"] and len(route) > 2:
                 ref = "refs/tags/" + _git_ref("/".join(route[2:]))
             elif route[0] == "commit" and len(route) == 2:
                 ref = _commit_ref(route[1])
             if ref:
-                return f"https://codeload.github.com/{owner}/{repo}/zip/{quote(ref, safe='/')}", repo
+                return (ArchiveLocation(prefix + quote(ref, safe="/")),), repo
     if parsed.hostname == "gitlab.com" and len(parts) >= 2 and parts[0] != "api":
         project_path, _, route = parsed.path.strip("/").partition("/-/")
         project_parts = project_path.split("/")
@@ -120,18 +153,25 @@ def project_url(value: str) -> tuple[str, str]:
             repo = project_parts[-1]
             action, _, ref = route.partition("/")
             if not route:
-                return _gitlab_archive(project), repo
+                return (ArchiveLocation(_gitlab_archive(project)),), repo
             if action == "tree" and ref:
                 ref_type = parse_qs(parsed.query).get("ref_type", [""])[0]
-                return _gitlab_archive(project, _git_ref(ref), ref_type if ref_type in {"heads", "tags"} else ""), repo
+                if ref_type not in {"heads", "tags"}:
+                    ref_type = ""
+                return _tree_archives(ref, lambda branch: _gitlab_archive(project, branch, ref_type)), repo
             if action == "releases" and ref and ref != "permalink/latest":
-                return _gitlab_archive(project, _git_ref(ref), "tags"), repo
+                return (ArchiveLocation(_gitlab_archive(project, _git_ref(ref), "tags")),), repo
             if action == "commit" and ref:
-                return _gitlab_archive(project, _commit_ref(ref)), repo
+                return (ArchiveLocation(_gitlab_archive(project, _commit_ref(ref))),), repo
     for extension in ARCHIVE_EXTENSIONS:
         if parsed.path.lower().endswith(extension):
-            return value, parts[-1][:-len(extension)][:100] or "Imported project"
+            return (ArchiveLocation(value),), parts[-1][:-len(extension)][:100] or "Imported project"
     raise BuildError("Use a GitHub or GitLab repository, branch, tag, or commit URL, or an HTTPS ZIP or TAR link.")
+
+
+def project_url(value: str) -> tuple[str, str]:
+    locations, title = project_archives(value)
+    return locations[0].url, title
 
 
 def _archive_credentials(url: str) -> tuple[str, str, dict[str, str]] | None:
@@ -190,15 +230,15 @@ async def download_archive(
                 endpoint, variable, headers = credentials
                 token = os.environ.get(variable, "").strip()
                 if not token:
-                    raise BuildError(f"The repository or ref is unavailable (HTTP {status}). Check the link, configure {variable} on the server for private access, or upload the checkout.")
+                    raise ArchiveUnavailable(status, f"The repository or ref is unavailable (HTTP {status}). Check the link, configure {variable} on the server for private access, or upload the checkout.")
                 if not re.fullmatch(r"[!-~]{1,4096}", token):
                     raise BuildError(f"The server's {variable} value is invalid.")
                 headers["Authorization"] = f"Bearer {token}"
                 status = await fetch_download(get, endpoint, output, headers, max_bytes, limit_message=limit_message)
                 if status != 200:
-                    raise BuildError(f"The repository or ref is unavailable (HTTP {status}). Check the link and the server token's repository access, or upload the checkout.")
+                    raise ArchiveUnavailable(status, f"The repository or ref is unavailable (HTTP {status}). Check the link and the server token's repository access, or upload the checkout.")
             if status != 200:
-                raise BuildError(f"The archive host returned HTTP {status}. Use an accessible archive or upload the checkout.")
+                raise ArchiveUnavailable(status, f"The archive host returned HTTP {status}. Use an accessible archive or upload the checkout.")
             return headers
     except (aiohttp.ClientError, TimeoutError) as exc:
         raise BuildError("Could not download the project archive from its public HTTPS host.") from exc
@@ -208,7 +248,7 @@ async def download_archive(
 
 def relative_parts(name: str) -> tuple[str, ...]:
     parts = tuple(name.split("/"))
-    if (not name or len(name) > 512 or len(parts) > 30 or any(
+    if (not name or len(name) > 512 or len(parts) > MAX_PATH_PARTS or any(
         part in {"", ".", ".."} or len(part.encode("utf-8")) > 240 or part.endswith((" ", "."))
         or any(char in '<>:"\\|?*' or ord(char) < 32 for char in part)
         or PureWindowsPath(part).is_reserved()
