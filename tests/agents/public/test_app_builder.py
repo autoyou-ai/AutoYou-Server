@@ -2305,7 +2305,7 @@ def test_desktop_start_waits_for_the_selected_engine(monkeypatch, platform, tran
 def test_isolated_package_does_not_start_docker_desktop(tmp_path, monkeypatch):
     host = "npipe:////./pipe/dockerDesktopLinuxEngine"
     monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(tmp_path))
-    for name in ("DOCKER_CONTEXT", runtime.DOCKER_SOCKET_ENV, runtime.PREVIEW_NETWORK_ENV):
+    for name in ("DOCKER_CONTEXT", "WSL_DISTRO_NAME", runtime.DOCKER_SOCKET_ENV, runtime.PREVIEW_NETWORK_ENV):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DOCKER_HOST", host)
     monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="win32"))
