@@ -16,7 +16,7 @@ Repository links include publicly accessible GitHub and GitLab submodules at the
 
 The importer can skip harness skill links whose targets are generated files inside an excluded dependency directory, such as a project's local virtual environment. It validates archive paths and keeps project execution inside the app runtime.
 
-App Builder downloads tracked Git LFS files that the repository archive supplies as pointers. It checks their size and SHA-256 at the saved commit before building, and counts the files toward the same project limits. Upload a checkout with its assets initialized for private GitHub LFS objects or objects on a custom LFS host.
+App Builder downloads tracked Git LFS files that the repository archive supplies as pointers. It uses the configured GitHub repository token to request download links for files in a private GitHub repository. It checks each file's size and SHA-256 at the saved commit before building, and counts the files toward the same project limits. For a custom LFS host, upload a checkout with its assets initialized.
 
 To import private repositories by link, set `AUTOYOU_APP_BUILDER_GITHUB_TOKEN` or `AUTOYOU_APP_BUILDER_GITLAB_TOKEN` in the AutoYou server process environment and restart the server. Use a token scoped to the repositories to import. GitHub requires **Contents: read** and GitLab requires a token with read API access. App Builder first attempts the public download. It scopes authentication to the submitted repository's provider API and drops it on download redirects. A saved private checkout also works through folder or archive import.
 

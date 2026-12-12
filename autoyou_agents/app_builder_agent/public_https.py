@@ -6,6 +6,7 @@ import asyncio
 import http.client
 import io
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -113,10 +114,14 @@ async def _read_curl_response(process: asyncio.subprocess.Process) -> Response:
 
 
 @asynccontextmanager
-async def _curl_get(executable: str, url: URL, headers, *, max_bytes: int, seconds: int):
+async def _curl_request(
+    executable: str, url: URL, headers, *, max_bytes: int, seconds: int, data: str | None = None,
+):
     config = _curl_config("url", str(url))
     for name, value in (headers or {}).items():
         config += _curl_config("header", f"{name}: {value}")
+    if data is not None:
+        config += _curl_config("data-binary", data)
     try:
         answers = await PublicResolver().resolve(url.raw_host, 443)
     except socket.gaierror as exc:
@@ -164,7 +169,7 @@ async def open_public_https(*, max_bytes: int, seconds: int):
         headers={"Accept-Encoding": "identity"},
     ) as session:
         @asynccontextmanager
-        async def get(url: str, headers: dict[str, str] | None = None):
+        async def request(url: str, headers: dict[str, str] | None = None, *, json_body: dict | None = None):
             nonlocal use_windows
             target = URL(url, encoded=True)
             if (target.scheme != "https" or not target.raw_host or target.port != 443
@@ -176,10 +181,17 @@ async def open_public_https(*, max_bytes: int, seconds: int):
                 pass
             else:
                 raise DownloadError("Use a public archive hostname instead of an IP address.")
+            data = json.dumps(json_body, separators=(",", ":")) if json_body is not None else None
             if not use_windows:
                 async with AsyncExitStack() as stack:
                     try:
-                        response = await stack.enter_async_context(session.get(target, headers=headers, allow_redirects=False))
+                        if data is None:
+                            result = session.get(target, headers=headers, allow_redirects=False)
+                        else:
+                            result = session.post(
+                                target, headers=headers, data=data.encode("ascii"), allow_redirects=False,
+                            )
+                        response = await stack.enter_async_context(result)
                     except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as exc:
                         cause = getattr(exc, "os_error", None)
                         if (not executable or isinstance(exc, aiohttp.ClientSSLError)
@@ -188,8 +200,8 @@ async def open_public_https(*, max_bytes: int, seconds: int):
                     else:
                         yield Response(response.status, response.headers, response.content_length, response.content.iter_chunked)
                         return
-            async with _curl_get(executable, target, headers, max_bytes=max_bytes, seconds=seconds) as response:
+            async with _curl_request(executable, target, headers, max_bytes=max_bytes, seconds=seconds, data=data) as response:
                 use_windows = True
                 yield response
 
-        yield get
+        yield request

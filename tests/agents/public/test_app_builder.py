@@ -1139,7 +1139,7 @@ def test_repository_credentials_stay_on_provider_archive_request(tmp_path, monke
 
     monkeypatch.setattr(source.aiohttp, "ClientSession", Session)
     monkeypatch.setattr(public_https, "_windows_curl", lambda: "fixture-curl.exe" if fallback else None)
-    monkeypatch.setattr(public_https, "_curl_get", curl_get)
+    monkeypatch.setattr(public_https, "_curl_request", curl_get)
     destination = tmp_path / "archive.zip"
     if variable:
         asyncio.run(source.download_archive(archive_url, destination))
@@ -1156,7 +1156,8 @@ def test_repository_credentials_stay_on_provider_archive_request(tmp_path, monke
 
 
 @pytest.mark.asyncio
-async def test_windows_curl_pins_the_public_route_and_streams_the_binary_response(tmp_path, monkeypatch):
+@pytest.mark.parametrize("data", [None, '{"operation":"download"}'])
+async def test_windows_curl_pins_the_public_route_and_streams_the_binary_response(tmp_path, monkeypatch, data):
     original = asyncio.create_subprocess_exec
     input_file = tmp_path / "curl-input.txt"
     target = "https://archive.example/fixture.zip?signature=test%2Bvalue"
@@ -1184,12 +1185,17 @@ async def test_windows_curl_pins_the_public_route_and_streams_the_binary_respons
 
     monkeypatch.setattr(public_https.PublicResolver, "resolve", resolve)
     monkeypatch.setattr(public_https.asyncio, "create_subprocess_exec", start)
-    async with public_https._curl_get("fixture-curl.exe", URL(target, encoded=True), {"Authorization": f"Bearer {token}"},
-                                     max_bytes=1024, seconds=5) as response:
+    async with public_https._curl_request(
+        "fixture-curl.exe", URL(target, encoded=True), {"Authorization": f"Bearer {token}"},
+        max_bytes=1024, seconds=5, data=data,
+    ) as response:
         assert response.status == 200 and response.content_type == "application/zip"
         assert response.content_length == len(payload)
         assert b"".join([chunk async for chunk in response.chunks(4)]) == payload
-    assert input_file.read_text(encoding="ascii").splitlines() == [f'url = "{target}"', f'header = "Authorization: Bearer {token}"']
+    config = [f'url = "{target}"', f'header = "Authorization: Bearer {token}"']
+    if data is not None:
+        config.append(r'data-binary = "{\"operation\":\"download\"}"')
+    assert input_file.read_text(encoding="ascii").splitlines() == config
 
 
 @pytest.mark.asyncio
@@ -1222,7 +1228,7 @@ async def test_windows_https_does_not_retry_certificate_or_policy_failures(monke
         pytest.fail("Windows curl must only retry a connection failure")
 
     monkeypatch.setattr(public_https, "_windows_curl", lambda: "fixture-curl.exe")
-    monkeypatch.setattr(public_https, "_curl_get", unexpected)
+    monkeypatch.setattr(public_https, "_curl_request", unexpected)
     monkeypatch.setattr(source.aiohttp.ClientSession, "get", reject)
     async with public_https.open_public_https(max_bytes=1024, seconds=5) as get:
         with pytest.raises(source.aiohttp.ClientConnectorError):
@@ -3632,6 +3638,9 @@ def test_github_recovers_an_oversized_folder_at_one_commit(tmp_path, monkeypatch
     api = "https://api.github.com/repos/zip/site"
     raw = f"https://raw.githubusercontent.com/zip/site/{commit}/"
     archive = "https://codeload.github.com/zip/site/zip/release/ui"
+    public_lfs = f"https://media.githubusercontent.com/media/zip/site/{commit}/{folder}/asset%20space.bin"
+    lfs_batch = "https://github.com/zip/site.git/info/lfs/objects/batch"
+    signed_lfs = "https://storage.example.invalid/folder-asset?signature=fixture"
     ref = "release%2Fui" if archive_limit else commit
     commit_url = f"{api}/commits/{ref}?per_page=1"
     blobs = {}
@@ -3661,7 +3670,6 @@ def test_github_recovers_an_oversized_folder_at_one_commit(tmp_path, monkeypatch
             selected, blob(f"{folder}/index.html", index_html), blob(f"{folder}/asset space.bin", pointer),
             {"path": "vendor", "mode": "160000", "type": "commit", "sha": pinned_module},
         ),
-        f"https://media.githubusercontent.com/media/zip/site/{commit}/{folder}/asset%20space.bin": payload,
         f"https://codeload.github.com/example/widget/zip/{pinned_module}":
             repository_archive("widget", pinned_module, {"app.js": module_payload}),
     }
@@ -3678,18 +3686,30 @@ def test_github_recovers_an_oversized_folder_at_one_commit(tmp_path, monkeypatch
         replies[f"{api}/git/blobs/{blobs[f'{folder}/index.html'][0]}"] = b"?" * len(index_html)
     if private:
         replies[api + "/zipball/release%2Fui"] = full
+        lfs_object = {"oid": hashlib.sha256(payload).hexdigest(), "size": len(payload)}
+        replies[lfs_batch] = json.dumps({
+            "objects": [{**lfs_object, "actions": {"download": {"href": signed_lfs}}}],
+        }).encode()
+        replies[signed_lfs] = payload
     else:
         replies[archive] = full
+        replies[public_lfs] = payload
     calls = []
 
     @asynccontextmanager
     async def https(**_options):
         @asynccontextmanager
-        async def get(url, headers=None):
-            calls.append((url, (headers or {}).get("Authorization")))
-            is_private = private and url.startswith(api + "/")
-            authenticated = bool(headers and headers.get("Authorization"))
+        async def get(url, headers=None, *, json_body=None):
+            credential = (headers or {}).get("Authorization")
+            calls.append((url, credential))
+            is_private = private and (url.startswith(api + "/") or url == lfs_batch)
+            authenticated = bool(credential)
             assert not authenticated or is_private
+            if url == lfs_batch:
+                assert json_body == {"operation": "download", "transfers": ["basic"], "objects": [lfs_object]}
+                assert credential == "Basic " + base64.b64encode(b"x-access-token:synthetic-github-token").decode()
+            else:
+                assert json_body is None
             body = replies.get(url) if authenticated or not is_private else None
 
             async def chunks(_limit):
@@ -3737,9 +3757,11 @@ def test_github_recovers_an_oversized_folder_at_one_commit(tmp_path, monkeypatch
         assert (f"{api}/git/trees/{selected}", None) in calls
     if private:
         assert (commit_url, "Bearer synthetic-github-token") in calls
+        assert (signed_lfs, None) in calls
         assert not any(url.startswith(raw) for url, _ in calls)
     else:
         assert (raw + f"{folder}/index.html", None) in calls
+        assert (public_lfs, None) in calls
 
 
 @pytest.mark.parametrize("trigger", ["download-size", "expanded-size", "file-count"])
@@ -4212,6 +4234,123 @@ def test_repository_import_verifies_tracked_git_lfs_objects(tmp_path, monkeypatc
             assert client.get(f"/apps/{job_id}/").status_code == 404
         assert not (manager.path(job_id) / "lfs-download.bin").exists()
         assert calls == [(url, {}) for url in replies]
+
+
+@pytest.mark.parametrize(("result", "error"), [
+    ("ready", ""),
+    ("batch-redirect", "GitHub Git LFS returned HTTP 307"),
+    ("wrong-object", "GitHub did not return the requested Git LFS objects"),
+    ("wrong-size", "GitHub reported a different size"),
+    ("reflected-token", "GitHub returned invalid Git LFS download headers"),
+    ("corrupt", "did not match the size and SHA-256"),
+])
+def test_private_github_import_serves_verified_lfs_without_forwarding_the_repository_token(
+    tmp_path, monkeypatch, result, error,
+):
+    token = "synthetic-repository-token"
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    payload = b"private Git LFS example"
+    empty = b""
+    oid, empty_oid = hashlib.sha256(payload).hexdigest(), hashlib.sha256(empty).hexdigest()
+    archive = repository_archive("private-site", "f" * 40, {
+        ".gitattributes": "*.bin filter=lfs -text\n",
+        ".lfsconfig": "[lfs]\nurl = https://project-controlled.example.invalid/lfs\n",
+        "README.md": "Open index.html.",
+        "index.html": '<a href="/asset.bin">Download</a>',
+        "asset.bin": lfs_pointer(payload),
+        "duplicate.bin": lfs_pointer(payload),
+        "empty.bin": lfs_pointer(empty),
+    })
+    anonymous = "https://codeload.github.com/example/private-site/zip/HEAD"
+    archive_api = "https://api.github.com/repos/example/private-site/zipball"
+    batch = "https://github.com/example/private-site.git/info/lfs/objects/batch"
+    signed = "https://lfs.example.invalid/asset?signature=short%2Blived"
+    redirected = "https://storage.example.invalid/asset?signature=new%2Bvalue"
+    empty_url = "https://lfs.example.invalid/empty"
+    delegated = "RemoteAuth synthetic-object-grant"
+    signed_auth = f"Basic {basic}" if result == "reflected-token" else delegated
+    objects = [
+        {
+            "oid": "0" * 64 if result == "wrong-object" else oid,
+            "size": len(payload) + (result == "wrong-size"),
+            "actions": {"download": {"href": signed, "header": {"Authorization": signed_auth}}},
+        },
+        {"oid": empty_oid, "size": 0, "actions": {"download": {"href": empty_url}}},
+    ]
+    batch_response = json.dumps({"transfer": "basic", "objects": objects}).encode()
+    replies = {
+        anonymous: (404, {}, b""),
+        archive_api: (200, {}, archive),
+        batch: (307, {"Location": redirected}, b"") if result == "batch-redirect" else (200, {}, batch_response),
+        signed: (302, {"Location": redirected}, b""),
+        redirected: (200, {}, b"?" + payload[1:] if result == "corrupt" else payload),
+        empty_url: (200, {}, empty),
+    }
+    calls = []
+
+    @asynccontextmanager
+    async def https(**_options):
+        @asynccontextmanager
+        async def request(url, headers=None, *, json_body=None):
+            calls.append((url, dict(headers or {}), json_body))
+            status, response_headers, body = replies[url]
+
+            async def chunks(_limit):
+                yield body[:5]
+                yield body[5:]
+
+            yield public_https.Response(status, response_headers, None, chunks)
+
+        yield request
+
+    monkeypatch.setattr(source, "open_public_https", https)
+    monkeypatch.setenv(source.GITHUB_TOKEN_ENV, token)
+    monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
+    manager = builds.AppBuilds(tmp_path / "builds")
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        submitted = client.post("/api/builds", json={"kind": "url", "source": "https://github.com/example/private-site"})
+        assert submitted.status_code == 202
+        job_id = submitted.json()["id"]
+        path = f"/api/builds/{job_id}"
+        if result == "ready":
+            assert wait_ready(client, path)["model_calls"] == 0
+            assert client.get(path + "/verify").json()["ready"] is True
+            assert client.post(path + "/restart").status_code == 202
+            assert wait_ready(client, path)["model_calls"] == 0
+            shell = client.get(f"/apps/{job_id}/")
+            preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
+            for name, expected in [("asset.bin", payload), ("duplicate.bin", payload), ("empty.bin", empty)]:
+                response = client.get(preview + name)
+                assert response.status_code == 200 and response.content == expected
+        else:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                job = client.get(path).json()
+                if job["phase"] in {"failed", "ready"}:
+                    break
+                time.sleep(0.05)
+            assert job["phase"] == "failed" and error in job["message"]
+            assert token not in job["message"] and basic not in job["message"]
+            assert not (manager.path(job_id) / "snapshot.complete").exists()
+            assert client.get(f"/apps/{job_id}/").status_code == 404
+        assert not (manager.path(job_id) / "lfs-download.bin").exists()
+        assert [(url, body) for url, _, body in calls if body is not None] == [(batch, {
+            "operation": "download", "transfers": ["basic"],
+            "objects": [{"oid": oid, "size": len(payload)}, {"oid": empty_oid, "size": 0}],
+        })]
+        assert calls[0] == (anonymous, {}, None)
+        assert calls[1][0] == archive_api and calls[1][1]["Authorization"] == f"Bearer {token}"
+        assert calls[2][0] == batch and calls[2][1] == {
+            "Authorization": f"Basic {basic}",
+            "Accept": "application/vnd.git-lfs+json",
+            "Content-Type": "application/vnd.git-lfs+json",
+        }
+        expected_transfers = []
+        if result in {"ready", "corrupt"}:
+            expected_transfers = [(signed, {"authorization": delegated}, None), (redirected, {}, None)]
+        if result == "ready":
+            expected_transfers = expected_transfers * 2 + [(empty_url, {}, None)]
+        assert calls[3:] == expected_transfers
 
 
 @pytest.mark.asyncio

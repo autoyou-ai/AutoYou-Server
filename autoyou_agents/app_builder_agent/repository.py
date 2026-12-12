@@ -328,30 +328,46 @@ async def _stage_lfs(
     tree: SourceTree, directory: Path, repository: Repository, commit: str, pointers: list[git_lfs.LFSPointer],
     download: Path, remaining_bytes: int, headers: dict[str, str] | None,
 ) -> int:
-    # GitHub's public media host does not receive repository credentials.
-    asset_headers = headers if repository.host == "gitlab.com" else None
+    github_authorization = (headers or {}).get("Authorization") if repository.host == "github.com" else None
     async with source.open_public_https(max_bytes=remaining_bytes, seconds=180) as get:
-        for pointer in pointers:
-            name = pointer.path.relative_to(directory).as_posix()
-            project_size = tree.size - pointer.pointer_size + pointer.size
-            if pointer.size > remaining_bytes or project_size > source.MAX_SOURCE_BYTES:
-                raise BuildError(f"Git LFS object {name} exceeds the remaining 256 MB project import allowance.")
-            download.unlink(missing_ok=True)
-            try:
-                status = await source.fetch_download(
-                    get, repository.lfs_object(commit, name), download, asset_headers, pointer.size,
-                    limit_message="The Git LFS object exceeded its declared size.",
-                )
-                if status != 200:
-                    raise BuildError(f"The provider returned HTTP {status}. Upload an initialized checkout if the file is private or hosted elsewhere.")
-                await asyncio.to_thread(pointer.verify, download)
-                download.replace(pointer.path)
-                tree.size = project_size
-                remaining_bytes -= pointer.size
-            except BuildError as exc:
-                raise BuildError(f"Could not import Git LFS object {name}. {exc}") from exc
-            finally:
+        for start in range(0, len(pointers), git_lfs.GITHUB_BATCH_SIZE):
+            batch = pointers[start:start + git_lfs.GITHUB_BATCH_SIZE]
+            project_size = tree.size
+            batch_bytes = 0
+            for pointer in batch:
+                project_size += pointer.size - pointer.pointer_size
+                batch_bytes += pointer.size
+                if batch_bytes > remaining_bytes or project_size > source.MAX_SOURCE_BYTES:
+                    name = pointer.path.relative_to(directory).as_posix()
+                    raise BuildError(f"Git LFS object {name} exceeds the remaining 256 MB project import allowance.")
+            actions = None
+            if github_authorization:
+                actions = await git_lfs.github_downloads(repository.path, batch, github_authorization)
+            for pointer in batch:
+                name = pointer.path.relative_to(directory).as_posix()
+                if actions is not None:
+                    url, asset_headers = actions[pointer.oid]
+                else:
+                    url = repository.lfs_object(commit, name)
+                    asset_headers = headers if repository.host == "gitlab.com" else None
                 download.unlink(missing_ok=True)
+                try:
+                    status = await source.fetch_download(
+                        get, url, download, asset_headers, pointer.size,
+                        limit_message="The Git LFS object exceeded its declared size.",
+                    )
+                    if status != 200:
+                        raise BuildError(
+                            f"The provider returned HTTP {status}. Upload an initialized checkout if the file is unavailable."
+                        )
+                    await asyncio.to_thread(pointer.verify, download)
+                    download.replace(pointer.path)
+                    tree.size += pointer.size - pointer.pointer_size
+                    remaining_bytes -= pointer.size
+                except BuildError as exc:
+                    raise BuildError(f"Could not import Git LFS object {name}. {exc}") from exc
+                finally:
+                    download.unlink(missing_ok=True)
     return remaining_bytes
 
 

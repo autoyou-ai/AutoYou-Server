@@ -1,19 +1,25 @@
-"""Find tracked Git LFS pointers and verify their downloaded objects."""
+"""Find tracked Git LFS pointers and retrieve verified Git LFS objects."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import os
 import re
 import shlex
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
+from urllib.parse import unquote
 
+from . import source
 from .source import MAX_METADATA_BYTES, BuildError, is_runtime_entry
 
 
 POINTER_LIMIT = 1024
+GITHUB_BATCH_SIZE = 32
+LFS_MEDIA_TYPE = "application/vnd.git-lfs+json"
 VERSIONS = {
     b"version https://git-lfs.github.com/spec/v1",
     b"version https://hawser.github.com/spec/v1",
@@ -32,6 +38,84 @@ class LFSPointer:
         with download.open("rb") as stream:
             if download.stat().st_size != self.size or hashlib.file_digest(stream, "sha256").hexdigest() != self.oid:
                 raise BuildError("The Git LFS object did not match the size and SHA-256 recorded in the repository.")
+
+
+async def github_downloads(
+    repository: str, pointers: list[LFSPointer], authorization: str,
+) -> dict[str, tuple[str, dict[str, str]]]:
+    token = authorization.removeprefix("Bearer ")
+    if (token == authorization or not token
+            or not re.fullmatch(rf"{source.REPO_COMPONENT}/{source.REPO_COMPONENT}", repository)):
+        raise BuildError("GitHub Git LFS requires a credential for the selected repository.")
+    objects = {}
+    for pointer in pointers:
+        if objects.setdefault(pointer.oid, pointer.size) != pointer.size:
+            raise BuildError("The project contains conflicting sizes for the same Git LFS object.")
+    basic = base64.b64encode(f"x-access-token:{token}".encode("ascii")).decode("ascii")
+    headers = {"Accept": LFS_MEDIA_TYPE, "Content-Type": LFS_MEDIA_TYPE, "Authorization": f"Basic {basic}"}
+    body = {
+        "operation": "download", "transfers": ["basic"],
+        "objects": [{"oid": oid, "size": size} for oid, size in objects.items()],
+    }
+    url = f"https://github.com/{repository}.git/info/lfs/objects/batch"
+    async with source.open_public_https(max_bytes=MAX_METADATA_BYTES, seconds=30) as request:
+        # The repository credential is used only for this exact batch endpoint.
+        async with request(url, headers=headers, json_body=body) as response:
+            if response.status != 200:
+                raise BuildError(
+                    f"GitHub Git LFS returned HTTP {response.status}. "
+                    "Check the repository token's read access or upload an initialized checkout."
+                )
+            if (response.content_length or 0) > MAX_METADATA_BYTES:
+                raise BuildError("GitHub Git LFS download metadata exceeds the import limit.")
+            payload = bytearray()
+            async for chunk in response.chunks(16 * 1024):
+                payload.extend(chunk)
+                if len(payload) > MAX_METADATA_BYTES:
+                    raise BuildError("GitHub Git LFS download metadata exceeds the import limit.")
+    try:
+        result = json.loads(payload)
+    except (ValueError, RecursionError) as exc:
+        raise BuildError("GitHub returned invalid Git LFS download metadata.") from exc
+    if (not isinstance(result, dict) or result.get("transfer", "basic") != "basic"
+            or result.get("hash_algo", "sha256") != "sha256" or not isinstance(result.get("objects"), list)):
+        raise BuildError("GitHub returned invalid Git LFS download metadata.")
+
+    downloads = {}
+    for item in result["objects"]:
+        oid = item.get("oid") if isinstance(item, dict) else None
+        if not isinstance(oid, str) or oid not in objects or oid in downloads:
+            raise BuildError("GitHub did not return the requested Git LFS objects.")
+        if type(item.get("size")) is not int or item["size"] != objects[oid]:
+            raise BuildError("GitHub reported a different size for a pinned Git LFS object.")
+        actions = item.get("actions")
+        action = actions.get("download") if isinstance(actions, dict) else None
+        href = action.get("href") if isinstance(action, dict) else None
+        if not isinstance(href, str) or "error" in item:
+            raise BuildError("A pinned Git LFS object is unavailable on GitHub. Upload an initialized checkout.")
+        try:
+            source.https_url(href)
+        except BuildError as exc:
+            raise BuildError("GitHub returned an invalid Git LFS download URL.") from exc
+        decoded_href = unquote(href)
+        if token in decoded_href or basic in decoded_href:
+            raise BuildError("GitHub returned an invalid Git LFS download URL.")
+        raw_headers = action.get("header", {})
+        if not isinstance(raw_headers, dict):
+            raise BuildError("GitHub returned invalid Git LFS download headers.")
+        download_headers = {}
+        for key, value in raw_headers.items():
+            name = key.lower()
+            if name not in {"authorization", "accept"}:
+                continue
+            if (name in download_headers or not isinstance(value, str) or not re.fullmatch(r"[ -~]{1,4096}", value)
+                    or token in value or basic in value):
+                raise BuildError("GitHub returned invalid Git LFS download headers.")
+            download_headers[name] = value
+        downloads[oid] = (href, download_headers)
+    if downloads.keys() != objects.keys():
+        raise BuildError("GitHub did not return the requested Git LFS objects.")
+    return downloads
 
 
 def _attributes(path: Path) -> list[list[str]]:
