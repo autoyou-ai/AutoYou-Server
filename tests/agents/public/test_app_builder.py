@@ -1000,6 +1000,43 @@ services:
                                                               "fixture_db", "fixture_user")]
 
 
+@pytest.mark.parametrize(("image", "kind", "version", "prefix"), [
+    ("index.docker.io/library/mysql:8", "mysql", "8.4", "MYSQL"),
+    ("mysql:8.0.45-oraclelinux9", "mysql", "8.0", "MYSQL"),
+    ("mariadb:10", "mariadb", "10.11", "MYSQL"),
+    ("docker.io/library/mariadb:11.4.10-ubi9", "mariadb", "11.4", "MARIADB"),
+    ("mariadb:latest", "mariadb", "11.8", "MARIADB"),
+])
+def test_plan_discovers_mysql_family_images_and_accounts(tmp_path, image, kind, version, prefix):
+    (tmp_path / "package.json").write_text('{"scripts":{"start":"node app.cjs"}}', encoding="ascii")
+    (tmp_path / "compose.yaml").write_text(f"""
+services:
+  web:
+    build: .
+    depends_on: [database, cache]
+  database:
+    image: {image}
+    environment:
+      - {prefix}_USER=fixture_user
+      - {prefix}_DATABASE=fixture_db
+      - {prefix}_PASSWORD=ignored-fixture-password
+  cache:
+    image: redis:7-alpine
+""", encoding="ascii")
+    plan = detect_plan(tmp_path)
+    database = CompanionService(kind, "database", version, "fixture_db", "fixture_user")
+    assert plan.services == [database, CompanionService("redis", "cache", "7")]
+    assert "ignored-fixture-password" not in json.dumps(plan.to_dict())
+    assert database.image == f"{kind}:{version}"
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).services == plan.services
+
+
+@pytest.mark.parametrize("scheme", ["mysql", "mysql+pymysql", "mariadb"])
+def test_app_builder_strips_credentials_from_mysql_family_diagnostics(scheme):
+    text = builds._safe_diagnostic(f"Connect to {scheme}://fixture:synthetic-password@database:3306/fixture_db?token=example")
+    assert text == f"Connect to {scheme}://database/fixture_db"
+
+
 @pytest.mark.parametrize("services", [
     [{"kind": "postgres", "version": "image/from-repo"}],
     [{"kind": "postgres", "name": "localhost"}],
@@ -1007,6 +1044,13 @@ services:
     [{"kind": "postgres", "name": "data"}, {"kind": "redis", "name": "data"}],
     [{"kind": "postgres"}, {"kind": "postgres", "name": "second"}],
     [{"kind": "redis", "ports": ["6379:6379"]}],
+    [{"kind": "mysql", "version": "5.7"}],
+    [{"kind": "mysql", "user": "root"}],
+    [{"kind": "mysql", "user": "a" * 33}],
+    [{"kind": "mariadb", "user": "healthcheck"}],
+    [{"kind": "mariadb", "database": "mysql"}],
+    [{"kind": "mysql"}, {"kind": "postgres"}],
+    [{"kind": "mysql", "name": "database"}, {"kind": "redis", "name": "mysql"}],
 ])
 def test_plan_rejects_unmanaged_service_settings(services):
     with pytest.raises(source.BuildError):
@@ -3058,6 +3102,152 @@ cache.connect().then(() => {
             assert job["model_calls"] == 0
             assert manager.read(job_id)["prepared_build"]["archive"] != archive
             assert client.get(open_app(job)).json() == {**initial, "postgres": 2}
+        finally:
+            assert client.delete(path).json() == {"removed": True}
+        assert runner.docker("volume", "ls", "--filter", f"label=com.autoyou.app-builder={runner.name}",
+                             "--format", "{{.Name}}") == ""
+
+
+def mysql_family_project_files(kind):
+    version, prefix = {"mysql": ("8.4", "MYSQL"), "mariadb": ("11.8", "MARIADB")}[kind]
+    return {
+        "README.md": "# Database fixture\n\n## Setup\n\nnpm run db:migrate\n\n## Start\n\nnpm start\n",
+        "compose.yaml": f"""services:
+  web:
+    build: .
+    depends_on:
+      database:
+        condition: service_healthy
+  database:
+    image: {kind}:{version}
+    environment:
+      {prefix}_USER: fixture_user
+      {prefix}_DATABASE: fixture_db
+      {prefix}_ROOT_PASSWORD: ignored-fixture-password
+    ports: ["33306:3306"]
+""",
+        "package.json": json.dumps({
+            "name": "autoyou-managed-sql-fixture", "scripts": {"start": "node app.cjs", "db:migrate": "node migrate.cjs"},
+            "dependencies": {"mysql2": "3.15.3"},
+        }),
+        "connection.cjs": """const assert = require('node:assert/strict');
+const {createConnection} = require('mysql2/promise');
+
+module.exports = function connect() {
+  const env = process.env;
+  assert.equal(env.DB_HOST, 'database');
+  assert.equal(env.DB_PORT, '3306');
+  assert.equal(env.DB_DATABASE, 'fixture_db');
+  assert.equal(env.DB_USERNAME, 'fixture_user');
+  assert.equal(env.MYSQL_PASSWORD, env.DB_PASSWORD);
+  assert.equal(env.MYSQL_ROOT_PASSWORD, undefined);
+  assert.equal(env.MARIADB_ROOT_PASSWORD, undefined);
+  return createConnection(env.DATABASE_URL);
+};
+""",
+        "migrate.cjs": """const connect = require('./connection.cjs');
+
+async function migrate() {
+  const db = await connect();
+  try {
+    await db.execute('CREATE TABLE IF NOT EXISTS visits (id INT PRIMARY KEY, tally INT NOT NULL)');
+    await db.execute('INSERT IGNORE INTO visits (id, tally) VALUES (1, 0)');
+  } finally {
+    await db.end();
+  }
+}
+migrate().catch((error) => { console.error(error.code || error.message); process.exit(1); });
+""",
+        "app.cjs": """const {createServer} = require('node:http');
+const connect = require('./connection.cjs');
+
+async function main() {
+  const db = await connect();
+  try {
+    await db.query('SELECT User FROM mysql.user');
+    throw new Error('The app account could read the system accounts.');
+  } catch (error) {
+    if (error.code !== 'ER_TABLEACCESS_DENIED_ERROR' && error.code !== 'ER_DBACCESS_DENIED_ERROR') throw error;
+  }
+  const [[identity]] = await db.query('SELECT CURRENT_USER() AS account, DATABASE() AS name, VERSION() AS version');
+  createServer(async (request, response) => {
+    try {
+      if (request.url === '/state' && request.method === 'POST') {
+        await db.execute('UPDATE visits SET tally = tally + 1 WHERE id = 1');
+      }
+      const [[{tally}]] = await db.query('SELECT tally FROM visits WHERE id = 1');
+      if (request.url === '/state') {
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify({...identity, tally}));
+      } else {
+        response.setHeader('Content-Type', 'text/html');
+        response.end('<main>Managed SQL fixture ' + tally + '</main>');
+      }
+    } catch (error) {
+      response.writeHead(503);
+      response.end('Database unavailable');
+    }
+  }).listen(Number(process.env.PORT), '0.0.0.0');
+}
+main().catch((error) => { console.error(error.code || error.message); process.exit(1); });
+""",
+    }
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+@pytest.mark.parametrize("kind", ["mysql", "mariadb"])
+def test_mysql_family_compose_app_restores_private_database_data(tmp_path, monkeypatch, kind):
+    project = tmp_path / "managed-sql-fixture"
+    project.mkdir()
+    for name, text in mysql_family_project_files(kind).items():
+        (project / name).write_text(text, encoding="ascii")
+
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        created = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        path = f"/api/builds/{job_id}"
+        runner = DockerRunner(job_id)
+        database = f"{runner.name}-{kind}"
+
+        def open_state(launch):
+            page = client.get(launch)
+            assert page.status_code == 200
+            preview = re.search(r'<iframe[^>]+src="([^"]+)"', page.text)[1].removeprefix("/agent/app_builder_agent")
+            return preview + "state"
+
+        try:
+            job = wait_ready(client, path, seconds=200)
+            assert job["model_calls"] == 0 and "autoyou-db-" not in json.dumps(job)
+            record = manager.read(job_id)
+            assert record["plan"]["setup"] == [["npm", "run", "db:migrate"]]
+            assert [entry["kind"] for entry in record["plan"]["services"]] == [kind]
+            assert runner._service_state(kind) == "healthy"
+            assert runner.docker("port", database) == ""
+            assert runner.docker("inspect", "--format", "{{.HostConfig.ReadonlyRootfs}} {{.Config.User}}", database) == "true 999:999"
+
+            launch = job["launch_path"].removeprefix("/agent/app_builder_agent")
+            state = open_state(launch)
+            initial = client.get(state).json()
+            assert (initial["tally"], initial["name"], initial["account"]) == (0, "fixture_db", "fixture_user@%")
+            if kind == "mariadb":
+                assert "mariadb" in initial["version"].lower()
+            else:
+                assert initial["version"].startswith("8.4.")
+            changed = {**initial, "tally": 1}
+            assert client.post(state).json() == changed
+
+            # Replace both containers to exercise the saved credentials and private volume.
+            runner.docker("stop", "--time", "5", runner.name)
+            runner._remove("container", database)
+            assert client.get(path + "/verify").json() == {"ready": False}
+            assert client.get(launch, follow_redirects=False).status_code == 303
+            job = wait_ready(client, path, seconds=150)
+            assert job["model_calls"] == 0
+            assert manager.read(job_id)["prepared_build"] == record["prepared_build"]
+            assert client.get(open_state(launch)).json() == changed
         finally:
             assert client.delete(path).json() == {"removed": True}
         assert runner.docker("volume", "ls", "--filter", f"label=com.autoyou.app-builder={runner.name}",

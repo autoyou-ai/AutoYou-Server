@@ -32,7 +32,7 @@ from shared.secure_storage import SecureStorageError, load_secure_json, save_sec
 
 from .broker import BROKER
 from .plan import BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, IMAGES, MAVEN_APP, NATIVE_APP, RUNNER_USER_BIN, UV_ENV_DIR, BuildPlan
-from .services import SERVICE_VERSIONS, CompanionService, service_password
+from .services import MYSQL_SERVICES, SERVICE_VERSIONS, CompanionService, service_password
 from .source import BuildError, project_tar
 
 
@@ -131,6 +131,8 @@ ALTER DATABASE :"app_db" OWNER TO :"app_user";
 SQL
 '''
 REDIS_HEALTH = 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --raw ping | grep -qx PONG'
+MYSQL_HEALTH = ('MYSQL_PWD="$MYSQL_PASSWORD" {client} --protocol=TCP --host=127.0.0.1 --connect-timeout=2 '
+                '--user="$MYSQL_USER" --database="$MYSQL_DATABASE" --batch --execute "SELECT 1" >/dev/null')
 RUN_REDIS = '''
 exec redis-server --requirepass "$REDIS_PASSWORD" --dir /data --appendonly yes \
     --maxmemory 64mb --maxmemory-policy noeviction
@@ -750,16 +752,27 @@ class DockerRunner:
             health, memory = POSTGRES_HEALTH, "256m"
             options = ["--tmpfs", "/var/run/postgresql:rw,nosuid,nodev,noexec,size=4m,uid=999,gid=999,mode=0770"]
             command = ["postgres", "-c", "listen_addresses=*", "-c", "max_connections=32", "-c", "shared_buffers=32MB"]
+        elif service.kind in MYSQL_SERVICES:
+            mysql = service.kind == "mysql"
+            health = MYSQL_HEALTH.format(client="mysql" if mysql else "mariadb")
+            memory = "512m"
+            options = ["--tmpfs", "/var/run/mysqld:rw,nosuid,nodev,noexec,size=4m,uid=999,gid=999,mode=0770"]
+            command = ["mysqld" if mysql else "mariadbd", "--bind-address=0.0.0.0", "--port=3306",
+                       "--max-connections=32", "--innodb-buffer-pool-size=64M",
+                       "--socket=/var/run/mysqld/mysqld.sock", "--pid-file=/var/run/mysqld/mysqld.pid"]
+            if mysql:
+                command.append("--mysqlx=OFF")
         else:
             health, memory, options = REDIS_HEALTH, "192m", []
             command = ["/bin/sh", "-eu", "-c", RUN_REDIS]
         aliases = ["--network-alias", service.kind]
         if service.name != service.kind:
             aliases.extend(["--network-alias", service.name])
+        scratch_size = "32m" if service.kind in MYSQL_SERVICES else "16m"
         self.docker("run", "-d", "--name", f"{self.name}-{service.kind}", "--label", f"{DOCKER_LABEL}={self.name}",
                     "--network", self.network, *aliases, "--pull", "never", *CONTAINER_LIMITS, "--user", service.owner,
                     "--memory", memory, "--memory-swap", memory, "--pids-limit", "96", "--cpus", "1",
-                    "--tmpfs", f"/tmp:rw,nosuid,nodev,size=16m,uid=999,gid={service.owner.split(':')[1]},mode=0700",
+                    "--tmpfs", f"/tmp:rw,nosuid,nodev,size={scratch_size},uid=999,gid={service.owner.split(':')[1]},mode=0700",
                     "--health-cmd", health, "--health-interval", "2s", "--health-timeout", "2s", "--health-retries", "30",
                     *mount, *options, *_docker_env_options(env), service.image, *command, env=env)
 

@@ -11,8 +11,14 @@ from shared.secure_storage import SecureStorageError, load_secure_json, save_sec
 
 from .source import BuildError, read_yaml_mapping
 
-SERVICE_VERSIONS = {"postgres": ("14", "15", "16", "17", "18"), "redis": ("7", "8")}
-DEFAULT_SERVICE_VERSION = {"postgres": "16", "redis": "7"}
+SERVICE_VERSIONS = {
+    "postgres": ("14", "15", "16", "17", "18"), "redis": ("7", "8"),
+    "mysql": ("8.0", "8.4"), "mariadb": ("10.11", "11.4", "11.8"),
+}
+DEFAULT_SERVICE_VERSION = {"postgres": "16", "redis": "7", "mysql": "8.4", "mariadb": "11.8"}
+SERVICE_VERSION_ALIASES = {"mysql": {"8": "8.4"}, "mariadb": {"10": "10.11", "11": "11.8"}}
+MYSQL_SERVICES = {"mysql", "mariadb"}
+MAX_SERVICES = 2
 POSTGRES_ADMIN = "autoyou_admin"
 SERVICE_NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}"
 ACCOUNT_NAME = r"[A-Za-z_][A-Za-z0-9_-]{0,62}"
@@ -21,11 +27,11 @@ COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-c
 RENDER_FILES = ("render.yaml", "render.yml")
 OFFICIAL_SERVICE_IMAGE = re.compile(
     r"(?:(?:docker\.io|index\.docker\.io|registry-1\.docker\.io)/)?(?:library/)?"
-    r"(postgres|redis)(?::(?:(\d+)(?:\.\d+)*(?:-[\w.-]+)?|latest|alpine|bookworm))?"
+    r"(postgres|redis|mysql|mariadb)(?::(?:(\d+)(?:\.(\d+))?(?:\.\d+)*(?:-[\w.-]+)?|latest|alpine|bookworm))?"
     r"(?:@sha256:[a-f0-9]{64})?"
 )
 SERVICES_FORMAT = {
-    "type": "array", "maxItems": len(SERVICE_VERSIONS),
+    "type": "array", "maxItems": MAX_SERVICES,
     "items": {
         "type": "object",
         "properties": {
@@ -58,13 +64,16 @@ class CompanionService:
         except TypeError as exc:
             raise BuildError("Use supported fields for the app service.") from exc
         if not isinstance(service.kind, str) or service.kind not in SERVICE_VERSIONS:
-            raise BuildError("App Builder can manage PostgreSQL and Redis services.")
+            raise BuildError("App Builder can manage PostgreSQL, MySQL, MariaDB, and Redis services.")
         version = service.version if service.version != "" else DEFAULT_SERVICE_VERSION[service.kind]
+        if isinstance(version, str):
+            version = SERVICE_VERSION_ALIASES.get(service.kind, {}).get(version, version)
         if version not in SERVICE_VERSIONS[service.kind]:
-            raise BuildError(f"The app service requests an unsupported {service.kind} major version.")
+            raise BuildError(f"The app service requests an unsupported {service.kind} version.")
         name = service.name if service.name != "" else service.kind
+        reserved = {"localhost", "postgres" if service.kind == "redis" else "redis"}
         if (not isinstance(name, str) or not re.fullmatch(SERVICE_NAME, name)
-                or name.lower() in {"localhost", *(set(SERVICE_VERSIONS) - {service.kind})}):
+                or name.lower() in reserved):
             raise BuildError("Give each app service a distinct local network name.")
         if any(not isinstance(item, str) or not re.fullmatch(ACCOUNT_NAME, item)
                for item in (service.database, service.user)):
@@ -72,28 +81,43 @@ class CompanionService:
         if service.kind == "postgres" and (service.user.lower().startswith("pg_") or service.user.lower() == POSTGRES_ADMIN
                                             or service.database.lower() in {"template0", "template1"}):
             raise BuildError("Use a PostgreSQL application database and account.")
+        if service.kind in MYSQL_SERVICES and (service.user.lower() in {"root", "mysql", "healthcheck"}
+                                               or service.database.lower() in {"mysql", "information_schema", "performance_schema", "sys"}
+                                               or (service.kind == "mysql" and len(service.user) > 32)):
+            raise BuildError("Use a MySQL or MariaDB application database and account.")
         if service.kind == "redis" and (service.database != "autoyou" or service.user != "autoyou"):
             raise BuildError("The managed Redis service uses its default database and account.")
         return cls(service.kind, name.lower(), version, service.database, service.user)
 
     @property
     def image(self) -> str:
+        if self.kind in MYSQL_SERVICES:
+            return f"{self.kind}:{self.version}"
         return f"postgres:{self.version}-bookworm" if self.kind == "postgres" else f"redis:{self.version}-alpine"
 
     @property
     def owner(self) -> str:
-        return "999:999" if self.kind == "postgres" else "999:1000"
+        return "999:1000" if self.kind == "redis" else "999:999"
 
     @property
     def data_path(self) -> str:
         if self.kind == "redis":
             return "/data"
+        if self.kind in MYSQL_SERVICES:
+            return "/var/lib/mysql"
         return "/var/lib/postgresql" if int(self.version) >= 18 else "/var/lib/postgresql/data"
 
     def app_environment(self, password: str) -> dict[str, str]:
         if self.kind == "redis":
             return {"REDIS_URL": f"redis://:{password}@{self.name}:6379/0", "REDIS_HOST": self.name,
                     "REDIS_PORT": "6379", "REDIS_PASSWORD": password}
+        if self.kind in MYSQL_SERVICES:
+            connection = {"HOST": self.name, "PORT": "3306", "USER": self.user,
+                          "PASSWORD": password, "DATABASE": self.database}
+            prefixes = ("DB", "MYSQL", "MARIADB") if self.kind == "mariadb" else ("DB", "MYSQL")
+            return {"DATABASE_URL": f"mysql://{self.user}:{password}@{self.name}:3306/{self.database}",
+                    "DB_NAME": self.database, "DB_USERNAME": self.user,
+                    **{f"{prefix}_{key}": value for prefix in prefixes for key, value in connection.items()}}
         return {"DATABASE_URL": f"postgresql://{self.user}:{password}@{self.name}:5432/{self.database}?sslmode=disable",
                 "PGHOST": self.name, "PGPORT": "5432", "PGUSER": self.user, "PGPASSWORD": password,
                 "PGDATABASE": self.database, "PGSSLMODE": "disable", "POSTGRES_HOST": self.name, "POSTGRES_PORT": "5432",
@@ -103,6 +127,9 @@ class CompanionService:
     def service_environment(self, password: str) -> dict[str, str]:
         if self.kind == "redis":
             return {"REDIS_PASSWORD": password}
+        if self.kind in MYSQL_SERVICES:
+            return {"MYSQL_DATABASE": self.database, "MYSQL_USER": self.user, "MYSQL_PASSWORD": password,
+                    "MYSQL_ROOT_HOST": "localhost", "MYSQL_ROOT_PASSWORD": "autoyou-db-" + secrets.token_hex(24)}
         data_dir = f"{self.data_path}/{self.version}/docker" if int(self.version) >= 18 else f"{self.data_path}/autoyou"
         return {"POSTGRES_USER": POSTGRES_ADMIN, "POSTGRES_DB": "postgres",
                 "POSTGRES_PASSWORD": "autoyou-db-" + secrets.token_hex(24),
@@ -113,11 +140,17 @@ class CompanionService:
 
 
 def parse_services(value: object) -> list[CompanionService]:
-    if not isinstance(value, list) or len(value) > len(SERVICE_VERSIONS):
-        raise BuildError("An app can use one PostgreSQL service and one Redis service.")
+    if not isinstance(value, list) or len(value) > MAX_SERVICES:
+        raise BuildError("An app can use one SQL database and one Redis service.")
     services = [CompanionService.parse(item) for item in value]
-    if len({service.kind for service in services}) != len(services) or len({service.name for service in services}) != len(services):
-        raise BuildError("App services must have distinct kinds and network names.")
+    aliases: set[str] = set()
+    for service in services:
+        names = {service.kind, service.name}
+        if aliases & names:
+            raise BuildError("App services must have distinct kinds and network names.")
+        aliases.update(names)
+    if sum(service.kind != "redis" for service in services) > 1:
+        raise BuildError("An app can use one SQL database and one Redis service.")
     return services
 
 
@@ -167,11 +200,17 @@ def _compose_services(document: dict) -> list[CompanionService]:
     plans = []
     for name in chosen:
         match, entry = supported[name]
-        kind, version = match.groups()
-        plan = {"kind": kind, "name": name, "version": version or ""}
-        if kind == "postgres":
+        kind, major, minor = match.groups()
+        version = f"{major}.{minor}" if kind in MYSQL_SERVICES and minor is not None else major or ""
+        plan = {"kind": kind, "name": name, "version": version}
+        if kind != "redis":
             environment = _compose_environment(entry.get("environment"))
-            plan.update(database=_compose_account(environment, "POSTGRES_DB"), user=_compose_account(environment, "POSTGRES_USER"))
+            database = "POSTGRES_DB" if kind == "postgres" else "MYSQL_DATABASE"
+            user = "POSTGRES_USER" if kind == "postgres" else "MYSQL_USER"
+            if kind == "mariadb":
+                database = "MARIADB_DATABASE" if "MARIADB_DATABASE" in environment else database
+                user = "MARIADB_USER" if "MARIADB_USER" in environment else user
+            plan.update(database=_compose_account(environment, database), user=_compose_account(environment, user))
         plans.append(plan)
     return parse_services(plans)
 
@@ -225,5 +264,6 @@ def service_password(service: CompanionService, workspace: Path, *, existing_dat
     if not isinstance(saved, dict) or not isinstance(saved.get("password"), str) or not SERVICE_SECRET.fullmatch(saved["password"]):
         raise BuildError(f"App Builder needs the original {service.kind} credentials to reopen its saved data.")
     if any(saved.get(key) != value for key, value in identity.items()):
-        raise BuildError(f"The saved {service.kind} data uses a different major version or account. Use its original settings.")
+        version_label = "version series" if service.kind in MYSQL_SERVICES else "major version"
+        raise BuildError(f"The saved {service.kind} data uses a different {version_label} or account. Use its original settings.")
     return saved["password"]

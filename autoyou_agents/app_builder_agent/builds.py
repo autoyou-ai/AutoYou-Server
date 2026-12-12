@@ -129,7 +129,7 @@ def _preview_host(job: dict) -> str | None:
 def _safe_diagnostic(value: Any) -> str:
     text = DJANGO_SIGNING_KEY.sub("[redacted]", SERVICE_SECRET.sub("[redacted]", str(value)))[-2200:]
     # Never echo credentials from package URLs or token-like environment values.
-    text = re.sub(r"(?:https?|postgres(?:ql)?|rediss?)://[^\s]+",
+    text = re.sub(r"(?:https?|postgres(?:ql)?|rediss?|(?:mysqlx?|mariadb)(?:\+[a-z0-9_.-]+)?)://[^\s]+",
                   lambda match: _url_without_secrets(match[0]), text, flags=re.IGNORECASE)
     text = re.sub(r"(?i)([\w.-]*(?:secret|token|password|api_key)[\w.-]*\s*[:=]\s*)[^\s,;]+", r"\1[redacted]", text)
     return text

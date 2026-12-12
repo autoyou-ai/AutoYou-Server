@@ -1282,8 +1282,8 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
         "and .NET 10.0/11.0 or the SDK pin from global.json. "
         "For server or CLI data, use /data when the app accepts a data path. "
         "Use data_dirs for documented writable folder names directly under workdir. The defaults are data, uploads, instance. "
-        "Use services for documented local PostgreSQL and Redis dependencies. App Builder sets DATABASE_URL and REDIS_URL. "
-        "Each service needs kind (postgres or redis) and can use a name, major version, and PostgreSQL database and user. "
+        "Use services for documented local PostgreSQL, MySQL, MariaDB, and Redis dependencies. App Builder sets DATABASE_URL and REDIS_URL. "
+        "Use postgres, mysql, mariadb, or redis as the service kind, with an optional name and version. SQL services can set database and user. "
         "Build dependencies come from the public package registries. Keep runtime services on the app's local port. "
         "Use the error to change an incorrect command or port, and avoid repeating the identical plan."
     )
