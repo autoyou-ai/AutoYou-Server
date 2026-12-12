@@ -65,7 +65,7 @@ Go builds use the public Go module proxy and checksum database. Rust builds use 
 
 Maven builds use the official Maven image with Eclipse Temurin and reach Maven Central through the build relay. App Builder looks for an executable archive in the selected project's `target` directory and prefers a single repackaged Spring Boot archive when the project also produces a thin JAR. The protected preview starts from the saved archive after a restart.
 
-PHP builds use Composer in the same PHP version as the Apache runtime. The build relay serves public dependencies from Packagist, GitHub, and npm. Laravel uses a persistent SQLite file by default and can use the managed SQL database declared by its project. The private signing key and `storage` directory let Laravel reopen its saved data after a restart.
+PHP builds use Composer in the same PHP version as the Apache runtime. The build relay serves public dependencies from Packagist, GitHub, and npm. Laravel asset builds can fetch Bunny Fonts and Google Fonts through this relay. Laravel uses a persistent SQLite file by default and can use the managed SQL database declared by its project. The private signing key and `storage` directory let Laravel reopen its saved data after a restart.
 
 In WSL, App Builder uses a configured local Docker engine. When the default Linux socket is absent, it can use Docker Desktop through the Windows Docker CLI on the distro's `PATH`. This requires Docker Desktop to publish loopback ports that the distro can reach. If the app relay is unreachable, enable the distro under **Settings > Resources > WSL Integration** or use a Docker engine inside the distro. [Docker Desktop WSL guide](https://docs.docker.com/desktop/features/wsl/#enable-docker-in-a-wsl-2-distribution)
 

@@ -1021,6 +1021,9 @@ class DockerRunner:
             elif plan.stack == "java":
                 self._exec(plan, ["/bin/sh", "-eu", "-c", WRITE_MAVEN_SETTINGS, "maven-settings",
                                   MAVEN_PROXY_SETTINGS.format(host=relay_ip), MAVEN_SETTINGS])
+            elif plan.php_node_assets:
+                # Vite's font providers use Node's fetch independently of npm.
+                options.extend(["--env", "NODE_USE_ENV_PROXY=1"])
             elif plan.node_manager == "yarn":
                 options.extend(["--env", f"YARN_HTTPS_PROXY={proxy}", "--env", f"TMPDIR={BUILD_CACHE_DIR}",
                                 "--env", "YARN_NETWORK_CONCURRENCY=8"])

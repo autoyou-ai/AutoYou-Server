@@ -133,14 +133,27 @@ def _htmx_response_header(name: str, value: str, prefix: str, original_path: str
         return None
 
 
-def _preview_html(source: str, prefix: str, path: str) -> str:
+def _preview_html(source: str, prefix: str, path: str, upstream_authority: str = "") -> str:
     # Keep absolute links and common JavaScript requests inside this app. A
     # real browser sandbox supplies the origin boundary, independent of rewriting.
-    source = rewrite_app_links(source, prefix)
+    source = rewrite_app_links(source, prefix, upstream_authority)
     shim = """<script>(function(){
 const base=PREFIX;
-const inside=(url)=>typeof url==='string' && url.startsWith('/') && !url.startsWith('//') && !url.startsWith(base)
-    ? base.slice(0,-1)+url : url;
+const upstream=UPSTREAM_AUTHORITY;
+const inside=(url)=>{
+  if(typeof url!=='string') return url;
+  if(url.startsWith('/') && !url.startsWith('//')) return url.startsWith(base)?url:base.slice(0,-1)+url;
+  if(upstream && (url.startsWith('http') || url.startsWith('//'))){
+    try {
+      const absolute=new URL(url,document.baseURI);
+      if((absolute.protocol==='http:' || absolute.protocol==='https:') && absolute.host===upstream
+          && !absolute.username && !absolute.password){
+        return base.slice(0,-1)+absolute.pathname+absolute.search+absolute.hash;
+      }
+    } catch (_) {}
+  }
+  return url;
+};
 const fetchOriginal=window.fetch;
 window.fetch=(url,options)=>fetchOriginal.call(window,inside(url),options);
 const open=XMLHttpRequest.prototype.open;
@@ -165,7 +178,7 @@ for(const key of ['WebSocket','EventSource']){
     return Reflect.construct(target,args,newTarget);
   }});
 }
-})();</script>""".replace("PREFIX", json.dumps(prefix))
+})();</script>""".replace("PREFIX", json.dumps(prefix)).replace("UPSTREAM_AUTHORITY", json.dumps(upstream_authority))
     directory = path.rpartition("/")[0] + "/"
     shim = f'<base href="{html.escape(prefix.rstrip("/") + directory, quote=True)}">' + shim
     head = re.search(r"<head(?:\s[^>]*)?>", source[:16384], re.I)
@@ -173,11 +186,12 @@ for(const key of ['WebSocket','EventSource']){
 
 
 def _rewrite_document(content: bytes, media_type: str, prefix: str, path: str, assets: Path,
-                      *, htmx_request: bool) -> bytes:
+                      *, htmx_request: bool, upstream_authority: str = "") -> bytes:
     text = content.decode("utf-8", errors="replace")
     if media_type == "text/html":
         # Fragments are inserted into a document that already has the preview bridge.
-        text = rewrite_app_links(text, prefix) if htmx_request else _preview_html(text, prefix, path)
+        text = (rewrite_app_links(text, prefix, upstream_authority) if htmx_request else
+                _preview_html(text, prefix, path, upstream_authority))
         with suppress(OSError, ValueError):
             text = rewrite_browser_assets(text, prefix, assets)
     else:
@@ -399,7 +413,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                 content.extend(chunk)
             if content and reply.content_type in {"text/html", "text/css"}:
                 content = _rewrite_document(bytes(content), reply.content_type, prefix, target_path, asset_folder,
-                                            htmx_request=htmx_request)
+                                            htmx_request=htmx_request, upstream_authority=urlsplit(target).netloc)
             if content and reply.content_type == "text/html":
                 headers = {key: value for key, value in headers.items() if key.lower() != "content-type"}
                 headers["Content-Type"] = "text/html; charset=utf-8"

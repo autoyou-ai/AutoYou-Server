@@ -106,12 +106,13 @@ def parse_asset(url: str) -> BrowserAsset | None:
 class BrowserReferences(HTMLParser):
     """Find asset attributes while leaving the page's surrounding markup intact."""
 
-    def __init__(self, document: str, replacements=None, *, app_prefix: str = ""):
+    def __init__(self, document: str, replacements=None, *, app_prefix: str = "", upstream_authority: str = ""):
         super().__init__(convert_charrefs=False)
         self.assets: dict[str, BrowserAsset] = {}
         self.edits: list[tuple[int, int, str]] = []
         self.replacements = replacements
         self.app_prefix = app_prefix
+        self.upstream_authority = upstream_authority
         self.document = document
         self.line = 1
         self.line_offset = 0
@@ -126,8 +127,10 @@ class BrowserReferences(HTMLParser):
         if self.app_prefix:
             local = {}
             for name, value in attrs:
-                if name in {"src", "href", "action", "poster"} and value and value.startswith("/") and not value.startswith("//"):
-                    local.setdefault(name, self.app_prefix.rstrip("/") + value)
+                if name in {"src", "href", "action", "poster"} and value:
+                    path = self._app_path(value)
+                    if path and not path.startswith(self.app_prefix):
+                        local.setdefault(name, self.app_prefix.rstrip("/") + path)
             if local:
                 self._replace_attributes(tag, local)
             return
@@ -156,6 +159,19 @@ class BrowserReferences(HTMLParser):
         if replacement:
             self._replace_attributes(tag, {key: replacement})
 
+    def _app_path(self, value: str) -> str | None:
+        if value.startswith("/") and not value.startswith("//"):
+            return value
+        if not self.upstream_authority:
+            return None
+        try:
+            url = urlsplit(value)
+        except ValueError:
+            return None
+        if url.scheme not in {"", "http", "https"} or url.netloc.lower() != self.upstream_authority:
+            return None
+        return url._replace(scheme="", netloc="", path=url.path or "/").geturl()
+
     def _replace_attributes(self, tag: str, replacements: dict[str, str]) -> None:
         raw = self.get_starttag_text()
         line, column = self.getpos()
@@ -174,8 +190,10 @@ class BrowserReferences(HTMLParser):
         self.handle_starttag(tag, attrs)
 
 
-def rewrite_app_links(document: str, prefix: str) -> str:
-    return _apply_edits(document, BrowserReferences(document, app_prefix=prefix).edits)
+def rewrite_app_links(document: str, prefix: str, upstream_authority: str = "") -> str:
+    return _apply_edits(document, BrowserReferences(
+        document, app_prefix=prefix, upstream_authority=upstream_authority,
+    ).edits)
 
 
 def rewrite_browser_assets(document: str, prefix: str, folder: Path) -> str:

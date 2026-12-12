@@ -33,7 +33,7 @@ elif BUILD_STACK == "java":
     PACKAGE_HOSTS = {"repo.maven.apache.org", "repo1.maven.org"}
 elif BUILD_STACK == "php":
     PACKAGE_HOSTS = {"repo.packagist.org", "packagist.org", "api.github.com", "codeload.github.com", "github.com",
-                     "registry.npmjs.org"}
+                     "registry.npmjs.org", "fonts.bunny.net", "fonts.googleapis.com", "fonts.gstatic.com"}
 
 
 def public_addresses(records):

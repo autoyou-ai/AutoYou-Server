@@ -62,6 +62,21 @@ def test_preview_preserves_scripts_and_rebases_unquoted_app_paths():
     assert 'const text = "href=/reference";' in preview
 
 
+def test_preview_rebases_absolute_urls_for_the_private_upstream():
+    document = (
+        '<link rel="stylesheet" href="http://fixture-relay:8080/build/app.css?v=1&amp;mode=light">'
+        '<form action="https://fixture-relay:8080/submit">'
+        '<img src="//fixture-relay:8080/image.png">'
+        '<a href="http://fixture-relay:8081/unrelated">Elsewhere</a>'
+        '<a href="https://fixture-relay:8080@example.invalid/file">External</a>'
+    )
+    preview = website._preview_html(document, "/preview/", "/", "fixture-relay:8080")
+    assert 'href="/preview/build/app.css?v=1&amp;mode=light"' in preview
+    assert 'action="/preview/submit"' in preview and 'src="/preview/image.png"' in preview
+    assert 'href="http://fixture-relay:8081/unrelated"' in preview
+    assert 'href="https://fixture-relay:8080@example.invalid/file"' in preview
+
+
 def test_docker_jobs_use_the_mounted_user_data_directory(tmp_path, monkeypatch):
     monkeypatch.setenv(PREVIEW_NETWORK_ENV, "autoyou_fixture_app_builder_preview")
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "volume"))
@@ -172,7 +187,7 @@ $app->handleRequest(Illuminate\\Http\\Request::capture());
 use Illuminate\\Support\\Facades\\Crypt;
 use Illuminate\\Support\\Facades\\DB;
 use Illuminate\\Support\\Facades\\Route;
-Route::get('/', fn () => '<link rel="stylesheet" href="/build/theme.css"><main>Laravel fixture</main>');
+Route::get('/', fn () => '<link rel="stylesheet" href="'.asset('build/theme.css').'"><main>Laravel fixture</main>');
 Route::get('/state', function () {
     $secret = DB::table('fixture_state')->value('secret');
     return [
@@ -235,6 +250,7 @@ def test_laravel_upload_serves_php_assets_and_restores_database(tmp_path, monkey
                 pytest.fail(builds._safe_diagnostic(details))
             assert home.status_code == 200 and "<main>Laravel fixture</main>" in home.text
             assert "<?php" not in home.text and "x-powered-by" not in home.headers
+            assert f'href="/agent/app_builder_agent{preview}build/theme.css"' in home.text
             assert "seagreen" in client.get(preview + "build/theme.css").text
             assert client.get(preview + "auth.json").status_code == 403
             assert client.get(preview + "state").json() == {"value": None, "driver": "sqlite", "environment": "production"}
