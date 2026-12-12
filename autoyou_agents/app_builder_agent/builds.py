@@ -169,11 +169,16 @@ async def research_failure(plan: BuildPlan, error: str) -> str:
         return ""
 
 
-def _refresh_node_install(plan: BuildPlan, error: str) -> list[str] | None:
+def _refresh_install(plan: BuildPlan, error: str) -> list[str] | None:
     command = plan.install
-    if plan.stack != "node" or not command:
+    if not command:
         return None
     lowered = error.lower()
+    if (plan.uses_uv and "--locked" in command
+            and "the lockfile at `uv.lock` needs to be updated, but `--locked` was provided" in lowered):
+        return [arg for arg in command if arg != "--locked"]
+    if plan.stack != "node":
+        return None
     if command[:2] == ["npm", "ci"] and any(hint in lowered for hint in ("in sync", "lockfile", "usage: npm ci")):
         return ["npm", "install", *command[2:]]
     if command[:2] == ["pnpm", "install"] and "--frozen-lockfile" in command and any(
@@ -511,7 +516,7 @@ class AppBuilds:
                         retrying_start = True
                         plan = replace(plan, run=run)
                         continue
-                    install = _refresh_node_install(plan, error) if not refreshed_dependencies else None
+                    install = _refresh_install(plan, error) if not refreshed_dependencies else None
                     if install:
                         status("repairing", "The lockfile is stale. Refreshing dependencies inside the build container.")
                         refreshed_dependencies = True

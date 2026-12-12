@@ -6,7 +6,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import socket
 import sys
@@ -877,6 +877,45 @@ def test_python_console_plan_uses_the_installed_entry_point(tmp_path):
     assert detect_plan(tmp_path) is None
     (tmp_path / "index.html").write_text("<h1>Existing website</h1>", encoding="ascii")
     assert detect_plan(tmp_path).mode == "static"
+
+
+def test_uv_workspace_keeps_the_workspace_for_a_linked_or_documented_app(tmp_path):
+    (tmp_path / "uv.lock").touch()
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.uv.workspace]\nmembers = ["apps/*"]\nexclude = ["apps/ignored"]\n', encoding="ascii",
+    )
+    for name in ("site", "ignored"):
+        directory = tmp_path / "apps" / name
+        directory.mkdir(parents=True)
+        (directory / "pyproject.toml").write_text(
+            f'[project]\nname = "fixture-{name}"\nversion = "1.0"\nrequires-python = "==3.13.*"\n', encoding="ascii",
+        )
+        (directory / "app.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n", encoding="ascii")
+
+    assert detect_plan(tmp_path, workspace_member="apps/ignored") is None
+    automatic = detect_plan(tmp_path)
+    linked = detect_plan(tmp_path, workspace_member="apps/site")
+    (tmp_path / "README.md").write_text("`cd apps/site && uv run --locked python -m uvicorn app:app`", encoding="ascii")
+    documented = detect_plan(tmp_path)
+    for candidate in (automatic, linked, documented):
+        plan = BuildPlan.parse(candidate.to_dict(), tmp_path)
+        assert plan.workdir == "apps/site" and plan.install_workdir == "."
+        assert plan.install == ["uv", "sync", "--locked", "--no-dev", "--package", "fixture-site"]
+        assert plan.runtime_version == "3.13"
+
+
+def test_uv_plan_accepts_only_a_local_locked_sync_and_runs_python(tmp_path):
+    plan = {"stack": "python", "mode": "web", "install": ["uv", "sync", "--locked", "--no-dev"],
+            "run": ["python", "-m", "uvicorn", "app:app"]}
+    with pytest.raises(source.BuildError, match="requires uv.lock and pyproject.toml"):
+        BuildPlan.parse(plan, tmp_path)
+    for name in ("uv.lock", "pyproject.toml"):
+        (tmp_path / name).touch()
+    assert BuildPlan.parse(plan, tmp_path).uses_uv
+    with pytest.raises(source.BuildError, match="Use uv sync"):
+        BuildPlan.parse({**plan, "run": ["uv", "run", "uvicorn", "app:app"]}, tmp_path)
+    with pytest.raises(source.BuildError, match="Use uv sync"):
+        BuildPlan.parse({**plan, "install": [*plan["install"], "--project", "../another"]}, tmp_path)
 
 
 @pytest.mark.parametrize("scripts", [
@@ -2516,16 +2555,22 @@ def test_multistage_docker_site_builds_from_a_folder_upload_and_restores(tmp_pat
 
 
 @pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
-def test_python_console_project_opens_and_restores_without_ollama(tmp_path, monkeypatch):
+@pytest.mark.parametrize("package_manager", ["pip", "uv"])
+def test_python_console_project_opens_and_restores_without_ollama(tmp_path, monkeypatch, package_manager):
     project = tmp_path / "python-command"
     project.mkdir()
     (project / "pyproject.toml").write_text(
         '[build-system]\nrequires = ["setuptools>=68"]\nbuild-backend = "setuptools.build_meta"\n'
-        '[project]\nname = "fixture-command"\nversion = "1.0"\n'
+        '[project]\nname = "fixture-command"\nversion = "1.0"\nrequires-python = "==3.12.*"\n'
         '[project.scripts]\nfixture-command = "fixture_tool:main"\n'
         '[tool.setuptools]\npy-modules = ["fixture_tool"]\n',
         encoding="ascii",
     )
+    if package_manager == "uv":
+        (project / "uv.lock").write_text(
+            'version = 1\nrevision = 5\nrequires-python = "==3.12.*"\n\n'
+            '[[package]]\nname = "fixture-command"\nversion = "1.0"\nsource = { editable = "." }\n', encoding="ascii",
+        )
     (project / "fixture_tool.py").write_text(
         "import argparse\n"
         "def main():\n"
@@ -3017,6 +3062,99 @@ cache.connect().then(() => {
             assert client.delete(path).json() == {"removed": True}
         assert runner.docker("volume", "ls", "--filter", f"label=com.autoyou.app-builder={runner.name}",
                              "--format", "{{.Name}}") == ""
+
+
+def uv_workspace_project_files(*, stale=False):
+    lock = Path(__file__).resolve().parents[2] / "fixtures" / "app_builder_uv.lock"
+    version = "0.34.3" if stale else "0.35.0"
+    return {
+        "README.md": "# Locked Python fixture\n\n## Run\n\n`uv run uvicorn app:app`\n",
+        "pyproject.toml": f"""[project]
+name = "autoyou-uv-fixture"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["autoyou-appbuilder-locked-workspace-fixture", "uvicorn=={version}"]
+
+[tool.uv.sources]
+autoyou-appbuilder-locked-workspace-fixture = {{ workspace = true }}
+
+[tool.uv.workspace]
+members = ["packages/shared"]
+""",
+        "packages/shared/pyproject.toml": """[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoyou-appbuilder-locked-workspace-fixture"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+""",
+        "packages/shared/autoyou_locked_sample/__init__.py": 'MESSAGE = "Workspace locked dependency verified"\n',
+        "app.py": """from uvicorn import __version__
+from autoyou_locked_sample import MESSAGE
+
+async def app(scope, receive, send):
+    if scope["type"] != "http":
+        return
+    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/html")]})
+    await send({"type": "http.response.body", "body": f"<main>{MESSAGE} {__version__}</main>".encode("ascii")})
+""",
+        "uv.lock": lock.read_text(encoding="ascii"),
+    }
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+@pytest.mark.parametrize("stale", [False, True], ids=["locked", "stale"])
+def test_uv_workspace_serves_the_saved_environment_without_ollama(tmp_path, monkeypatch, stale):
+    project = tmp_path / "uv-workspace"
+    files = uv_workspace_project_files(stale=stale)
+    for name, body in files.items():
+        path = project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body.encode("ascii"))
+    prepare = DockerRunner.prepare
+    attempts = []
+
+    def track_prepare(self, source_path, plan, workspace, update):
+        attempts.append(plan.install)
+        return prepare(self, source_path, plan, workspace, update)
+
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(DockerRunner, "prepare", track_prepare)
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    payload = {"kind": "folder", "source": str(project)}
+    if not stale:
+        payload["plan"] = detect_plan(project).to_dict()
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        created = client.post("/api/builds", json=payload)
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        path = f"/api/builds/{job_id}"
+        try:
+            job = wait_ready(client, path, seconds=240)
+            saved = manager.read(job_id)
+            assert saved["prepared_build"]
+            runner = DockerRunner(job_id)
+            assert runner.docker("exec", runner.name, "test", "!", "-e", f"{runtime.UV_TOOL_PREFIX}/bin/uv") == ""
+            for cold in (False, True):
+                if cold:
+                    runner.docker("stop", "--time", "2", runner.name)
+                    assert client.post(path + "/restart").status_code == 202
+                    job = wait_ready(client, path)
+                assert job["model_calls"] == 0 and client.get(path + "/verify").json() == {"ready": True}
+                shell = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent"))
+                preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
+                version = "0.34.3" if stale else "0.35.0"
+                assert f"<main>Workspace locked dependency verified {version}</main>" in client.get(preview).text
+
+            expected = [["uv", "sync", "--locked", "--no-dev"]]
+            if stale:
+                expected.append(["uv", "sync", "--no-dev"])
+            assert attempts == expected and manager.read(job_id)["prepared_build"] == saved["prepared_build"]
+            assert (project / "uv.lock").read_bytes() == files["uv.lock"].encode("ascii")
+        finally:
+            assert client.delete(path).json() == {"removed": True}
 
 
 def native_toolchain_project_files(stack):

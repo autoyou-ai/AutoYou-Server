@@ -31,7 +31,7 @@ from autoyou_agents.shared_tools._subprocess_env import scrubbed_subprocess_env
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .broker import BROKER
-from .plan import BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, IMAGES, MAVEN_APP, NATIVE_APP, RUNNER_USER_BIN, BuildPlan
+from .plan import BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, IMAGES, MAVEN_APP, NATIVE_APP, RUNNER_USER_BIN, UV_ENV_DIR, BuildPlan
 from .services import SERVICE_VERSIONS, CompanionService, service_password
 from .source import BuildError, project_tar
 
@@ -56,6 +56,8 @@ PREVIEW_NETWORK_ENV = "AUTOYOU_APP_BUILDER_PREVIEW_NETWORK"
 RUNNER_USER = "1000:1000"
 NODE_TOOL_PREFIX = "/tmp/.local"
 NPM_REGISTRY = "https://registry.npmjs.org/"
+UV_VERSION = "0.13.14"
+UV_TOOL_PREFIX = f"{BUILD_CACHE_DIR}/uv-tool"
 MAVEN_SETTINGS = "/tmp/autoyou-maven-settings.xml"
 MAVEN_PROXY_SETTINGS = """<settings><proxies><proxy>
   <id>autoyou</id><active>true</active><protocol>http</protocol><host>{host}</host><port>8888</port>
@@ -806,7 +808,10 @@ class DockerRunner:
         app_env.update(self._framework_environment(plan, workspace))
         paths = [RUNNER_USER_BIN, "/usr/local/bin", "/usr/bin", "/bin"]
         runtime_options = []
-        if plan.stack == "go":
+        if plan.uses_uv:
+            paths.insert(0, f"{UV_ENV_DIR}/bin")
+            runtime_options = ["--env", f"VIRTUAL_ENV={UV_ENV_DIR}"]
+        elif plan.stack == "go":
             paths.insert(1, "/usr/local/go/bin")
             runtime_options = ["--env", f"GOPATH={BUILD_CACHE_DIR}/go", "--env", f"GOCACHE={BUILD_CACHE_DIR}/go-build",
                                "--env", f"GOTMPDIR={BUILD_CACHE_DIR}", "--env", "GOTOOLCHAIN=local", "--env", "GOTELEMETRY=off"]
@@ -939,9 +944,18 @@ class DockerRunner:
             relay_ip = self._network_ip(self.relay)
             proxy = f"http://{relay_ip}:8888"
             options = ["--env", f"HTTPS_PROXY={proxy}", "--env", f"https_proxy={proxy}",
-                       "--env", "PIP_USER=1", "--env", "PIP_INDEX_URL=https://pypi.org/simple/",
+                       "--env", f"PIP_USER={int(not plan.uses_uv)}", "--env", "PIP_INDEX_URL=https://pypi.org/simple/",
                        "--env", f"npm_config_registry={NPM_REGISTRY}"]
-            if plan.stack == "go":
+            if plan.uses_uv:
+                update("installing", "Preparing the project's Python package manager.")
+                self.docker("exec", "--workdir", "/tmp", *options, self.name,
+                            "/usr/local/bin/python", "-I", "-m", "pip", "--isolated", "install", "--no-cache-dir",
+                            "--only-binary=:all:", "--no-deps", "--index-url", "https://pypi.org/simple/",
+                            "--prefix", UV_TOOL_PREFIX, f"uv=={UV_VERSION}", timeout=180)
+                options.extend(["--env", f"UV_PROJECT_ENVIRONMENT={UV_ENV_DIR}", "--env", "UV_PYTHON=/usr/local/bin/python",
+                                "--env", "UV_PYTHON_DOWNLOADS=0", "--env", f"UV_CACHE_DIR={BUILD_CACHE_DIR}/uv",
+                                "--env", "UV_LINK_MODE=copy"])
+            elif plan.stack == "go":
                 options.extend(["--env", f"GOPROXY=http://{relay_ip}:{GO_MODULE_PORT}"])
             elif plan.stack == "java":
                 self._exec(plan, ["/bin/sh", "-eu", "-c", WRITE_MAVEN_SETTINGS, "maven-settings",
@@ -955,6 +969,8 @@ class DockerRunner:
             for stage, argv in (("installing", plan.install), ("building", plan.build)):
                 if argv:
                     update(stage, "Installing dependencies." if stage == "installing" else "Building the project.")
+                    if argv[0] == "uv":
+                        argv = [f"{UV_TOOL_PREFIX}/bin/uv", *argv[1:]]
                     if stage == "building" and plan.stack == "rust":
                         argv = [*argv, "--profile", "dev"]
                     if plan.stack == "java" and argv[0] == "mvn":
@@ -966,7 +982,7 @@ class DockerRunner:
         if plan.stack == "java" and plan.run[:3] == ["java", "-jar", MAVEN_APP]:
             self._exec(plan, ["/bin/sh", "-eu", "-c", STAGE_MAVEN_APP, "maven-artifact",
                               MAVEN_ARTIFACT_SELECTOR, MAVEN_APP])
-        if plan.stack in {"go", "rust", "dotnet", "java"} or plan.node_manager in {"pnpm", "yarn"}:
+        if plan.uses_uv or plan.stack in {"go", "rust", "dotnet", "java"} or plan.node_manager in {"pnpm", "yarn"}:
             self._exec(plan, ["/bin/sh", "-eu", "-c", CLEAR_BUILD_CACHE, "build-cache", BUILD_CACHE_DIR])
         if plan.setup:
             update("configuring", "Running the project's setup commands.")

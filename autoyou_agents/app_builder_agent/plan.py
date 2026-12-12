@@ -9,7 +9,7 @@ import re
 import shlex
 import tomllib
 import xml.etree.ElementTree as ET
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,9 @@ from .static_site import verify_static_site
 NATIVE_APP = "/work/.autoyou-app"
 RUNNER_USER_BIN = "/tmp/.local/bin"
 BUILD_CACHE_DIR = "/autoyou-build-cache"
+UV_ENV_DIR = "/work/.venv"
+UV_INSTALL = ("uv", "sync", "--locked", "--no-dev")
+PYTHON_PACKAGE_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9])?")
 DOTNET_PUBLISH_DIR = "/work/.autoyou-publish"
 DOTNET_FRAMEWORK = re.compile(r"net(10\.0|11\.0)")
 DOTNET_SDK_VERSION = re.compile(r"(10\.0|11\.0)\.[1-9]\d{2}")
@@ -48,7 +51,7 @@ VERSIONS = {"python": {"3.11", "3.12", "3.13"}, "node": {"22", "24", "26"},
             "go": {"1.26", "1.27"}, "rust": set(RUST_TOOLCHAINS), "dotnet": {"10.0", "11.0"},
             "java": set(JAVA_VERSIONS)}
 EXECUTABLES = {
-    "python": {"python", "python3", "pip", "pip3"}, "node": {"node", "npm", "npx", "pnpm", "yarn"},
+    "python": {"python", "python3", "pip", "pip3", "uv"}, "node": {"node", "npm", "npx", "pnpm", "yarn"},
     "go": {"go", NATIVE_APP}, "rust": {"cargo", NATIVE_APP},
     "dotnet": {"dotnet"}, "java": {"mvn", "java"},
 }
@@ -133,7 +136,8 @@ README_NODE_RUN = re.compile(
 README_UVICORN = re.compile(
     r"(?m)(?:^[ \t]*(?:\$[ \t]+)?|(?<=\x60))"
     r"(?:cd[ \t]+(?P<workdir>[^&\x60\r\n]+?)[ \t]*(?:&&[ \t]*|\r?\n[ \t]*(?:\$[ \t]+)?))?"
-    r"(?:(?:python(?:3(?:\.\d+)?)?[ \t]+-m|uv[ \t]+run|poetry[ \t]+run)[ \t]+)?"
+    r"(?:(?:uv[ \t]+run(?:[ \t]+--(?:locked|no-dev|no-sync))*|poetry[ \t]+run)[ \t]+)?"
+    r"(?:python(?:3(?:\.\d+)?)?[ \t]+-m[ \t]+)?"
     r"uvicorn[ \t]+(?P<arguments>[^\x60\r\n]+)"
 )
 UVICORN_FLAGS = {"--factory", "--reload", "--no-server-header", "--no-access-log"}
@@ -172,6 +176,14 @@ def _argv(value: Any, stack: str, field: str) -> list[str]:
         raise BuildError(f"The {field} command must use up to {MAX_ARGUMENTS} non-empty arguments. Use [] to omit it.")
     if value and (value[0] not in EXECUTABLES[stack] or (value[0] == NATIVE_APP and field not in {"setup", "run"})):
         raise BuildError("The build plan must use tools from its selected container image.")
+    if value and value[0] == "uv":
+        options = value[2:]
+        if options[:1] == ["--locked"]:
+            options = options[1:]
+        if (field != "install" or value[:2] != ["uv", "sync"] or options[:1] != ["--no-dev"]
+                or (len(options) != 1 and not (len(options) == 3 and options[1] == "--package"
+                                               and PYTHON_PACKAGE_NAME.fullmatch(options[2])))):
+            raise BuildError("Use uv sync --locked --no-dev to install Python dependencies from uv.lock.")
     return value
 
 
@@ -238,6 +250,10 @@ class BuildPlan:
             raise BuildError("Persistent data directories must be distinct folder names in the app's working directory.")
         for field in COMMAND_FIELDS:
             setattr(plan, field, _argv(getattr(plan, field) or [], plan.stack, field))
+        if source is not None and plan.uses_uv:
+            install_dir = source / (plan.install_workdir or plan.workdir)
+            if any(not (install_dir / name).is_file() for name in ("uv.lock", "pyproject.toml")):
+                raise BuildError("Installing with uv requires uv.lock and pyproject.toml in the installation directory.")
         if plan.setup is not None:
             if not isinstance(plan.setup, list) or len(plan.setup) > MAX_SETUP_COMMANDS or any(not command for command in plan.setup):
                 raise BuildError("Use up to four nonempty argument arrays for project setup.")
@@ -296,6 +312,10 @@ class BuildPlan:
         return self.package_manager.partition("@")[0] or "npm"
 
     @property
+    def uses_uv(self) -> bool:
+        return self.stack == "python" and (self.install or [])[:2] == ["uv", "sync"]
+
+    @property
     def image(self) -> str:
         version = self.rust_toolchain if self.stack == "rust" else self.runtime_version or DEFAULT_IMAGE_VERSIONS[self.stack]
         patterns = NATIVE_IMAGE_PATTERNS if self.native_toolchain else IMAGE_PATTERNS
@@ -350,6 +370,8 @@ def _python_metadata(source: Path) -> dict:
 
 
 def _python_install(source: Path, metadata: dict) -> list[str]:
+    if metadata and (source / "uv.lock").is_file():
+        return list(UV_INSTALL)
     pip = ["python", "-m", "pip", "install"]
     if (source / "requirements.txt").is_file():
         return [*pip, "-r", "requirements.txt"]
@@ -437,9 +459,11 @@ def _python_console_plan(source: Path, metadata: dict) -> BuildPlan | None:
     readme = _readme(source)
     if readme is not None and README_WEB_SERVER.search(_readme_setup(readme)):
         return None
-    # pip installs the console script in the isolated runner's user bin directory.
-    return BuildPlan("python", "cli", install=["python", "-m", "pip", "install", "."],
-                     run=["python", f"{RUNNER_USER_BIN}/{name}"],
+    if (source / "uv.lock").is_file():
+        install, scripts = list(UV_INSTALL), f"{UV_ENV_DIR}/bin"
+    else:
+        install, scripts = ["python", "-m", "pip", "install", "."], RUNNER_USER_BIN
+    return BuildPlan("python", "cli", install=install, run=["python", f"{scripts}/{name}"],
                      runtime_version=_python_runtime(source, metadata))
 
 
@@ -502,6 +526,9 @@ def _asgi_plan(
         local_metadata = metadata if workdir == "." else _python_metadata(base)
         install = _python_install(base, local_metadata)
         install_dir = workdir
+        if workdir != "." and base in _uv_workspace_directories(source, metadata):
+            if workspace_install := _uv_package_install(local_metadata):
+                install, install_dir = workspace_install, "."
         if not install:
             install = _python_install(source, metadata) or ["python", "-m", "pip", "install", *dependencies]
             install_dir = "."
@@ -549,7 +576,7 @@ def _documented_asgi_plan(source: Path, metadata: dict) -> BuildPlan | None:
     return next(iter(plans.values()), None)
 
 
-def _django_plan(source: Path, install: list[str]) -> BuildPlan | None:
+def _django_plan(source: Path, install: list[str], metadata: dict) -> BuildPlan | None:
     try:
         tree = ast.parse(read_text(source / "manage.py", 32_000))
     except (OSError, SyntaxError, ValueError):
@@ -557,7 +584,7 @@ def _django_plan(source: Path, install: list[str]) -> BuildPlan | None:
     if not any(isinstance(node, ast.ImportFrom) and node.module == "django.core.management"
                and any(name.name == "execute_from_command_line" for name in node.names) for node in ast.walk(tree)):
         return None
-    version = _version(source / ".python-version", "python")
+    version = _python_runtime(source, metadata)
     install = install or ["python", "-m", "pip", "install", "Django"]
     migrate = ["python", "manage.py", "migrate", "--noinput"]
     blueprint = render_blueprint(source)
@@ -643,13 +670,7 @@ def _node_runtime(source: Path, package: dict) -> str:
     return match[1] if match and match[1] in VERSIONS["node"] else ""
 
 
-def _workspace_packages(source: Path, package: dict, manager: str) -> list[tuple[Path, dict]]:
-    if manager == "pnpm":
-        patterns = read_yaml_mapping(source / "pnpm-workspace.yaml").get("packages")
-    else:
-        patterns = package.get("workspaces")
-        if isinstance(patterns, dict):
-            patterns = patterns.get("packages")
+def _workspace_directories(source: Path, patterns: object, manifest: str) -> list[Path]:
     if not isinstance(patterns, list) or not 0 < len(patterns) <= 32:
         return []
     included, excluded = set(), set()
@@ -661,16 +682,47 @@ def _workspace_packages(source: Path, package: dict, manager: str) -> list[tuple
             return []
         matches = excluded if pattern.startswith("!") else included
         for path in source.glob(relative):
-            if (path / "package.json").is_file():
+            if (path / manifest).is_file():
                 matches.add(path)
             if len(matches) > 64:
                 return []
+    return sorted(included - excluded)
+
+
+def _workspace_packages(source: Path, package: dict, manager: str) -> list[tuple[Path, dict]]:
+    if manager == "pnpm":
+        patterns = read_yaml_mapping(source / "pnpm-workspace.yaml").get("packages")
+    else:
+        patterns = package.get("workspaces")
+        if isinstance(patterns, dict):
+            patterns = patterns.get("packages")
     packages = []
-    for path in sorted(included - excluded):
+    for path in _workspace_directories(source, patterns, "package.json"):
         metadata = _json_file(path / "package.json")
         if isinstance(metadata, dict):
             packages.append((path, metadata))
     return packages
+
+
+def _uv_workspace_directories(source: Path, metadata: dict) -> list[Path]:
+    tool = metadata.get("tool")
+    settings = tool.get("uv") if isinstance(tool, dict) else None
+    workspace = settings.get("workspace") if isinstance(settings, dict) else None
+    if not isinstance(workspace, dict) or not (source / "uv.lock").is_file():
+        return []
+    members = workspace.get("members")
+    excluded = workspace.get("exclude", [])
+    if not isinstance(members, list) or not isinstance(excluded, list) or any(not isinstance(item, str) for item in excluded):
+        return []
+    return _workspace_directories(source, [*members, *(f"!{item}" for item in excluded)], "pyproject.toml")
+
+
+def _uv_package_install(metadata: dict) -> list[str]:
+    project = metadata.get("project")
+    name = project.get("name") if isinstance(project, dict) else None
+    if isinstance(name, str) and PYTHON_PACKAGE_NAME.fullmatch(name):
+        return [*UV_INSTALL, "--package", name]
+    return []
 
 
 def _node_app_plan(root: Path, source: Path, package: dict, pin: str, runtime: str) -> BuildPlan | None:
@@ -1011,11 +1063,35 @@ def _maven_plan(source: Path, member: Path | None = None) -> BuildPlan | None:
     return web[0] if len(web) == 1 else None
 
 
+def _uv_workspace_plan(source: Path, metadata: dict, member: Path | None = None) -> BuildPlan | None:
+    candidates = []
+    for directory in _uv_workspace_directories(source, metadata):
+        if (member is not None and directory != member) or (directory / "autoyou.app.json").is_file():
+            continue
+        install = _uv_package_install(_python_metadata(directory))
+        if not install:
+            continue
+        plan = _detect_plan(directory)
+        if plan and plan.stack == "python" and plan.mode != "static":
+            workdir = (directory / plan.workdir).relative_to(source).as_posix()
+            version = _version(source / ".python-version", "python") or plan.runtime_version or _python_runtime(source, metadata)
+            run = plan.run
+            if plan.mode == "cli" and not plan.uses_uv:
+                run = ["python", f"{UV_ENV_DIR}/bin/{Path(plan.run[1]).name}"]
+            candidates.append(replace(plan, workdir=workdir, install_workdir=".", install=install, run=run,
+                                      runtime_version=version))
+            if len(candidates) > 1:
+                return None
+    return candidates[0] if candidates else None
+
+
 def detect_plan(source: Path, *, workspace_member: str = "") -> BuildPlan | None:
     if workspace_member:
         member = source.joinpath(*relative_parts(workspace_member))
         package = _json_file(source / "package.json")
         plan = (_node_plan(source, package, member) if isinstance(package, dict) else None) or _maven_plan(source, member)
+        if plan is None and (source / "uv.lock").is_file():
+            plan = _uv_workspace_plan(source, _python_metadata(source), member)
     else:
         plan = _detect_plan(source)
     if plan:
@@ -1095,7 +1171,7 @@ def _detect_plan(source: Path) -> BuildPlan | None:
 
     metadata = _python_metadata(source)
     install = _python_install(source, metadata)
-    if plan := _django_plan(source, install):
+    if plan := _django_plan(source, install, metadata):
         return _with_native_tools(plan, deployment)
     if plan := _documented_asgi_plan(source, metadata):
         return _with_native_tools(plan, deployment)
@@ -1125,6 +1201,8 @@ def _detect_plan(source: Path) -> BuildPlan | None:
         return BuildPlan("python", "static")
     if plan := _python_console_plan(source, metadata):
         return plan
+    if plan := _uv_workspace_plan(source, metadata):
+        return _with_native_tools(plan, deployment)
     docs = source / "docs"
     if (docs / ".nojekyll").is_file() and (docs / "index.html").is_file():
         return BuildPlan("python", "static", directory="docs")
@@ -1213,6 +1291,8 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
         prompt += " Return only the fields that need to change. Omit commands that should stay the same."
     if prior is not None and prior.stack in NATIVE_IMAGE_PATTERNS:
         prompt += " For Python, Node, and Rust, native_toolchain selects the Linux runtime with compilers and development libraries."
+    if (source / "uv.lock").is_file() or (prior is not None and prior.uses_uv):
+        prompt += " For uv.lock, use uv sync --locked --no-dev for install and run Python directly from the prepared environment."
     if "pom.xml" in context or (prior and prior.stack == "java"):
         prompt += (f" For Maven use stack java, mvn package, and java -jar {MAVEN_APP} to launch a single "
                    "executable archive from target. An explicit archive path can select another output. "

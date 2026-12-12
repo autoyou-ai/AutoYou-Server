@@ -14,9 +14,11 @@ Use the owner's existing AutoYou connection. Open **Website Apps > App Builder**
 
 Use the same plan fields for the API or an `autoyou.app.json` file in the project. Supply `stack` (`python`, `node`, `go`, `rust`, `dotnet`, or `java`), `mode` (`web`, `static`, or `cli`), and the relevant `workdir`, `install`, `build`, `run`, `port`, `health_path`, `directory`, or `runtime_version`. Use argument arrays for commands and relative paths for directories. For web apps, use the documented server start command. Keep project execution inside App Builder.
 
-For a GitHub or GitLab folder link, use paths relative to the linked folder. When that folder is part of a recognized Node workspace or Maven reactor, use paths relative to its workspace root and select the app with `workdir`.
+For a GitHub or GitLab folder link, use paths relative to the linked folder. When that folder is part of a recognized Node or uv workspace or a Maven reactor, use paths relative to its workspace root and select the app with `workdir`.
 
 For Node commands using pnpm or Yarn, set `package_manager` to the repository's exact pin, such as `pnpm@10.33.0`. Include the pin's checksum when the repository declares one. For a workspace, set `install_workdir` to the dependency installation directory when it differs from `workdir`. For example, use `"."` for installation at the repository root and `"apps/web"` to build and run the app.
+
+For Python projects with `uv.lock`, use `["uv", "sync", "--locked", "--no-dev"]` for `install` and run `python` directly from the prepared environment. For an app in a uv workspace, add `"--package"` and the member's project name to `install`, set `install_workdir` to `"."`, and set `workdir` to the member directory.
 
 Set `native_toolchain` to `true` for a Python, Node, or Rust plan that needs Linux compilers or the development libraries bundled in the full Bookworm image. App Builder can also retry automatically when an install or build reports a missing native tool.
 
