@@ -2,6 +2,6 @@
 ollama==0.6.5
 # CPU-only local intent routing; independent of Ollama and Apple frameworks.
 onnxruntime>=1.32.0,<2
-huggingface_hub>=0.34.0,<2.0.0
+huggingface_hub>=0.34.0,<3.0.0
 # Datasets 5.2 permits this fsspec release in the shared runtime and tuning environments.
 fsspec[http]==2026.9.0

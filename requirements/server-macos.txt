@@ -64,7 +64,7 @@ yt-dlp>=2026.11.23
 
 # Local LLM integrations
 ollama==0.6.5
-huggingface_hub>=0.34.0,<2.0.0
+huggingface_hub>=0.34.0,<3.0.0
 # Datasets 5.2 permits this fsspec release in the shared runtime and tuning environments.
 fsspec[http]==2026.9.0
 

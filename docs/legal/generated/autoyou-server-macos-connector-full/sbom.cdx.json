@@ -1749,11 +1749,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "huggingface_hub>=0.34.0,<2.0.0"
+          "value": "huggingface_hub>=0.34.0,<3.0.0"
         },
         {
           "name": "specifier",
-          "value": ">=0.34.0,<2.0.0"
+          "value": ">=0.34.0,<3.0.0"
         },
         {
           "name": "autoyou:ecosystem",
@@ -4132,7 +4132,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-12-12T09:33:34+00:00",
+    "timestamp": "2026-12-12T10:16:38+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -4141,7 +4141,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:e06f7ee3-6836-4fc2-9244-13c86a359280",
+  "serialNumber": "urn:uuid:47e1473e-f562-4929-a50d-142c6ebeb101",
   "specVersion": "1.5",
   "version": 1
 }

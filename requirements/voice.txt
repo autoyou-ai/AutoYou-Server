@@ -13,8 +13,8 @@ PyAudio==0.2.14; platform_system != "Windows"
 faster-whisper==1.2.1
 # Install the VAD models locally instead of fetching code from Torch Hub on a call.
 silero-vad[onnx-cpu]==6.3
-huggingface_hub>=0.34.0,<2.0.0
-# Transformers 5.x supports the Hugging Face Hub 1.x line in the lock.
+huggingface_hub>=0.34.0,<3.0.0
+# Transformers 5.26+ needs the Hugging Face Hub 2.x line (>=2.4).
 transformers>=5.23.0,<6
 numba>=0.68.1,<0.69
 g2p-en>=2.1.0,<3
