@@ -29,6 +29,7 @@ from autoyou_agents.website_agent.imported_app import imported_app_frontend
 from shared.platform_runtime import get_mutable_data_dir, get_user_data_dir
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
+from .broker import REGISTRY_UNAVAILABLE
 from .browser_assets import MAX_DOCUMENT_BYTES, prepare_browser_assets
 from .fastapi_project import FASTAPI_SECRET
 from .php_runtime import LARAVEL_APP_KEY
@@ -48,6 +49,10 @@ MAX_PENDING = 4
 MAX_UPLOAD_BYTES = MAX_SOURCE_BYTES + 4 * 1024 * 1024 + 4
 PUBLIC_FIELDS = {"id", "title", "kind", "phase", "message", "updated", "created", "model_calls", "size", "uploaded"}
 ACTIVE_PHASES = {"queued", "importing", "planning", "preparing", "installing", "building", "configuring", "verifying", "repairing"}
+REGISTRY_CONNECTION_ERROR = re.compile(
+    rf"{re.escape(REGISTRY_UNAVAILABLE)}|\b(?:temporary failure in name resolution|getaddrinfo EAI_AGAIN|"
+    r"could not resolve (?:host|proxy))\b", re.IGNORECASE,
+)
 NATIVE_TOOLCHAIN_ERROR = re.compile(
     r"(?:\b(?:gcc|g\+\+|cc|c\+\+|make|pkg-config|pg_config|mysql_config|mariadb_config|python3): (?:command )?not found\b"
     r"|\bpg_config executable not found\b"
@@ -560,6 +565,7 @@ class AppBuilds:
                             raise
                         LOGGER.info("App Builder will rebuild %s after its prepared restore failed", job_id)
             refreshed_dependencies = set()
+            retried_registry_connection = set()
             retried_native_toolchain = set()
             retried_node_runtime = set()
             retried_start = False
@@ -581,8 +587,6 @@ class AppBuilds:
                     status("verifying", "Starting the app and checking that it responds.")
                     starting_app = True
                     endpoint = await asyncio.to_thread(runner.launch, plan, workspace)
-                except RuntimeUnavailable:
-                    raise
                 except BuildError as exc:
                     if plan.container:
                         raise
@@ -591,6 +595,18 @@ class AppBuilds:
                     failed_plan = plan.frontend.node_plan() if frontend_failed else plan
                     cause = exc.cause if frontend_failed else exc
                     diagnostic = cause.output if isinstance(cause, DockerCommandError) else str(cause)
+                    if progress["phase"] in {"installing", "building"} and REGISTRY_CONNECTION_ERROR.search(diagnostic):
+                        if frontend_failed in retried_registry_connection:
+                            raise RuntimeUnavailable(
+                                "The build container could not reach a package registry after retrying. "
+                                "Check the container engine's network connection and restart this build.\n"
+                                + _safe_diagnostic(diagnostic)[-1700:]
+                            ) from exc
+                        retried_registry_connection.add(frontend_failed)
+                        status("repairing", "Retrying the package registry connection.")
+                        continue
+                    if isinstance(cause, RuntimeUnavailable):
+                        raise
                     if (frontend_failed not in retried_native_toolchain and not failed_plan.native_toolchain
                             and failed_plan.stack in NATIVE_IMAGE_PATTERNS
                             and progress["phase"] in {"installing", "building"} and NATIVE_TOOLCHAIN_ERROR.search(diagnostic)):

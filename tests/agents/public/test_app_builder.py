@@ -2115,6 +2115,37 @@ def test_go_registry_redirect_requires_the_official_archive_bucket():
             target(url)
 
 
+@pytest.mark.asyncio
+async def test_registry_relay_reports_connection_failure_without_using_private_dns_answers(monkeypatch):
+    scope = {"__name__": "app_builder_broker_test"}
+    exec(broker.BROKER, scope)
+    attempts = []
+
+    async def resolve(host, port, **_kwargs):
+        attempts.append((host, port))
+        if host == "pypi.org":
+            raise socket.gaierror("Fixture resolver is unavailable")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    async def drain():
+        pass
+
+    async def connect(*_args):
+        pytest.fail("No connection is allowed to a private address or unlisted host")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    for host, status in (("pypi.org", 503), ("files.pythonhosted.org", 503), ("example.test", 403)):
+        reader = asyncio.StreamReader()
+        reader.feed_data(f"CONNECT {host}:443 HTTP/1.1\r\n\r\n".encode("ascii"))
+        responses = []
+        await scope["egress"](reader, SimpleNamespace(write=responses.append, drain=drain))
+        assert responses[0].startswith(f"HTTP/1.1 {status} ".encode("ascii"))
+        if status == 503:
+            assert broker.REGISTRY_UNAVAILABLE.encode("ascii") in responses[0]
+    assert attempts == [("pypi.org", 443), ("files.pythonhosted.org", 443)]
+
+
 def test_dotnet_plan_reads_shared_frameworks_and_prefers_the_documented_web_project(tmp_path):
     (tmp_path / "Directory.Build.props").write_text(
         "<Project><PropertyGroup><TargetFrameworks>net10.0;net11.0</TargetFrameworks></PropertyGroup></Project>",
@@ -4077,6 +4108,63 @@ def test_repository_import_verifies_tracked_git_lfs_objects(tmp_path, monkeypatc
             assert client.get(f"/apps/{job_id}/").status_code == 404
         assert not (manager.path(job_id) / "lfs-download.bin").exists()
         assert calls == [(url, {}) for url in replies]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [True, False], ids=["transient", "unavailable"])
+@pytest.mark.parametrize("frontend", [False, True], ids=["application", "separate-frontend"])
+async def test_package_connection_retries_without_changing_the_build_plan(tmp_path, monkeypatch, recover, frontend):
+    project = tmp_path / "project"
+    project.mkdir()
+    if frontend:
+        for name, contents in compose_frontend_files().items():
+            path = project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents, encoding="ascii")
+    else:
+        (project / "requirements.txt").write_text("Flask\n", encoding="ascii")
+        (project / "app.py").write_text("from flask import Flask\napp = Flask(__name__)\n", encoding="ascii")
+    plans = []
+
+    class Runner:
+        def __init__(self, _job_id, *, start_engine):
+            assert start_engine
+
+        def prepare(self, _source, plan, _workspace, update):
+            plans.append(plan.to_dict())
+            update("installing", "Installing dependencies.")
+            if len(plans) == 1 or not recover:
+                error = runtime.DockerCommandError("exec", 1, f"Tunnel connection failed: 503 {broker.REGISTRY_UNAVAILABLE}")
+                if frontend:
+                    raise runtime.FrontendBuildError(error) from error
+                raise error
+
+        def cache_build(self, _workspace):
+            return {}
+
+        def launch(self, _plan, _workspace):
+            return AppEndpoint(None)
+
+        def clean(self):
+            pass
+
+    async def avoid_research(*_args):
+        pytest.fail("Package network outages must stay out of model planning and research")
+
+    monkeypatch.setattr(builds, "DockerRunner", Runner)
+    monkeypatch.setattr(builds, "research_failure", avoid_research)
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(manager, "schedule", lambda *_: None)
+    job_id = manager.create("folder", str(project))["id"]
+    await manager._build(job_id)
+
+    job = manager.read(job_id)
+    assert len(plans) == 2 and plans[0] == plans[1]
+    assert job["model_calls"] == 0
+    if recover:
+        assert job["phase"] == "ready" and job["plan"] == plans[0]
+    else:
+        assert job["phase"] == "failed" and "Check the container engine's network connection" in job["message"]
 
 
 @pytest.mark.asyncio

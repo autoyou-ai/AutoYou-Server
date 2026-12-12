@@ -1,9 +1,11 @@
 """Trusted relay source executed in a separate, unprivileged container."""
 
+REGISTRY_UNAVAILABLE = "App Builder package registry unavailable"
+
 # The repository container has only an isolated Docker network. This process
 # never accepts an ingress destination from HTTP and never relays to a private
 # address. Only the build-phase relay starts the package proxy listener.
-BROKER = r'''
+BROKER = f"REGISTRY_UNAVAILABLE = {REGISTRY_UNAVAILABLE!r}\n" + r'''
 import asyncio
 import contextlib
 import http.client
@@ -79,8 +81,11 @@ async def egress(reader, writer):
         writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
         await writer.drain()
         return
-    addresses = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
-        host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM), 5)
+    try:
+        addresses = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
+            host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM), 5)
+    except (OSError, TimeoutError):
+        addresses = []
     upstream = None
     for address in public_addresses(addresses):
         try:
@@ -89,6 +94,8 @@ async def egress(reader, writer):
         except (OSError, TimeoutError):
             continue
     if upstream is None:
+        writer.write(f"HTTP/1.1 503 {REGISTRY_UNAVAILABLE}\r\nContent-Length: 0\r\n\r\n".encode("ascii"))
+        await writer.drain()
         return
     writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
     await writer.drain()
@@ -166,7 +173,10 @@ class GoModuleRequest(http.server.BaseHTTPRequestHandler):
                             remaining -= len(chunk)
                         return
             self.send_error(502)
-        except (OSError, ValueError, http.client.HTTPException):
+        except OSError:
+            if not headers_sent:
+                self.send_error(503, REGISTRY_UNAVAILABLE)
+        except (ValueError, http.client.HTTPException):
             if not headers_sent:
                 self.send_error(502)
 
