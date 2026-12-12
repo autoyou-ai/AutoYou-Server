@@ -32,7 +32,7 @@ from .browser_assets import MAX_DOCUMENT_BYTES, prepare_browser_assets
 from .fastapi_project import FASTAPI_SECRET
 from .php_runtime import LARAVEL_APP_KEY
 from .plan import (MAX_ARGUMENTS, MAX_MODEL_CALLS, NATIVE_IMAGE_PATTERNS, BuildPlan, InvalidModelPlan, NoSourceRepair, detect_plan,
-                   read_text, resolve_node_runtime, suggested_plan)
+                   read_text, resolve_node_runtime, retry_node_runtime, suggested_plan)
 from .repository import stage_project_url
 from .runner import (DJANGO_SIGNING_KEY, FRONTEND_NAME, LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, START_COMMAND_EXITED,
                      AppEndpoint, DockerCommandError, DockerRunner, FrontendBuildError, RuntimeUnavailable, relay_name, verify_http)
@@ -539,6 +539,7 @@ class AppBuilds:
                         LOGGER.info("App Builder will rebuild %s after its prepared restore failed", job_id)
             refreshed_dependencies = set()
             retried_native_toolchain = set()
+            retried_node_runtime = set()
             retried_start = False
             retrying_start = False
             while endpoint is None:
@@ -578,6 +579,13 @@ class AppBuilds:
                         continue
                     if job.get("use_saved_plan") or requested_plan is not None:
                         raise
+                    if (frontend_failed not in retried_node_runtime and progress["phase"] == "installing" and not plan.edits
+                            and (version := await retry_node_runtime(source, failed_plan, diagnostic))):
+                        status("repairing", f"Retrying dependency installation with Node {version}.")
+                        retried_node_runtime.add(frontend_failed)
+                        plan = (replace(plan, frontend=replace(plan.frontend, runtime_version=version)) if frontend_failed
+                                else replace(plan, runtime_version=version))
+                        continue
                     error = _safe_diagnostic(exc)
                     run = _retry_start_command(plan, error) if starting_app and not retried_start else None
                     if run:

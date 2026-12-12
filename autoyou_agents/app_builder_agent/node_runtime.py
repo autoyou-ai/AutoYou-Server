@@ -25,6 +25,11 @@ _RELEASE = re.compile(rf"v?({_NUMBER})\.({_NUMBER})\.({_NUMBER})")
 NODE_IMAGE_PIN = re.compile(rf"{_NUMBER}(?:\.{_NUMBER}){{1,2}}")
 _RELEASE_INDEX = "https://nodejs.org/dist/index.json"
 _MAX_INDEX_BYTES = 1024 * 1024
+_NPM_ENGINE_ERROR = re.compile(r"^npm[ \t]+(?:error|ERR!)[ \t]+code[ \t]+EBADENGINE[ \t]*\r?$", re.I | re.M)
+_NPM_ENGINE_FIELDS = re.compile(
+    r"^npm[ \t]+(?:error|ERR!)(?:[ \t]+notsup)?[ \t]+(Required|Actual):[ \t]*(\{[^\r\n]{0,512}\})[ \t]*\r?$",
+    re.I | re.M,
+)
 
 
 class NodeRange(NamedTuple):
@@ -103,9 +108,11 @@ def _parse_ranges(requirement: str) -> tuple[NodeRange, ...] | None:
     return tuple(ranges)
 
 
-def node_ranges(requirements: Iterable[str]) -> tuple[NodeRange, ...] | None:
-    """Intersect npm ranges from the workspace root and the selected package."""
-    ranges = None
+def node_ranges(
+    requirements: Iterable[str], *, within: tuple[NodeRange, ...] | None = None,
+) -> tuple[NodeRange, ...] | None:
+    """Intersect declared npm ranges and any previously resolved constraints."""
+    ranges = within
     for requirement in requirements:
         allowed = _parse_ranges(requirement)
         if allowed is None:
@@ -116,6 +123,31 @@ def node_ranges(requirements: Iterable[str]) -> tuple[NodeRange, ...] | None:
             ranges = tuple(overlap for left in ranges for right in allowed
                            if (overlap := _intersection(left, right)).contains(overlap.start))
     return ranges
+
+
+def npm_node_mismatch(output: str) -> tuple[str, NodeVersion] | None:
+    """Read the Node requirement and installed release from a fatal npm engine error."""
+    error = _NPM_ENGINE_ERROR.search(output)
+    if not error:
+        return None
+    fields = _NPM_ENGINE_FIELDS.findall(output, error.end(), error.end() + 4096)
+    if len(fields) != 2:
+        return None
+    try:
+        report = {label.lower(): json.loads(value) for label, value in fields}
+    except (ValueError, RecursionError):
+        return None
+    required, actual = report.get("required"), report.get("actual")
+    if not isinstance(required, dict) or not isinstance(actual, dict):
+        return None
+    requirement, installed = required.get("node"), actual.get("node")
+    ranges = _parse_ranges(requirement) if isinstance(requirement, str) else None
+    release = _RELEASE.fullmatch(installed) if isinstance(installed, str) else None
+    if not ranges or not release:
+        return None
+    major, minor, patch = map(int, release.groups())
+    version = (major, minor, patch)
+    return None if any(window.contains(version) for window in ranges) else (requirement, version)
 
 
 def allows_node_pin(pin: str, ranges: tuple[NodeRange, ...] | None) -> bool:

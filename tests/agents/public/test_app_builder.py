@@ -3863,6 +3863,110 @@ def test_repository_import_verifies_tracked_git_lfs_objects(tmp_path, monkeypatc
         assert calls == [(url, {}) for url in replies]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("frontend", "repeat_failure"), [(False, False), (True, False), (False, True)],
+                         ids=["application", "separate-frontend", "retry-limit"])
+async def test_npm_engine_failure_tries_one_compatible_runtime_before_ollama(tmp_path, monkeypatch,
+                                                                         frontend, repeat_failure):
+    project = tmp_path / "project"
+    project.mkdir()
+    if frontend:
+        for name, contents in compose_frontend_files().items():
+            path = project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents, encoding="ascii")
+    else:
+        (project / "package.json").write_text(json.dumps({
+            "scripts": {"start": "node app.js"}, "engines": {"node": "^22 || ^24 || ^26"},
+        }), encoding="ascii")
+    images = []
+
+    class Runner:
+        def __init__(self, _job_id, *, start_engine=False):
+            assert start_engine
+
+        def prepare(self, _source, plan, _workspace, update):
+            images.append(plan.frontend.node_plan().image if frontend else plan.image)
+            update("installing", "Installing dependencies.")
+            if len(images) == 1 or repeat_failure:
+                requirement, actual = (">=24 <26", "v22.22.3") if len(images) == 1 else (">=26", "v24.1.0")
+                error = runtime.DockerCommandError("exec", 1, (
+                    'npm error code EBADENGINE\n'
+                    f'npm error notsup Required: {{"node":"{requirement}"}}\n'
+                    f'npm error notsup Actual:   {{"node":"{actual}","npm":"11.17.0"}}'
+                ))
+                if frontend:
+                    raise runtime.FrontendBuildError(error) from error
+                raise error
+
+        def cache_build(self, _workspace):
+            return {}
+
+        def launch(self, _plan, _workspace):
+            return AppEndpoint(None)
+
+        def clean(self):
+            pass
+
+    async def no_release_lookup(*_args):
+        pytest.fail("An allowed different major can use its floating image")
+
+    from autoyou_agents.app_builder_agent import plan as planner
+    monkeypatch.setattr(planner, "published_node_version", no_release_lookup)
+    monkeypatch.setattr(builds, "DockerRunner", Runner)
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(manager, "schedule", lambda *_: None)
+    job_id = manager.create("folder", str(project))["id"]
+    await manager._build(job_id)
+
+    assert images == ["node:22-bookworm-slim", "node:24-bookworm-slim"]
+    job = manager.read(job_id)
+    if repeat_failure:
+        assert job["phase"] == "failed" and job["model_calls"] == 1
+    else:
+        assert job["phase"] == "ready" and job["model_calls"] == 0
+        saved = job["plan"]
+        if frontend:
+            assert saved["stack"] == "python"
+            saved = saved["frontend"]
+        assert saved["runtime_version"] == "24"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("engines", "required", "actual", "pin", "prefix", "expected"), [
+    (">=22", ">=22.24 <23", "v22.22.3", "", "npm ERR!", "22.24.0"),
+    (">=22", ">=22.24 <23", "v22.22.3", "22.22.3", "npm error", ""),
+    ("^22", ">=24", "v22.22.3", "", "npm error", ""),
+    (">=22", ">=22", "v22.22.3", "", "npm error", ""),
+    (">=22", ">=24", "v20.0.1", "", "npm error", ""),
+    (">=22", ">=24", "v22.22.3", "", "npm warn", ""),
+], ids=["cached-patch", "version-pin", "project-range", "npm-only", "different-runtime", "warning"])
+async def test_npm_engine_retry_honors_reported_failure_and_project_constraints(tmp_path, monkeypatch,
+                                                                                engines, required, actual, pin,
+                                                                                prefix, expected):
+    from autoyou_agents.app_builder_agent import plan as planner
+
+    package = {"scripts": {"start": "node app.js"}, "engines": {"node": engines}}
+    (tmp_path / "package.json").write_text(json.dumps(package), encoding="ascii")
+    if pin:
+        (tmp_path / ".nvmrc").write_text(pin + "\n", encoding="ascii")
+    output = "\r\n".join((
+        f"{prefix} code EBADENGINE", f'{prefix} notsup Required: {{"node":"{required}","npm":">=12"}}',
+        f'{prefix} notsup Actual:   {{"node":"{actual}","npm":"11.17.0"}}',
+    ))
+    calls = []
+
+    async def releases(ranges, supported):
+        calls.append(True)
+        assert "22" in supported and any(window.contains((22, 24, 0)) for window in ranges)
+        assert not any(window.contains((22, 22, 3)) for window in ranges)
+        return "22.24.0"
+
+    monkeypatch.setattr(planner, "published_node_version", releases)
+    assert await planner.retry_node_runtime(tmp_path, detect_plan(tmp_path), output) == expected
+    assert len(calls) == int(bool(expected))
+
+
 @pytest.mark.parametrize("repair", ["revised", "invalid", "unavailable", "source_declined"])
 def test_repair_is_bounded_and_does_not_publish_a_failed_app(tmp_path, monkeypatch, repair):
     class FailingRunner:

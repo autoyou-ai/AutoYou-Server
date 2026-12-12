@@ -53,6 +53,8 @@ App Builder can start one PostgreSQL, MySQL, or MariaDB database and one Redis s
 
 JavaScript projects use their declared npm, pnpm, Yarn, or Bun version when the manifest pins it. App Builder also recognizes lockfiles and workspaces with one runnable app. It installs workspace dependencies from the root and runs the app from its directory. If the package manager reports a stale lockfile, App Builder retries once in its private build container. The original checkout keeps its lockfile.
 
+If npm rejects a dependency because its Node engine requirement conflicts with the running version, App Builder can retry once with a compatible runtime before asking Ollama. The retry honors the project's engine constraints and pins in `.nvmrc` or `.node-version`.
+
 Python projects with `uv.lock` use uv to install the locked dependencies, including local workspace packages. App Builder runs the app from the saved virtual environment. If uv reports that the lockfile needs an update, App Builder can refresh it in the isolated build and leave the submitted checkout intact. A cold restart reuses the installed environment.
 
 Python projects with `poetry.lock` use Poetry to synchronize the main dependency group into the app's virtual environment. This includes projects with `package-mode = false`. App Builder can refresh a stale Poetry lockfile inside the build container. Verified restarts reuse the installed dependencies.

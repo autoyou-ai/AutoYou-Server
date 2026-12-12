@@ -17,7 +17,7 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from .container_plan import CONTAINER_FORMAT, ContainerPlan, container_deployment
 from .dockerfile_plan import FRONTEND_API_PREFIX, RECIPE_ENVIRONMENT, dockerfile_plan
-from .node_runtime import (NODE_IMAGE_PIN, NodeRange, allows_floating_major, allows_node_pin, node_ranges,
+from .node_runtime import (NODE_IMAGE_PIN, NodeRange, allows_floating_major, allows_node_pin, node_ranges, npm_node_mismatch,
                            planned_node_version, published_node_version)
 from .php_runtime import PHP_RUN, PHP_VERSION, PHP_VERSIONS
 from .project_edits import EDITS_FORMAT, ProjectEdit, edited_files, parse_edits, repair_context
@@ -1006,21 +1006,51 @@ def _node_runtime_settings(
     return pin, ranges
 
 
-async def resolve_node_runtime(source: Path, plan: BuildPlan) -> BuildPlan:
-    if plan.stack != "node" or plan.runtime_version not in VERSIONS["node"] or (source / "autoyou.app.json").is_file():
-        return plan
+def _node_plan_settings(source: Path, plan: BuildPlan) -> tuple[str, tuple[NodeRange, ...] | None] | None:
     workdir = source / plan.workdir
     install_dir = source / (plan.install_workdir or plan.workdir)
+    if (source / "autoyou.app.json").is_file() or (workdir / "autoyou.app.json").is_file():
+        return None
     package = _json_file(workdir / "package.json")
     root_package = package if workdir == install_dir else _json_file(install_dir / "package.json")
     if not isinstance(package, dict) or not isinstance(root_package, dict):
+        return None
+    return _node_runtime_settings(workdir, package, install_dir, root_package)
+
+
+async def resolve_node_runtime(source: Path, plan: BuildPlan) -> BuildPlan:
+    if plan.stack != "node" or plan.runtime_version not in VERSIONS["node"]:
         return plan
-    pin, ranges = _node_runtime_settings(workdir, package, install_dir, root_package)
+    settings = _node_plan_settings(source, plan)
+    if settings is None:
+        return plan
+    pin, ranges = settings
     if not ranges or (pin and not allows_node_pin(pin, ranges)) or allows_floating_major(plan.runtime_version, ranges):
         return plan
     supported = {plan.runtime_version} if pin else VERSIONS["node"]
     release = await published_node_version(ranges, supported)
     return replace(plan, runtime_version=release) if release else plan
+
+
+async def retry_node_runtime(source: Path, plan: BuildPlan, output: str) -> str:
+    if plan.stack != "node" or (mismatch := npm_node_mismatch(output)) is None:
+        return ""
+    requirement, installed = mismatch
+    current = plan.runtime_version or DEFAULT_IMAGE_VERSIONS["node"]
+    if str(installed[0]) != current.partition(".")[0]:
+        return ""
+    settings = _node_plan_settings(source, plan)
+    if settings is None:
+        return ""
+    pin, declared = settings
+    ranges = node_ranges((requirement, pin), within=declared)
+    if not ranges:
+        return ""
+    supported = VERSIONS["node"]
+    version = planned_node_version(ranges, supported)
+    if version in supported and (int(version) == installed[0] or not allows_floating_major(version, ranges)):
+        version = await published_node_version(ranges, supported)
+    return version if version != current else ""
 
 
 def _workspace_directories(source: Path, patterns: object, manifest: str) -> list[Path]:
