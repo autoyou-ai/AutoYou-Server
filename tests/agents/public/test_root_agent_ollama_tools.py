@@ -592,7 +592,13 @@ async def test_adk_ollama_vision_turns_reach_the_provider_concurrently(monkeypat
             "done_reason": "stop",
         })
 
+    def show_model(client, request, **kwargs):
+        # LiteLLM also reads model metadata synchronously for its cost calculation.
+        assert request.url.path == "/api/show"
+        return httpx.Response(200, request=request, json={"model_info": {"gemma4.context_length": 4096}})
+
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    monkeypatch.setattr(httpx.Client, "send", show_model)
     llm = LiteLlm(model="ollama_chat/gemma4:e4b", api_base="http://127.0.0.1:9")
 
     async def run(label):
