@@ -17,6 +17,8 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from .container_plan import CONTAINER_FORMAT, ContainerPlan, container_deployment
 from .dockerfile_plan import FRONTEND_API_PREFIX, RECIPE_ENVIRONMENT, dockerfile_plan
+from .node_runtime import (NODE_IMAGE_PIN, NodeRange, allows_floating_major, allows_node_pin, node_ranges,
+                           planned_node_version, published_node_version)
 from .php_runtime import PHP_RUN, PHP_VERSION, PHP_VERSIONS
 from .project_edits import EDITS_FORMAT, ProjectEdit, edited_files, parse_edits, repair_context
 from .services import COMPOSE_FILES, SERVICES_FORMAT, CompanionService, compose_manifest, discover_services, parse_services, render_blueprint
@@ -339,6 +341,8 @@ class BuildPlan:
         if not isinstance(version, str) or (
             version not in VERSIONS[plan.stack] | {""}
             and not (plan.stack == "dotnet" and DOTNET_SDK_VERSION.fullmatch(version))
+            and not (plan.stack == "node" and NODE_IMAGE_PIN.fullmatch(version)
+                     and version.partition(".")[0] in VERSIONS["node"])
             and not (plan.stack == "php" and PHP_VERSION.fullmatch(version))
         ):
             raise BuildError("The project requested an unsupported container runtime version.")
@@ -973,16 +977,50 @@ def _node_install(source: Path, manager: str, version: str) -> list[str]:
     return ["npm", command, "--no-audit", "--no-fund"]
 
 
-def _node_runtime(source: Path, package: dict) -> str:
+def _node_version_pin(source: Path) -> str:
     for name in (".nvmrc", ".node-version"):
-        if version := _version(source / name, "node"):
-            return version
-    engines = package.get("engines")
-    requirement = engines.get("node") if isinstance(engines, dict) else None
-    if not isinstance(requirement, str):
-        return ""
-    match = re.fullmatch(r"(?:[=~^]|>= ?)?([0-9]+)(?:\.(?:[0-9]+|[xX*])){0,2}", requirement.strip())
-    return match[1] if match and match[1] in VERSIONS["node"] else ""
+        path = source / name
+        if path.is_file():
+            value = read_text(path, 128).partition("#")[0].strip().removeprefix("v")
+            if value.partition(".")[0] in VERSIONS["node"] and NODE_IMAGE_PIN.fullmatch(value):
+                return value
+            if version := _version(path, "node"):
+                return version
+    return ""
+
+
+def _node_runtime_settings(
+    source: Path, package: dict, root: Path, root_package: dict,
+) -> tuple[str, tuple[NodeRange, ...] | None]:
+    requirements = []
+    for manifest in ((package,) if source == root else (root_package, package)):
+        engines = manifest.get("engines")
+        if isinstance(engines, dict) and isinstance(requirement := engines.get("node"), str):
+            requirements.append(requirement)
+    ranges = node_ranges(requirements)
+    pin = _node_version_pin(source)
+    if not pin and source != root:
+        workspace_pin = _node_version_pin(root)
+        if workspace_pin and allows_node_pin(workspace_pin, ranges):
+            pin = workspace_pin
+    return pin, ranges
+
+
+async def resolve_node_runtime(source: Path, plan: BuildPlan) -> BuildPlan:
+    if plan.stack != "node" or plan.runtime_version not in VERSIONS["node"] or (source / "autoyou.app.json").is_file():
+        return plan
+    workdir = source / plan.workdir
+    install_dir = source / (plan.install_workdir or plan.workdir)
+    package = _json_file(workdir / "package.json")
+    root_package = package if workdir == install_dir else _json_file(install_dir / "package.json")
+    if not isinstance(package, dict) or not isinstance(root_package, dict):
+        return plan
+    pin, ranges = _node_runtime_settings(workdir, package, install_dir, root_package)
+    if not ranges or (pin and not allows_node_pin(pin, ranges)) or allows_floating_major(plan.runtime_version, ranges):
+        return plan
+    supported = {plan.runtime_version} if pin else VERSIONS["node"]
+    release = await published_node_version(ranges, supported)
+    return replace(plan, runtime_version=release) if release else plan
 
 
 def _workspace_directories(source: Path, patterns: object, manifest: str) -> list[Path]:
@@ -1040,7 +1078,7 @@ def _uv_package_install(metadata: dict) -> list[str]:
     return []
 
 
-def _node_app_plan(root: Path, source: Path, package: dict, pin: str, runtime: str) -> BuildPlan | None:
+def _node_app_plan(root: Path, source: Path, package: dict, pin: str, root_package: dict) -> BuildPlan | None:
     scripts = package.get("scripts")
     if not isinstance(scripts, dict):
         return None
@@ -1051,8 +1089,10 @@ def _node_app_plan(root: Path, source: Path, package: dict, pin: str, runtime: s
     has_build = isinstance(scripts.get("build"), str)
     start = scripts.get("start")
     workdir = source.relative_to(root).as_posix()
+    runtime, ranges = _node_runtime_settings(source, package, root, root_package)
+    runtime = runtime or planned_node_version(ranges or (), VERSIONS["node"])
     options = dict(workdir=workdir, install_workdir="." if workdir != "." else "", package_manager=pin,
-                   install=_node_install(root, manager, version), runtime_version=_node_runtime(source, package) or runtime,
+                   install=_node_install(root, manager, version), runtime_version=runtime,
                    build=[manager, "run", "build"] if has_build else [])
     vite_preview = isinstance(start, str) and bool(re.match(r"^\s*vite(?:\s|$)", start))
     if "vite" in dependencies and has_build and "next" not in dependencies and (not start or vite_preview):
@@ -1071,12 +1111,11 @@ def _node_plan(source: Path, package: dict, member: Path | None = None) -> Build
     pin = _node_package_manager(source, package)
     if pin is None:
         return None
-    runtime = _node_runtime(source, package)
-    if member is None and (plan := _node_app_plan(source, source, package, pin, runtime)):
+    if member is None and (plan := _node_app_plan(source, source, package, pin, package)):
         return plan
     candidates = _workspace_packages(source, package, pin.partition("@")[0] or "npm")
     plans = [plan for path, metadata in candidates if (member is None or path == member)
-             and (plan := _node_app_plan(source, path, metadata, pin, runtime))]
+             and (plan := _node_app_plan(source, path, metadata, pin, package))]
     return plans[0] if len(plans) == 1 else None
 
 

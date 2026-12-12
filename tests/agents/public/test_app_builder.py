@@ -25,14 +25,14 @@ from multidict import CIMultiDict
 from starlette.websockets import WebSocketDisconnect
 from yarl import URL
 
-from autoyou_agents.app_builder_agent import broker, browser_assets, builds, public_https, runner as runtime, source
+from autoyou_agents.app_builder_agent import broker, browser_assets, builds, node_runtime, public_https, runner as runtime, source
 from autoyou_agents.app_builder_agent.builds import research_failure
 from autoyou_agents.app_builder_agent.container_plan import ContainerPlan, published_app_environment, published_app_secrets
 from autoyou_agents.app_builder_agent.fastapi_project import credentials as fastapi_credentials
 from autoyou_agents.app_builder_agent.php_runtime import PHP_RUN
 from autoyou_agents.app_builder_agent.plan import (
     BUILD_CACHE_DIR, DOTNET_PUBLISH_DIR, MAVEN_APP, NATIVE_APP, POETRY_INSTALL, BuildPlan, InvalidModelPlan, NoSourceRepair,
-    detect_plan, suggested_plan,
+    detect_plan, resolve_node_runtime, suggested_plan,
 )
 from autoyou_agents.app_builder_agent.project_edits import edited_files
 from autoyou_agents.app_builder_agent.runner import PREVIEW_NETWORK_ENV, AppEndpoint, DockerRunner
@@ -1718,6 +1718,77 @@ def test_node_plan_uses_the_declared_tool_and_its_lockfile(tmp_path, pin, locks,
     assert plan.run == [manager.partition("@")[0], "run", "start"]
     assert plan.runtime_version == "26"
     assert BuildPlan.parse(plan.to_dict(), tmp_path).to_dict() == plan.to_dict()
+
+
+@pytest.mark.parametrize(("requirement", "version"), [
+    (">=24 <26", "24"),
+    ("^20.19.0 || >= 24.2.0 < 26", "24"),
+    ("23.0.0 - 25.0.0", "24"),
+    (">22 <26", "24"),
+    ("<=22", "22"),
+    ("20.x || 26.X", "26"),
+    ("^24.4.0-rc.1", "24"),
+    ("24.4.2", "24.4.2"),
+    ("latest", ""),
+])
+def test_node_plan_selects_a_supported_engine(tmp_path, requirement, version):
+    package = {"scripts": {"start": "node app.js"}, "engines": {"node": requirement}}
+    (tmp_path / "package.json").write_text(json.dumps(package), encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert plan.runtime_version == version
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).image == f"node:{version or '22'}-bookworm-slim"
+
+
+def test_node_workspace_uses_both_engine_declarations_and_honors_an_exact_pin(tmp_path):
+    workspace = {"private": True, "workspaces": ["apps/*"], "engines": {"node": ">=22 <26"}}
+    app = {"scripts": {"start": "node app.js"}, "engines": {"node": "^26 || >=24.3.0 <25"}}
+    (tmp_path / "package.json").write_text(json.dumps(workspace), encoding="ascii")
+    directory = tmp_path / "apps" / "site"
+    directory.mkdir(parents=True)
+    (directory / "package.json").write_text(json.dumps(app), encoding="ascii")
+    (tmp_path / ".nvmrc").write_text("v22.8.1\n", encoding="ascii")
+    plan = detect_plan(tmp_path, workspace_member="apps/site")
+    assert plan.workdir == "apps/site" and plan.install_workdir == "."
+    assert plan.runtime_version == "24"
+    (directory / ".node-version").write_text("v24.4.2\n", encoding="ascii")
+    plan = detect_plan(tmp_path, workspace_member="apps/site")
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).runtime_version == "24.4.2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("requirement", "expected", "lookups"), [
+    ("~24.7.0", "24.7.3", 1),
+    ("24.7.1 - 24.7.2", "24.7.2", 1),
+    (">=24.0.0 <25", "24", 0),
+    ("24.7.2", "24.7.2", 0),
+])
+async def test_node_plan_resolves_a_narrow_range_to_a_published_stable_patch(tmp_path, monkeypatch,
+                                                                      requirement, expected, lookups):
+    package = {"scripts": {"start": "node app.js"}, "engines": {"node": requirement}}
+    (tmp_path / "package.json").write_text(json.dumps(package), encoding="ascii")
+    versions = ["v24.7.4-rc.1", "v24.8.0", "v22.7.5", "v24.7.2", "v24.7.3"]
+    body = json.dumps([{"version": version} for version in versions]).encode("ascii")
+    calls = []
+
+    @asynccontextmanager
+    async def https(**_options):
+        @asynccontextmanager
+        async def get(url):
+            assert url == "https://nodejs.org/dist/index.json"
+            calls.append(url)
+
+            async def chunks(_size):
+                yield body
+
+            yield public_https.Response(200, {}, len(body), chunks)
+
+        yield get
+
+    monkeypatch.setattr(node_runtime, "open_public_https", https)
+    plan = await resolve_node_runtime(tmp_path, detect_plan(tmp_path))
+    assert len(calls) == lookups
+    assert plan.runtime_version == expected
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).image == f"node:{expected}-bookworm-slim"
 
 
 def test_node_workspace_discovery_requires_one_runnable_package(tmp_path):

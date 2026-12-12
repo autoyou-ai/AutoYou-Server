@@ -32,7 +32,7 @@ from .browser_assets import MAX_DOCUMENT_BYTES, prepare_browser_assets
 from .fastapi_project import FASTAPI_SECRET
 from .php_runtime import LARAVEL_APP_KEY
 from .plan import (MAX_ARGUMENTS, MAX_MODEL_CALLS, NATIVE_IMAGE_PATTERNS, BuildPlan, InvalidModelPlan, NoSourceRepair, detect_plan,
-                   read_text, suggested_plan)
+                   read_text, resolve_node_runtime, suggested_plan)
 from .repository import stage_project_url
 from .runner import (DJANGO_SIGNING_KEY, FRONTEND_NAME, LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, START_COMMAND_EXITED,
                      AppEndpoint, DockerCommandError, DockerRunner, FrontendBuildError, RuntimeUnavailable, relay_name, verify_http)
@@ -493,6 +493,8 @@ class AppBuilds:
                         raise BuildError("The selected app is no longer a runnable member of its saved workspace.")
                     status("planning", "Planning the app setup from its project files.")
                     plan = await self._ask(job_id, source, None)
+                elif plan.stack == "node":
+                    plan = await resolve_node_runtime(source, plan)
             if (plan.mode == "static" and not job.get("runtime_attempted")
                     and not (plan.install or plan.build or plan.setup or plan.package_manager or plan.edits)):
                 status("verifying", "Preparing the saved website files.")

@@ -127,7 +127,7 @@ Use `data_dirs` to specify different persistent folders for an app. Each entry i
 
 Use `services` to declare database dependencies. Each entry has a `kind` of `postgres`, `mysql`, `mariadb`, or `redis` and may set its local `name` and `version`. SQL services also accept a `database` and a `user`. Supported versions are PostgreSQL 14 through 18, MySQL 8.0 and 8.4, MariaDB 10.11, 11.4, and 11.8, and Redis 7 and 8. Use an empty list to override discovery.
 
-Use `runtime_version` to select Python 3.11 through 3.14, Node 22, 24, or 26, Go 1.26 or 1.27, Rust 1.99 or 1.100, or Java 17, 21, or 25. App Builder recognizes supported versions in `.python-version`, `.nvmrc`, `.node-version`, `go.mod`, Rust toolchain files, and Maven compiler properties. It also recognizes simple Node engine requirements such as `26.x`.
+Use `runtime_version` to select Python 3.11 through 3.14, Node 22, 24, or 26, Go 1.26 or 1.27, Rust 1.99 or 1.100, or Java 17, 21, or 25. App Builder recognizes supported versions in `.python-version`, `.nvmrc`, `.node-version`, `go.mod`, Rust toolchain files, and Maven compiler properties. Node plans also accept exact versions within those supported major releases. Automatic Node builds check npm engine ranges from the project and workspace, preserve version-file pins, and consult the Node release index for ranges that need an older patch or minor release.
 
 Set `native_toolchain` to `true` on a Python, Node, or Rust plan when the build requires the compiler and development libraries in the full Bookworm image. App Builder can also select this image automatically when it recognizes a missing native build tool.
 
