@@ -4,6 +4,8 @@ App Builder follows the Website Builder install setting until the owner saves a 
 
 App Builder retries package registry connection failures once for each build component. A persistent failure reports the container network problem and skips model repair.
 
+If the AutoYou server already runs behind an outbound `HTTPS_PROXY`, the build relay uses that proxy for its supported package registries. Use an HTTP CONNECT endpoint reachable from the Docker engine without embedded credentials. `NO_PROXY` host exclusions retain a direct connection. The relay resolves and checks each registry address before requesting a tunnel, and the package client validates the registry's TLS certificate.
+
 Paste a GitHub or GitLab URL for a repository, branch, tag, commit, or project folder within a repository. Standard source download links use the same ref and pinned dependency lookup. For folder links such as `https://github.com/owner/project/tree/main/examples/web` and GitLab directory downloads, App Builder imports the repository within its normal limits and selects the requested folder. If it belongs to a recognized Node or uv workspace or a Maven reactor, App Builder keeps the shared build files and selects the linked app. Supplied plan paths are relative to that workspace or to the selected folder for a standalone project.
 
 If the full GitHub or GitLab archive exceeds the import limits, App Builder retries the linked directory at a pinned commit. It retains inherited Git metadata for submodules and LFS files. A directory-only retry needs the app's required source and build files within the selected folder.

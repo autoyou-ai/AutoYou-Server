@@ -1,7 +1,27 @@
 """Trusted relay source executed in a separate, unprivileged container."""
 
+from urllib.parse import urlsplit
+
+
 REGISTRY_UNAVAILABLE = "App Builder package registry unavailable"
 REGISTRY_FAILURES_PATH = "/tmp/autoyou-package-registry-failures"
+
+
+def registry_proxy_environment(url: str, no_proxy: str) -> dict[str, str]:
+    """Validate the server's existing HTTPS proxy as an HTTP CONNECT endpoint."""
+    if not url:
+        return {}
+    try:
+        proxy = urlsplit(url)
+        if (proxy.scheme != "http" or not proxy.hostname or proxy.username is not None or proxy.password is not None
+                or proxy.path not in ("", "/") or proxy.query or proxy.fragment or proxy.port == 0
+                or any(character.isspace() for character in url)):
+            raise ValueError
+        return {"REGISTRY_PROXY_HOST": proxy.hostname, "REGISTRY_PROXY_PORT": str(proxy.port or 80),
+                "REGISTRY_NO_PROXY": no_proxy}
+    except ValueError as exc:
+        raise ValueError("Use an HTTP CONNECT endpoint without embedded credentials for App Builder's HTTPS proxy.") from exc
+
 
 # The repository container has only an isolated Docker network. This process
 # never accepts an ingress destination from HTTP and never relays to a private
@@ -18,11 +38,15 @@ import socket
 import ssl
 import threading
 from urllib.parse import unquote, urljoin, urlsplit
+from urllib.request import proxy_bypass_environment
 
 MAX_CONNECTIONS = 48
 active = 0
 registry_failures = set()
 registry_lock = threading.Lock()
+PROXY_HOST = os.getenv("REGISTRY_PROXY_HOST", "")
+PROXY_PORT = int(os.getenv("REGISTRY_PROXY_PORT", "80"))
+PROXY_EXCLUSIONS = {"no": os.getenv("REGISTRY_NO_PROXY", "")}
 PACKAGE_HOSTS = {
     "pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "nodejs.org",
 }
@@ -47,6 +71,34 @@ def public_addresses(records):
         ip = ipaddress.ip_address(address[0])
         if ip.is_global and not ip.is_multicast and not ip.is_reserved:
             yield str(ip)
+
+
+def use_registry_proxy(host):
+    return bool(PROXY_HOST) and not proxy_bypass_environment(host, PROXY_EXCLUSIONS)
+
+
+def open_registry_tunnel(address, timeout):
+    # Only validated public IPs reach CONNECT. The package client still
+    # performs TLS against the registry's original hostname.
+    with contextlib.closing(http.client.HTTPConnection(PROXY_HOST, PROXY_PORT, timeout=timeout)) as proxy:
+        proxy.set_tunnel(address, port=443)
+        try:
+            proxy.connect()
+        except http.client.HTTPException as exc:
+            raise OSError("Invalid registry proxy response") from exc
+        raw, proxy.sock = proxy.sock, None
+        return raw
+
+
+async def registry_upstream(host, address):
+    if not use_registry_proxy(host):
+        return await asyncio.wait_for(asyncio.open_connection(address, 443), 6)
+    raw = await asyncio.to_thread(open_registry_tunnel, address, 6)
+    try:
+        return await asyncio.open_connection(sock=raw)
+    except BaseException:
+        raw.close()
+        raise
 
 
 def record_registry_connection(host, reachable):
@@ -108,7 +160,7 @@ async def egress(reader, writer):
     upstream = None
     for address in public_addresses(addresses):
         try:
-            upstream = await asyncio.wait_for(asyncio.open_connection(address, 443), 6)
+            upstream = await registry_upstream(host, address)
             break
         except (OSError, TimeoutError):
             continue
@@ -145,7 +197,10 @@ class PublicRegistryConnection(http.client.HTTPSConnection):
         records = socket.getaddrinfo(self.host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
         for address in public_addresses(records):
             try:
-                raw = socket.create_connection((address, 443), self.timeout)
+                if use_registry_proxy(self.host):
+                    raw = open_registry_tunnel(address, self.timeout)
+                else:
+                    raw = socket.create_connection((address, 443), self.timeout)
                 try:
                     self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
                 except Exception:

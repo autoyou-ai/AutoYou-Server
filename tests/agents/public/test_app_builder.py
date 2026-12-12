@@ -2115,10 +2115,77 @@ def test_go_registry_redirect_requires_the_official_archive_bucket():
             target(url)
 
 
-@pytest.mark.asyncio
-async def test_registry_relay_reports_connection_failure_without_using_private_dns_answers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("url", ["https://proxy.example.test:8443", "http://fixture:synthetic@proxy.example.test:8080",
+                                 "http://proxy.example.test:0", "http://proxy.example.test/other"])
+def test_registry_proxy_rejects_unsupported_settings(url):
+    with pytest.raises(ValueError, match="HTTP CONNECT") as error:
+        broker.registry_proxy_environment(url, "")
+    assert url not in str(error.value)
+
+
+def test_build_relay_receives_server_proxy_without_passing_docker_proxy_settings_to_apps(monkeypatch):
+    monkeypatch.setenv("https_proxy", "http://proxy.example.test:3128")
+    monkeypatch.setenv("no_proxy", "pypi.org")
+    runner = object.__new__(DockerRunner)
+    runner.name = runner.relay = "relay-fixture"
+    runner.network = "fixture-net"
+    commands = []
+
+    def docker(*arguments, **options):
+        commands.append((arguments, options))
+
+    monkeypatch.setattr(runner, "docker", docker)
+    monkeypatch.setattr(runner, "_network_ip", lambda _: "192.0.2.10")
+    runner._relay(BuildPlan("node", "web", run=["node", "app.js"]), building=True)
+    arguments, options = commands[0]
+    assert options["env"] == {"REGISTRY_PROXY_HOST": "proxy.example.test", "REGISTRY_PROXY_PORT": "3128",
+                              "REGISTRY_NO_PROXY": "pypi.org"}
+    assert "REGISTRY_PROXY_HOST" in arguments and "proxy.example.test" not in arguments
+    for variable in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY"):
+        assert variable + "=" in runtime.CONTAINER_LIMITS and variable.lower() + "=" in runtime.CONTAINER_LIMITS
+    assert "REGISTRY_PROXY_HOST" not in runtime.CONTAINER_LIMITS
+
+
+def test_registry_proxy_opens_an_http_connect_tunnel_to_the_pinned_address():
     scope = {"__name__": "app_builder_broker_test"}
     exec(broker.BROKER, scope)
+    requests_seen = []
+    with socket.socket() as proxy:
+        proxy.bind(("127.0.0.1", 0))
+        proxy.listen()
+        proxy.settimeout(2)
+        scope.update(PROXY_HOST="127.0.0.1", PROXY_PORT=proxy.getsockname()[1], PROXY_EXCLUSIONS={"no": "pypi.org"})
+        assert scope["use_registry_proxy"]("pypi.org") is False
+        assert scope["use_registry_proxy"]("registry.npmjs.org") is True
+
+        def simulator():
+            peer, _ = proxy.accept()
+            with peer, peer.makefile("rb") as stream:
+                peer.settimeout(2)
+                requests_seen.append(stream.readline().split()[:2])
+                while stream.readline().strip():
+                    pass
+                peer.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                requests_seen.append(stream.read(4))
+                peer.sendall(b"data")
+
+        thread = threading.Thread(target=simulator, daemon=True)
+        thread.start()
+        with scope["open_registry_tunnel"]("93.184.216.34", 2) as upstream, upstream.makefile("rb") as stream:
+            upstream.sendall(b"test")
+            assert stream.read(4) == b"data"
+        thread.join(timeout=2)
+    assert requests_seen == [[b"CONNECT", b"93.184.216.34:443"], b"test"]
+
+
+@pytest.mark.parametrize("configured_proxy", [False, True])
+@pytest.mark.asyncio
+async def test_registry_relay_reports_connection_failure_without_using_private_dns_answers(tmp_path, monkeypatch,
+                                                                                            configured_proxy):
+    scope = {"__name__": "app_builder_broker_test"}
+    exec(broker.BROKER, scope)
+    if configured_proxy:
+        scope.update(PROXY_HOST="proxy.example.test", PROXY_EXCLUSIONS={})
     receipt = tmp_path / "registry-failures"
     scope["REGISTRY_FAILURES_PATH"] = str(receipt)
     attempts = []
@@ -2137,6 +2204,7 @@ async def test_registry_relay_reports_connection_failure_without_using_private_d
 
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
     monkeypatch.setattr(asyncio, "open_connection", connect)
+    scope["open_registry_tunnel"] = lambda *_args: pytest.fail("No tunnel is allowed to a private address or unlisted host")
     for host, status in (("pypi.org", 503), ("files.pythonhosted.org", 503), ("example.test", 403)):
         reader = asyncio.StreamReader()
         reader.feed_data(f"CONNECT {host}:443 HTTP/1.1\r\n\r\n".encode("ascii"))

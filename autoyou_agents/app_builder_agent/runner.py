@@ -33,7 +33,7 @@ from cryptography.x509.oid import NameOID
 from autoyou_agents.shared_tools._subprocess_env import scrubbed_subprocess_env
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
-from .broker import BROKER, REGISTRY_FAILURES_PATH, REGISTRY_UNAVAILABLE
+from .broker import BROKER, REGISTRY_FAILURES_PATH, REGISTRY_UNAVAILABLE, registry_proxy_environment
 from .container_plan import (SECRET_NAMES, data_mounts, image_repository, public_image, published_app_environment,
                              published_app_secrets, runtime_user)
 from .fastapi_project import ADAPT_FRONTEND, INITIAL_EMAIL, credentials
@@ -129,9 +129,15 @@ class SelectArtifact {
     }
 }
 '''
-CONTAINER_LIMITS = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                    "--read-only", "--init", "--log-driver", "local",
-                    "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--log-opt", "compress=false"]
+CONTAINER_LIMITS = [
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--init", "--log-driver", "local",
+    "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--log-opt", "compress=false",
+    # Docker can inject proxy URLs from its client configuration at container
+    # creation. Only the trusted build relay receives a server proxy address.
+    "--env", "HTTPS_PROXY=", "--env", "https_proxy=", "--env", "HTTP_PROXY=", "--env", "http_proxy=",
+    "--env", "ALL_PROXY=", "--env", "all_proxy=", "--env", "FTP_PROXY=", "--env", "ftp_proxy=",
+    "--env", "NO_PROXY=", "--env", "no_proxy=",
+]
 FRONTEND_CONFIG = """
 worker_processes 1;
 pid /tmp/nginx.pid;
@@ -695,8 +701,14 @@ class DockerRunner:
                image: str = IMAGES["python"], project_port: int | None = None, project_container: str = "") -> None:
         network = "bridge"
         options = ["--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=1m,uid=1000,mode=0700"]
+        env = {}
         if building:
-            options.extend(["--env", "BUILD_PROXY=1", "--env", f"BUILD_STACK={plan.stack}"])
+            try:
+                env = registry_proxy_environment(os.getenv("https_proxy", os.getenv("HTTPS_PROXY", "")),
+                                                 os.getenv("no_proxy", os.getenv("NO_PROXY", "")))
+            except ValueError as exc:
+                raise RuntimeUnavailable(str(exc)) from exc
+            options.extend(["--env", "BUILD_PROXY=1", "--env", f"BUILD_STACK={plan.stack}", *_docker_env_options(env)])
         else:
             certificate, private_key = tls
             options.extend(["--env", f"RELAY_CERT={certificate}", "--env", f"RELAY_KEY={private_key}"])
@@ -709,7 +721,7 @@ class DockerRunner:
                     *CONTAINER_LIMITS, "--user", RUNNER_USER, "--memory", "128m", "--pids-limit", "48", "--cpus", "0.5", *options,
                     "--env", f"PROJECT_IP={self._network_ip(project_container or self.name)}",
                     "--env", f"PROJECT_PORT={project_port or plan.port}",
-                    image, "python", "-B", "-c", BROKER)
+                    image, "python", "-B", "-c", BROKER, env=env)
         self.docker("network", "connect", self.network, self.relay)
         if building:
             ports = ["8888", str(GO_MODULE_PORT)] if plan.stack == "go" else ["8888"]
