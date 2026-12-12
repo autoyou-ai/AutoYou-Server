@@ -718,7 +718,6 @@ def test_run_nuitka_module_build_retries_with_lower_job_count_after_memory_error
     spec = runtime_builder.ModuleBuildSpec(Path("autoyou_agents/notes_agent/agent.py"))
     _write_text(repo_root / spec.source_relative_path, "VALUE = 1\n")
 
-    per_module_build_root = build_root / spec.source_relative_path.parent / spec.source_stem
     commands = []
 
     class _CompletedProcess:
@@ -739,6 +738,7 @@ def test_run_nuitka_module_build_retries_with_lower_job_count_after_memory_error
         )
         if len(commands) == 1:
             return _CompletedProcess(1, stderr="Traceback...\nMemoryError\n")
+        per_module_build_root = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("--output-dir=")))
         compiled_path = per_module_build_root / "agent.cp312-win_amd64.pyd"
         compiled_path.parent.mkdir(parents=True, exist_ok=True)
         compiled_path.write_bytes(b"compiled-module")
@@ -768,6 +768,38 @@ def test_run_nuitka_module_build_retries_with_lower_job_count_after_memory_error
     assert all(entry["text"] is True for entry in commands)
     assert built_path == output_root / spec.destination_relative_dir / "agent.cp312-win_amd64.pyd"
     assert built_path.read_bytes() == b"compiled-module"
+
+
+def test_windows_module_build_paths_are_short_and_keep_installed_package_layout(tmp_path, monkeypatch):
+    from subprocess import CompletedProcess
+
+    repo = tmp_path / "repo"
+    build = tmp_path / "build"
+    output = tmp_path / "output"
+    paths = [
+        Path("autoyou_agents/assistant_agent/device_link/appearance_renderer.py"),
+        Path("autoyou_agents/other_agent/device_link/appearance_renderer.py"),
+    ]
+    dirs = []
+    extension = runtime_builder.importlib.machinery.EXTENSION_SUFFIXES[0]
+
+    def compile_module(command, **_kwargs):
+        destination = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("--output-dir=")))
+        assert destination.parent == build and len(destination.name) <= 12
+        dirs.append(destination)
+        (destination / (Path(command[-1]).stem + extension)).write_bytes(b"compiled fixture")
+        return CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(runtime_builder.sys, "platform", "win32")
+    monkeypatch.setattr(runtime_builder.subprocess, "run", compile_module)
+    for path in paths:
+        _write_text(repo / path)
+        installed = runtime_builder._run_nuitka_module_build(
+            repo_root=repo, build_root=build, output_root=output,
+            spec=runtime_builder.ModuleBuildSpec(path), job_count=2, extra_nuitka_args=(),
+        )
+        assert installed == output / path.parent / (path.stem + extension)
+    assert len(set(dirs)) == 2
 
 
 def test_parse_args_accepts_split_nuitka_arg_tokens():

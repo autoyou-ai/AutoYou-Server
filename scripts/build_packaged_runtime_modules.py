@@ -661,7 +661,15 @@ def _run_nuitka_module_build(
     extra_nuitka_args: Iterable[str],
     source_override: Path | None = None,
 ) -> Path:
-    per_module_build_root = build_root / spec.source_relative_path.parent / spec.source_stem
+    if sys.platform == "win32":
+        # Nuitka adds the module name and generated source paths under this directory.
+        # Keep the package hierarchy only in the installed runtime.
+        short_name = hashlib.sha256(spec.source_relative_path.as_posix().encode("utf-8")).hexdigest()[:12]
+        per_module_build_root = build_root / short_name
+        if per_module_build_root.resolve().parent != build_root.resolve():
+            raise RuntimeError("The module build directory escaped the Windows build root")
+    else:
+        per_module_build_root = build_root / spec.source_relative_path.parent / spec.source_stem
     if per_module_build_root.exists():
         shutil.rmtree(per_module_build_root)
     per_module_build_root.mkdir(parents=True, exist_ok=True)
