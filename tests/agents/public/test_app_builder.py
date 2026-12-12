@@ -572,7 +572,7 @@ def test_multistage_docker_recipe_defers_untranslated_runtime_settings(tmp_path,
 
 
 @pytest.mark.parametrize("extra_instruction", [
-    "RUN apt-get update",
+    "RUN apt-get install -y --allow-unauthenticated libpq-dev",
     "RUN pip install flask && echo unexpected",
     "FROM python:3.13-slim",
     "COPY --from=builder /app ./",
