@@ -6,17 +6,18 @@ import asyncio
 import configparser
 import json
 import re
+import tempfile
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
 
 import aiohttp
 
 from . import git_lfs, source
 from .public_https import DownloadError
-from .source import ArchiveLocation, ArchiveUnavailable, BuildError, SourceTree
+from .source import ArchiveLocation, ArchiveUnavailable, BuildError, ImportLimitError, SourceTree
 
 
 MAX_SUBMODULES = 24
@@ -38,9 +39,12 @@ class Repository:
     def lfs_object(self, commit: str, path: str) -> str:
         if self.host == "github.com":
             return f"https://media.githubusercontent.com/media/{self.path}/{commit}/{quote(path)}"
+        return self.gitlab_file(commit, path) + "&lfs=true"
+
+    def gitlab_file(self, commit: str, path: str) -> str:
         project = quote(self.path, safe="")
         file = quote(path, safe="")
-        return f"https://gitlab.com/api/v4/projects/{project}/repository/files/{file}/raw?ref={commit}&lfs=true"
+        return f"https://gitlab.com/api/v4/projects/{project}/repository/files/{file}/raw?ref={commit}"
 
 
 def _archive_repository(url: str) -> Repository | None:
@@ -181,17 +185,55 @@ def _extract_submodule(archive: Path, tree: SourceTree, location: Path, commit: 
         source.extract_zip(package, tree, mount=mount)
 
 
-async def _download_selection(locations: list[ArchiveLocation], archive: Path) -> tuple[ArchiveLocation, dict | None]:
-    try:
-        async with asyncio.timeout(180):
-            for index, location in enumerate(locations):
-                try:
-                    return location, await source.download_archive(location.url, archive)
-                except ArchiveUnavailable as exc:
-                    if exc.status != 404 or index + 1 == len(locations):
-                        raise
-    except TimeoutError as exc:
-        raise BuildError("Could not download the project archive from its public HTTPS host.") from exc
+def _gitlab_directory_archive(location: ArchiveLocation) -> ArchiveLocation | None:
+    repository = _archive_repository(location.url) if location.directory else None
+    if repository is None or repository.host != "gitlab.com":
+        return None
+    query = urlsplit(location.url).query
+    if "path" in parse_qs(query, keep_blank_values=True):
+        return None
+    separator = "&" if query else "?"
+    path_query = urlencode({"path": location.directory})
+    return ArchiveLocation(location.url + separator + path_query, location.directory)
+
+
+def _extract_snapshot(archive: Path, destination: Path) -> SourceTree:
+    with tempfile.TemporaryDirectory(prefix="extract-", dir=destination.parent) as temporary:
+        candidate = Path(temporary) / "source"
+        tree = source.extract_archive(archive, candidate)
+        candidate.rename(destination)
+        tree.root = destination
+        return tree
+
+
+async def _stage_archive(
+    locations: list[ArchiveLocation], archive: Path, destination: Path,
+) -> tuple[ArchiveLocation, dict[str, str] | None, SourceTree]:
+    deadline = asyncio.get_running_loop().time() + 180
+
+    async def attempt(location: ArchiveLocation) -> tuple[dict[str, str] | None, SourceTree]:
+        try:
+            async with asyncio.timeout_at(deadline):
+                headers = await source.download_archive(location.url, archive, max_bytes=source.MAX_SOURCE_BYTES)
+        except TimeoutError as exc:
+            raise BuildError("Could not download the project archive from its public HTTPS host.") from exc
+        return headers, await asyncio.to_thread(_extract_snapshot, archive, destination)
+
+    for index, location in enumerate(locations):
+        try:
+            headers, tree = await attempt(location)
+        except ArchiveUnavailable as exc:
+            if exc.status == 404 and index + 1 < len(locations):
+                continue
+            raise
+        except ImportLimitError:
+            scoped = _gitlab_directory_archive(location)
+            if scoped is None:
+                raise
+            archive.unlink(missing_ok=True)
+            location = scoped
+            headers, tree = await attempt(location)
+        return location, headers, tree
     raise BuildError("The repository link has no archive location.")
 
 
@@ -211,17 +253,21 @@ def _workspace_scope(root: Path, directory: Path) -> tuple[Path, str]:
 async def stage_project_url(
     locations: list[ArchiveLocation], archive: Path, destination: Path,
 ) -> tuple[Path, str]:
-    location, headers = await _download_selection(locations, archive)
-    tree = await asyncio.to_thread(source.extract_archive, archive, destination)
+    location, headers, tree = await _stage_archive(locations, archive, destination)
     repository = _archive_repository(location.url)
     root = source.project_root(destination)
     if repository is None:
         return root, ""
     directory = root.joinpath(*source.relative_parts(location.directory)) if location.directory else root
     build_root, member = (await asyncio.to_thread(_workspace_scope, root, directory)) if location.directory else (root, "")
+    archive_directory = None
+    if (location.directory and repository.host == "gitlab.com"
+            and parse_qs(urlsplit(location.url).query).get("path") == [location.directory]):
+        archive_directory = directory
     try:
         async with asyncio.timeout(180):
-            await _stage_dependencies(tree, root, repository, archive, headers, scope=build_root if location.directory else None)
+            await _stage_dependencies(tree, root, repository, archive, headers,
+                                      scope=build_root if location.directory else None, archive_directory=archive_directory)
     except (aiohttp.ClientError, DownloadError, TimeoutError) as exc:
         raise BuildError("Could not download the project's pinned dependencies over HTTPS.") from exc
     except (zipfile.BadZipFile, EOFError, RuntimeError, NotImplementedError) as exc:
@@ -229,6 +275,36 @@ async def stage_project_url(
     if location.directory and (directory.relative_to(destination).as_posix(), True) not in tree.paths.values():
         raise BuildError("The linked project folder does not exist at this repository ref. Open its folder page and copy that URL.")
     return build_root, member
+
+
+async def _stage_gitlab_metadata(
+    tree: SourceTree, root: Path, directory: Path, repository: Repository, commit: str,
+    remaining_bytes: int, headers: dict[str, str] | None,
+) -> int:
+    paths = [root / ".gitmodules"]
+    paths.extend(parent / ".gitattributes" for parent in reversed(directory.parents) if parent.is_relative_to(root))
+    with tempfile.TemporaryDirectory(prefix="git-metadata-", dir=tree.root.parent) as temporary:
+        download = Path(temporary) / "metadata.bin"
+        async with source.open_public_https(max_bytes=source.MAX_METADATA_BYTES, seconds=45) as get:
+            for path in paths:
+                if path.is_file():
+                    continue
+                name = path.relative_to(root).as_posix()
+                status = await source.fetch_download(
+                    get, repository.gitlab_file(commit, name), download, headers,
+                    min(remaining_bytes, source.MAX_METADATA_BYTES),
+                    limit_message="Git metadata exceeds the remaining import or metadata limit.",
+                )
+                if status == 404:
+                    continue
+                if status != 200:
+                    raise BuildError(f"Could not read metadata for the selected GitLab folder (HTTP {status}).")
+                size = download.stat().st_size
+                with download.open("rb") as stream:
+                    tree.write(path.relative_to(tree.root).as_posix(), size, stream)
+                remaining_bytes -= size
+                download.unlink()
+    return remaining_bytes
 
 
 async def _stage_lfs(
@@ -264,10 +340,15 @@ async def _stage_lfs(
 
 async def _stage_dependencies(
     tree: SourceTree, root: Path, repository: Repository, archive: Path, headers: dict[str, str] | None,
-    *, scope: Path | None = None,
+    *, scope: Path | None = None, archive_directory: Path | None = None,
 ) -> None:
-    pending = [(root, repository, "", 0, headers)]
     remaining_bytes = source.MAX_SOURCE_BYTES - archive.stat().st_size
+    root_commit = ""
+    if archive_directory is not None:
+        root_commit = await asyncio.to_thread(_commit_from_archive, archive)
+        remaining_bytes = await _stage_gitlab_metadata(tree, root, archive_directory, repository, root_commit,
+                                                       remaining_bytes, headers)
+    pending = [(root, repository, root_commit, 0, headers)]
     download = archive.with_name("submodule-download.bin")
     count = 0
     while pending:

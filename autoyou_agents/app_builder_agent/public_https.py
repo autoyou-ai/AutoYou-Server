@@ -22,8 +22,15 @@ from yarl import URL
 from autoyou_agents.shared_tools._subprocess_env import scrubbed_subprocess_env
 
 
+CURL_FILESIZE_EXCEEDED = 63
+
+
 class DownloadError(OSError):
     """A public HTTPS transfer failed."""
+
+
+class DownloadLimitError(DownloadError):
+    """A public HTTPS transfer exceeded its byte limit."""
 
 
 class PublicAddressError(DownloadError):
@@ -88,13 +95,18 @@ async def _read_curl_response(process: asyncio.subprocess.Process) -> Response:
             raise DownloadError("Windows curl returned an invalid HTTPS response.")
         headers = CIMultiDict(http.client.parse_headers(io.BytesIO(fields)).items())
     except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, http.client.HTTPException) as exc:
+        if isinstance(exc, asyncio.IncompleteReadError) and await process.wait() == CURL_FILESIZE_EXCEEDED:
+            raise DownloadLimitError("The HTTPS download exceeded its size limit.") from exc
         raise DownloadError("Windows curl could not read the HTTPS response.") from exc
     length = headers.get("Content-Length", "")
 
     async def chunks(size: int) -> AsyncIterator[bytes]:
         while data := await process.stdout.read(size):
             yield data
-        if await process.wait():
+        code = await process.wait()
+        if code == CURL_FILESIZE_EXCEEDED:
+            raise DownloadLimitError("The HTTPS download exceeded its size limit.")
+        if code:
             raise DownloadError("Windows curl could not finish the HTTPS download.")
 
     return Response(status, headers, int(length) if re.fullmatch(r"[0-9]{1,19}", length) else None, chunks)

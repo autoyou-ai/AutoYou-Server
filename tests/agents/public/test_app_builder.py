@@ -1193,6 +1193,22 @@ async def test_windows_curl_pins_the_public_route_and_streams_the_binary_respons
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wire", [b"", b"HTTP/1.1 200 OK\r\n\r\npartial"])
+async def test_windows_curl_surfaces_a_size_limit(wire):
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(wire)
+    stdout.feed_eof()
+
+    async def wait():
+        return 63
+
+    with pytest.raises(public_https.DownloadLimitError):
+        response = await public_https._read_curl_response(SimpleNamespace(stdout=stdout, wait=wait))
+        async for _ in response.chunks(16):
+            pass
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error", [
     source.aiohttp.ClientSSLError(None, OSError("Synthetic TLS failure")),
     source.aiohttp.ClientConnectorError(None, public_https.PublicAddressError("Synthetic private address")),
@@ -3290,9 +3306,9 @@ def test_saved_static_site_uses_the_protected_preview_without_docker(tmp_path, m
         assert client.delete(path).json() == {"removed": True}
 
 
-def repository_archive(wrapper, commit, files):
+def repository_archive(wrapper, commit, files, *, compression=zipfile.ZIP_STORED):
     output = io.BytesIO()
-    with zipfile.ZipFile(output, "w") as package:
+    with zipfile.ZipFile(output, "w", compression=compression) as package:
         package.comment = commit.encode("ascii")
         for path, value in files.items():
             package.writestr(f"{wrapper}/{path}", value)
@@ -3302,6 +3318,91 @@ def repository_archive(wrapper, commit, files):
 def lfs_pointer(payload):
     return ("version https://git-lfs.github.com/spec/v1\n"
             f"oid sha256:{hashlib.sha256(payload).hexdigest()}\nsize {len(payload)}\n").encode("ascii")
+
+
+@pytest.mark.parametrize("trigger", ["download-size", "expanded-size", "file-count"])
+def test_gitlab_retries_oversized_repository_as_a_pinned_folder(tmp_path, monkeypatch, trigger):
+    commit, pinned_module = "d" * 40, "e" * 40
+    payload = b"verified folder asset"
+    module_payload = b"document.title = 'Pinned module';"
+    folder = "examples/Site"
+    files = {
+        f"{folder}/index.html": '<main>Selected folder</main><script src="/vendor/app.js"></script>',
+        f"{folder}/asset.bin": lfs_pointer(payload),
+        f"{folder}/vendor/": "",
+    }
+    source_limit = 4096
+    monkeypatch.setattr(source, "MAX_SOURCE_BYTES", source_limit)
+    if trigger == "file-count":
+        monkeypatch.setattr(source, "MAX_FILES", 16)
+        siblings = {f"unrelated/{index}.txt": "fixture" for index in range(20)}
+    else:
+        siblings = {"unrelated.txt": b"x" * (2 * source_limit)}
+    compression = zipfile.ZIP_STORED if trigger == "download-size" else zipfile.ZIP_DEFLATED
+    full = repository_archive("full", commit, {**files, **siblings}, compression=compression)
+    assert (len(full) > source_limit) is (trigger == "download-size")
+    scoped = repository_archive("scoped", commit, files)
+    api = "https://gitlab.com/api/v4/projects/group%2Fsite/repository"
+    archive = api + "/archive.zip?sha=release%2Fui&ref_type=tags"
+    replies = {
+        archive: full,
+        archive + "&path=examples%2FSite": scoped,
+        api + f"/files/.gitmodules/raw?ref={commit}": (
+            '[submodule "widget"]\npath = examples/Site/vendor\nurl = https://github.com/example/widget.git\n'
+        ).encode(),
+        api + f"/files/.gitattributes/raw?ref={commit}": b"[attr]large filter=lfs\n",
+        api + f"/files/examples%2F.gitattributes/raw?ref={commit}": b"Site/*.bin large\n",
+        api + f"/files/examples%2FSite%2Fasset.bin/raw?ref={commit}&lfs=true": payload,
+        api + f"/tree?ref={commit}&per_page=100&page=1&path=examples%2FSite": json.dumps([
+            {"mode": "160000", "path": f"{folder}/vendor", "id": pinned_module},
+        ]).encode(),
+        f"https://codeload.github.com/example/widget/zip/{pinned_module}": repository_archive(
+            "widget", pinned_module, {"app.js": module_payload},
+        ),
+    }
+    calls = []
+
+    @asynccontextmanager
+    async def https(**_options):
+        @asynccontextmanager
+        async def get(url, headers=None):
+            assert not headers
+            calls.append(url)
+            body = replies[url]
+
+            async def chunks(_limit):
+                for index in range(0, len(body), 1024):
+                    yield body[index:index + 1024]
+
+            yield public_https.Response(200, {}, None, chunks)
+
+        yield get
+
+    monkeypatch.setattr(source, "open_public_https", https)
+    monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    manager = builds.AppBuilds(tmp_path / "builds")
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        link = "https://gitlab.com/group/site/-/archive/release%2Fui/site-release-ui.zip?path=examples%2FSite&ref_type=tags"
+        response = client.post("/api/builds", json={"kind": "url", "source": link})
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+        path = f"/api/builds/{job_id}"
+        job = wait_ready(client, path)
+        assert job["mode"] == "static" and job["model_calls"] == 0
+        assert client.get(path + "/verify").json() == {"ready": True}
+        document = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent")).text
+        preview = re.search(r'<iframe[^>]+src="([^"]+)"', document)[1].removeprefix("/agent/app_builder_agent")
+        assert "Selected folder" in client.get(preview).text
+        assert client.get(preview + "asset.bin").content == payload
+        assert client.get(preview + "vendor/app.js").content == module_payload
+        assert client.post(path + "/restart").status_code == 202
+        assert wait_ready(client, path)["model_calls"] == 0
+
+    assert manager.read(job_id)["source_directory"] == f"scoped/{folder}"
+    assert [child.name for child in (manager.path(job_id) / "source").iterdir()] == ["scoped"]
+    assert not list(manager.path(job_id).glob("extract-*"))
+    assert calls == list(replies)
 
 
 @pytest.mark.parametrize("archive_type", ["zip", "tar.gz"])

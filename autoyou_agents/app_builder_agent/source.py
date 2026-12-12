@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
 
 import aiohttp
 
-from .public_https import DownloadError, open_public_https
+from .public_https import DownloadError, DownloadLimitError, open_public_https
 
 
 MAX_SOURCE_BYTES = 256 * 1024 * 1024
@@ -36,6 +36,10 @@ GITLAB_TOKEN_ENV = "AUTOYOU_APP_BUILDER_GITLAB_TOKEN"
 
 class BuildError(ValueError):
     """A failure that can be shown to the operator."""
+
+
+class ImportLimitError(BuildError):
+    """An import exceeded its transfer, expanded size, or entry limit."""
 
 
 class ArchiveUnavailable(BuildError):
@@ -225,25 +229,28 @@ def _archive_credentials(url: str) -> tuple[str, str, dict[str, str]] | None:
 async def fetch_download(
     get, url: str, output: Path, headers: dict[str, str] | None, max_bytes: int, *, limit_message: str,
 ) -> int:
-    for _ in range(5):
-        https_url(url)
-        async with get(url, headers=headers) as response:
-            if response.status in {301, 302, 303, 307, 308} and response.headers.get("Location"):
-                url = urljoin(url, response.headers["Location"])
-                headers = None
-                continue
-            if response.status != 200:
+    try:
+        for _ in range(5):
+            https_url(url)
+            async with get(url, headers=headers) as response:
+                if response.status in {301, 302, 303, 307, 308} and response.headers.get("Location"):
+                    url = urljoin(url, response.headers["Location"])
+                    headers = None
+                    continue
+                if response.status != 200:
+                    return response.status
+                if (response.content_length or 0) > max_bytes:
+                    raise ImportLimitError(limit_message)
+                size = 0
+                with output.open("xb") as stream:
+                    async for part in response.chunks(256 * 1024):
+                        size += len(part)
+                        if size > max_bytes:
+                            raise ImportLimitError(limit_message)
+                        stream.write(part)
                 return response.status
-            if (response.content_length or 0) > max_bytes:
-                raise BuildError(limit_message)
-            size = 0
-            with output.open("xb") as stream:
-                async for part in response.chunks(256 * 1024):
-                    size += len(part)
-                    if size > max_bytes:
-                        raise BuildError(limit_message)
-                    stream.write(part)
-            return response.status
+    except DownloadLimitError as exc:
+        raise ImportLimitError(limit_message) from exc
     raise BuildError("The download URL redirected too many times.")
 
 
@@ -321,7 +328,7 @@ class SourceTree:
                 raise BuildError("The project has conflicting file names.")
         self.size += size
         if self.size > MAX_SOURCE_BYTES or len(self.paths) > MAX_FILES:
-            raise BuildError("The project exceeds the 256 MB or 12,000-entry import limit.")
+            raise ImportLimitError("The project exceeds the 256 MB or 12,000-entry import limit.")
         candidate = self.root.joinpath(*parts)
         if directory:
             candidate.mkdir(parents=True, exist_ok=True)
@@ -349,7 +356,7 @@ class SourceTree:
 def extract_zip(package: zipfile.ZipFile, tree: SourceTree, *, mount: str = "") -> None:
     entries = package.infolist()
     if len(entries) > MAX_FILES:
-        raise BuildError("The archive contains too many entries.")
+        raise ImportLimitError("The archive contains too many entries.")
     wrapper = entries[0].orig_filename.split("/", 1)[0] if mount and entries else ""
     for entry in entries:
         name = entry.orig_filename.removesuffix("/")
@@ -384,7 +391,7 @@ def extract_archive(archive: Path, destination: Path) -> SourceTree:
             with tarfile.open(archive, mode="r|*") as package:
                 for count, entry in enumerate(package, start=1):
                     if count > MAX_FILES:
-                        raise BuildError("The archive contains too many entries.")
+                        raise ImportLimitError("The archive contains too many entries.")
                     name = entry.name.removeprefix("./").removesuffix("/")
                     if entry.isdir():
                         if name not in {"", "."}:
