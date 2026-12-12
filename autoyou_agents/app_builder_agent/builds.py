@@ -12,7 +12,7 @@ import shutil
 import threading
 import time
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,7 @@ from shared.platform_runtime import get_mutable_data_dir, get_user_data_dir
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .browser_assets import MAX_DOCUMENT_BYTES, prepare_browser_assets
+from .fastapi_project import FASTAPI_SECRET
 from .php_runtime import LARAVEL_APP_KEY
 from .plan import (MAX_ARGUMENTS, MAX_MODEL_CALLS, NATIVE_IMAGE_PATTERNS, BuildPlan, InvalidModelPlan, detect_plan,
                    read_text, suggested_plan)
@@ -85,6 +86,8 @@ class PreviewGrant:
     revision: float
     host: str
     cookies: AppCookieJar | None = None
+    storage: dict[str, dict[str, str]] = field(default_factory=dict)
+    root_document_base: bool = False
 
 
 def builds_root() -> Path:
@@ -129,7 +132,7 @@ def _preview_host(job: dict) -> str | None:
 
 def _safe_diagnostic(value: Any) -> str:
     text = str(value)
-    for pattern in (SERVICE_SECRET, DJANGO_SIGNING_KEY, LARAVEL_APP_KEY):
+    for pattern in (SERVICE_SECRET, DJANGO_SIGNING_KEY, LARAVEL_APP_KEY, FASTAPI_SECRET):
         text = pattern.sub("[redacted]", text)
     text = text[-2200:]
     # Never echo credentials from package URLs or token-like environment values.
@@ -189,6 +192,8 @@ def _refresh_install(plan: BuildPlan, error: str) -> list[str] | None:
         hint in lowered for hint in ("outdated_lockfile", "lockfile_config_mismatch")
     ):
         return ["--no-frozen-lockfile" if arg == "--frozen-lockfile" else arg for arg in command]
+    if command[:2] == ["bun", "install"] and "--frozen-lockfile" in command and "lockfile had changes" in lowered:
+        return [arg for arg in command if arg != "--frozen-lockfile"]
     if command[:2] == ["yarn", "install"] and (
         ("--immutable" in command and "yn0028" in lowered)
         or ("--frozen-lockfile" in command and "lockfile needs to be updated" in lowered)
@@ -471,7 +476,7 @@ class AppBuilds:
             endpoint = None
             cache = job.get("prepared_build") or {}
             if job.get("use_saved_plan"):
-                if plan.frontend:
+                if plan.frontend and plan.frontend.api_prefix:
                     runner.frontend_archive = cache.get("frontend", "")
                 status("verifying", "Restarting the app and checking that it responds.")
                 endpoint = await asyncio.to_thread(runner.restart, plan, workspace)
@@ -498,6 +503,8 @@ class AppBuilds:
                     clean_on_failure = True
                     await asyncio.to_thread(runner.prepare, source, plan, workspace, status)
                     cache = await asyncio.to_thread(runner.cache_build, workspace) or {}
+                    if plan.frontend and plan.frontend.target_directory:
+                        cache.pop("frontend", None)
                     status("verifying", "Starting the app and checking that it responds.")
                     starting_app = True
                     endpoint = await asyncio.to_thread(runner.launch, plan, workspace)
@@ -686,7 +693,9 @@ class AppBuilds:
         if len(self.previews) >= 128:
             self.previews.pop(next(iter(self.previews)))
         token = secrets.token_urlsafe(24)
-        self.previews[token] = PreviewGrant(job["id"], now + 3600, job["updated"], host)
+        frontend = (job.get("plan") or {}).get("frontend") or {}
+        self.previews[token] = PreviewGrant(job["id"], now + 3600, job["updated"], host,
+                                            root_document_base=bool(frontend.get("target_directory")))
         return token
 
     def preview_target(self, job_id: str, token: str) -> tuple[int, bytes, str] | Path:
@@ -712,3 +721,6 @@ class AppBuilds:
         if record.cookies is None:
             record.cookies = AppCookieJar(record.host)
         return record.cookies
+
+    def preview_session(self, token: str) -> PreviewGrant:
+        return self.previews[token]

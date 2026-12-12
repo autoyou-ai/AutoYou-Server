@@ -258,6 +258,23 @@ def relative_parts(name: str) -> tuple[str, ...]:
     return parts
 
 
+def _ignored_skill_link(name: str, target: str) -> bool:
+    parts = relative_parts(name)
+    if (len(parts) < 3 or parts[-3] not in {".agents", ".claude"} or parts[-2] != "skills"
+            or not target or len(target) > 512):
+        return False
+    root = parts[:-3]
+    resolved = list(parts[:-1])
+    for segment in target.split("/"):
+        if segment == "..":
+            if len(resolved) <= len(root):
+                return False
+            resolved.pop()
+        elif segment != ".":
+            resolved.extend(relative_parts(segment))
+    return len(resolved) > len(root) and resolved[len(root)].casefold() in OMIT_DIRS
+
+
 class SourceTree:
     def __init__(self, root: Path):
         self.root = root
@@ -308,6 +325,11 @@ def extract_zip(package: zipfile.ZipFile, tree: SourceTree, *, mount: str = "") 
     for entry in entries:
         name = entry.orig_filename.removesuffix("/")
         kind = stat.S_IFMT(entry.external_attr >> 16)
+        if kind == stat.S_IFLNK and entry.file_size <= 512:
+            with package.open(entry) as reader:
+                destination = reader.read(513).decode("utf-8", errors="replace")
+            if _ignored_skill_link(name, destination):
+                continue
         if kind not in {0, stat.S_IFREG, stat.S_IFDIR}:
             raise BuildError("The archive contains a link or a special file.")
         if mount:
@@ -341,6 +363,8 @@ def extract_archive(archive: Path, destination: Path) -> SourceTree:
                     elif entry.isfile() and not entry.sparse:
                         with package.extractfile(entry) as reader:
                             tree.write(name, entry.size, reader)
+                    elif entry.issym() and _ignored_skill_link(name, entry.linkname):
+                        continue
                     else:
                         raise BuildError("The archive contains a link or a special file.")
     except (tarfile.TarError, zipfile.BadZipFile, EOFError, RuntimeError, NotImplementedError) as exc:
@@ -357,9 +381,11 @@ def copy_folder(source: Path, destination: Path) -> None:
         for name in dirs + files:
             item = base / name
             info = item.lstat()
+            relative = item.relative_to(source).as_posix()
+            if stat.S_ISLNK(info.st_mode) and _ignored_skill_link(relative, os.readlink(item)):
+                continue
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
                 raise BuildError("Import a folder without links or junctions, or upload its source files.")
-            relative = item.relative_to(source).as_posix()
             if stat.S_ISDIR(info.st_mode):
                 tree.entry(relative, 0, directory=True)
             elif stat.S_ISREG(info.st_mode):

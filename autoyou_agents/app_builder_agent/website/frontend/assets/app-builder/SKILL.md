@@ -16,7 +16,7 @@ Use the same plan fields for the API or an `autoyou.app.json` file in the projec
 
 For a GitHub or GitLab folder link, use paths relative to the linked folder. When that folder is part of a recognized Node or uv workspace or a Maven reactor, use paths relative to its workspace root and select the app with `workdir`.
 
-For Node commands using pnpm or Yarn, set `package_manager` to the repository's exact pin, such as `pnpm@10.33.0`. Include the pin's checksum when the repository declares one. For a workspace, set `install_workdir` to the dependency installation directory when it differs from `workdir`. For example, use `"."` for installation at the repository root and `"apps/web"` to build and run the app.
+For JavaScript commands using pnpm, Yarn, or Bun, set `package_manager` to the repository's exact pin, such as `pnpm@10.33.0`. Include the pin's checksum when the repository declares one. For a workspace, set `install_workdir` to the dependency installation directory when it differs from `workdir`. For example, use `"."` for installation at the repository root and `"apps/web"` to build and run the app.
 
 For Python projects with `uv.lock`, use `["uv", "sync", "--locked", "--no-dev"]` for `install` and run `python` directly from the prepared environment. For an app in a uv workspace, add `"--package"` and the member's project name to `install`, set `install_workdir` to `"."`, and set `workdir` to the member directory.
 
@@ -27,6 +27,8 @@ Set `auto_port` to `true` in a web plan when the app chooses its own listener. A
 Set `openapi_path` to the app's local schema endpoint when its published JSON schema uses a custom path. App Builder builds an operation form from a published schema when the app has an API entry point.
 
 For a separate Node frontend, describe the API as the main web plan. Set `frontend` to a Node build with `workdir`, `install`, `build`, `directory`, and an `api_prefix` ending in `/`, such as `/api/`. Set `strip_prefix` when requests to `/api/health` should reach `/health` on the backend. Set `spa` if frontend routes fall back to `index.html`. The main plan's `health_path` is the backend route App Builder verifies through the mount.
+
+If the backend serves the built frontend itself, set `frontend.target_directory` to its document root relative to the project root. App Builder copies the output there before backend setup. For a recognized FastAPI full-stack import with generated credentials, **Initial app login** in the launch page reveals the first login to the authenticated owner.
 
 For repeatable migrations or other unattended setup, send `setup` as a list of up to four argument arrays. For example, `[["npm", "run", "db:migrate"]]` runs the project's migration script after the build and before the app opens. App Builder saves setup outputs with the verified build.
 

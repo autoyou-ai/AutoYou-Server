@@ -34,6 +34,7 @@ from autoyou_agents.shared_tools._subprocess_env import scrubbed_subprocess_env
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .broker import BROKER
+from .fastapi_project import ADAPT_FRONTEND, INITIAL_EMAIL, credentials
 from .php_runtime import LARAVEL_APP_KEY, LARAVEL_INITIALIZE, PHP_RECIPE_LABEL, php_image_recipe
 from .plan import (BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, DEFAULT_IMAGE_VERSIONS, IMAGES, MAVEN_APP, NATIVE_APP,
                    RUNNER_USER_BIN, UV_ENV_DIR, BuildPlan, FrontendPlan)
@@ -863,6 +864,10 @@ class DockerRunner:
             volume = f"{name}-data"
             try:
                 existing_data = self._inspect("volume", volume, "{{.Name}}") is not None
+                if plan.framework == "fastapi-project" and service.kind == "postgres":
+                    saved = credentials(workspace, create=not existing_data)
+                    app_env.update(PROJECT_NAME="FastAPI", SECRET_KEY=saved["signing_key"],
+                                   FIRST_SUPERUSER=INITIAL_EMAIL, FIRST_SUPERUSER_PASSWORD=saved["password"])
                 password = service_password(service, workspace, existing_data=existing_data)
                 state = self._service_state(service.kind)
                 if state is None:
@@ -943,6 +948,9 @@ class DockerRunner:
                                "--env", "YARN_ENABLE_GLOBAL_CACHE=false"]
             if plan.package_manager.startswith("yarn@1."):
                 runtime_options.extend(["--env", f"YARN_CACHE_FOLDER={BUILD_CACHE_DIR}/yarn"])
+        elif plan.node_manager == "bun":
+            runtime_options = ["--env", f"BUN_INSTALL_CACHE_DIR={BUILD_CACHE_DIR}/bun",
+                               "--env", f"npm_config_cache={BUILD_CACHE_DIR}/npm"]
         if runtime_options:
             runtime_options.extend(["--tmpfs", f"{BUILD_CACHE_DIR}:rw,exec,nosuid,nodev,size=1024m,uid=1000,gid=1000,mode=0700"])
         recipe_environment = [argument for name, value in (plan.environment or {}).items()
@@ -959,7 +967,7 @@ class DockerRunner:
                     *_docker_env_options(app_env), image, "sleep", "infinity", env=app_env)
 
     def _framework_environment(self, plan: BuildPlan, workspace: Path, services: dict[str, str]) -> dict[str, str]:
-        if not plan.framework:
+        if plan.framework in {"", "fastapi-project"}:
             return {}
         laravel = plan.framework == "laravel"
         framework = "Laravel" if laravel else "Django"
@@ -1028,6 +1036,8 @@ class DockerRunner:
                 # The official installer replaces the npm placeholders with
                 # the platform binary already installed as an npm dependency.
                 bootstrap("node", f"{NODE_TOOL_PREFIX}/lib/node_modules/pnpm/install.js")
+            if manager == "bun":
+                bootstrap("node", f"{NODE_TOOL_PREFIX}/lib/node_modules/bun/install.js")
             if integrity and modern_yarn:
                 # Corepack records the standalone Yarn executable's digest.
                 executable = f"{NODE_TOOL_PREFIX}/lib/node_modules/@yarnpkg/cli-dist/bin/yarn.js"
@@ -1045,7 +1055,7 @@ class DockerRunner:
             update("preparing", "Preparing the separate frontend build.")
             frontend = plan.frontend.node_plan()
             try:
-                self._prepare_workload(source, frontend, workspace, update)
+                self._prepare_workload(source, frontend, workspace, update, adapt_frontend=plan.framework == "fastapi-project")
                 self._save_frontend(frontend, workspace)
             except RuntimeUnavailable:
                 raise
@@ -1054,7 +1064,7 @@ class DockerRunner:
             self.prepared_frontend = plan.frontend
         self._prepare_workload(source, plan, workspace, update)
 
-    def _prepare_workload(self, source: Path, plan: BuildPlan, workspace: Path, update) -> None:
+    def _prepare_workload(self, source: Path, plan: BuildPlan, workspace: Path, update, *, adapt_frontend: bool = False) -> None:
         update("preparing", "Preparing the isolated Linux runtime.")
         if plan.stack == "php":
             self._ensure_php_image(plan)
@@ -1072,6 +1082,10 @@ class DockerRunner:
                             "--no-same-owner", timeout=90, stdin=stream)
         finally:
             archive.unlink(missing_ok=True)
+        if adapt_frontend:
+            self._exec(plan, ["node", "-e", ADAPT_FRONTEND])
+        if plan.frontend and plan.frontend.target_directory:
+            self._embed_frontend(plan, workspace)
         if plan.framework == "laravel":
             self._link_data_dirs(plan)
             self._exec(plan, ["/bin/sh", "-eu", "-c", LARAVEL_INITIALIZE], timeout=45)
@@ -1119,13 +1133,17 @@ class DockerRunner:
                         locked = any((source_dir / lock).is_file() for lock in ("package-lock.json", "npm-shrinkwrap.json"))
                         self._exec(plan, ["npm", "ci" if locked else "install", "--no-audit", "--no-fund"], *options, timeout=360)
                     self._exec(plan, argv, *options, workdir=plan.install_workdir if stage == "installing" else "", timeout=360)
+                    if stage == "installing" and plan.node_manager == "bun":
+                        # The installed packages live in /work. Release duplicate
+                        # registry data before the frontend compiler uses memory.
+                        self._exec(plan, ["/bin/sh", "-eu", "-c", CLEAR_BUILD_CACHE, "build-cache", BUILD_CACHE_DIR])
             self._remove("container", self.relay)
         if plan.stack == "rust":
             self._exec(plan, ["install", "-m", "0700", "--", f"{BUILD_CACHE_DIR}/target/debug/{plan.build[3]}", NATIVE_APP])
         if plan.stack == "java" and plan.run[:3] == ["java", "-jar", MAVEN_APP]:
             self._exec(plan, ["/bin/sh", "-eu", "-c", STAGE_MAVEN_APP, "maven-artifact",
                               MAVEN_ARTIFACT_SELECTOR, MAVEN_APP])
-        if plan.uses_uv or plan.stack in {"go", "rust", "dotnet", "java", "php"} or plan.node_manager in {"pnpm", "yarn"}:
+        if plan.uses_uv or plan.stack in {"go", "rust", "dotnet", "java", "php"} or plan.node_manager in {"pnpm", "yarn", "bun"}:
             self._exec(plan, ["/bin/sh", "-eu", "-c", CLEAR_BUILD_CACHE, "build-cache", BUILD_CACHE_DIR])
         if plan.setup:
             update("configuring", "Running the project's setup commands.")
@@ -1157,6 +1175,16 @@ class DockerRunner:
         if path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= MAX_FRONTEND_ARCHIVE_BYTES:
             return path
         return None
+
+    def _embed_frontend(self, plan: BuildPlan, workspace: Path) -> None:
+        artifact = self._frontend_artifact(workspace)
+        if artifact is None:
+            raise BuildError("The prepared frontend files are unavailable.")
+        directory = f"/work/{plan.frontend.target_directory}"
+        self.docker("exec", self.name, "mkdir", "-p", "--", directory)
+        with artifact.open("rb") as stream:
+            self.docker("exec", "-i", self.name, "tar", "-xf", "-", "-C", directory, "--strip-components=1",
+                        "--no-same-owner", timeout=90, stdin=stream)
 
     def _start_frontend(self, plan: FrontendPlan, workspace: Path, backend_port: int) -> None:
         artifact = self._frontend_artifact(workspace)
@@ -1203,7 +1231,7 @@ class DockerRunner:
 
     def restore(self, plan: BuildPlan, workspace: Path, cache: dict) -> AppEndpoint | None:
         self.frontend_archive = cache.get("frontend", "") if plan.frontend else ""
-        if plan.frontend and self._frontend_artifact(workspace) is None:
+        if plan.frontend and plan.frontend.api_prefix and self._frontend_artifact(workspace) is None:
             return None
         name, image, relay_image = (cache.get(field, "") for field in ("archive", "image", "relay_image"))
         if not (isinstance(name, str) and PREPARED_NAME.fullmatch(name)
@@ -1226,7 +1254,7 @@ class DockerRunner:
 
     def restart(self, plan: BuildPlan, workspace: Path) -> AppEndpoint | None:
         """Start the app in a surviving workload and retain its writable files."""
-        if ((plan.frontend and self._frontend_artifact(workspace) is None)
+        if ((plan.frontend and plan.frontend.api_prefix and self._frontend_artifact(workspace) is None)
                 or not self._workload_running() or not self._setup_data_available(plan)):
             return None
         prepared = self.docker("exec", self.name, "sh", "-c", "if test -f /tmp/autoyou-prepared; then echo ready; fi")
@@ -1287,13 +1315,15 @@ class DockerRunner:
         relay_port = self._bridge_loopback(project_port, address, relay_image) if address else project_port
         target = self.name
         frontend_health = ()
-        if plan.frontend:
+        if plan.frontend and plan.frontend.api_prefix:
             self._start_frontend(plan.frontend, workspace, relay_port)
             target, relay_port = self.frontend_name, RELAY_PORT
             paths = (plan.health_path,)
             if plan.health_path == "/":
                 paths += ("/health", "/healthz", "/readyz", plan.openapi_path or "/openapi.json")
             frontend_health = tuple(dict.fromkeys(plan.frontend.preview_path(path) for path in paths))
+        elif plan.frontend:
+            frontend_health = (plan.health_path,)
         host = self.relay if self.preview_network else LOOPBACK
         certificate_path = workspace / "relay.pem"
         certificate, private_key, fingerprint = _relay_certificate(certificate_path, host)
@@ -1333,7 +1363,7 @@ class DockerRunner:
             if self._exec(plan, ["sh", "-c", "test ! -f /tmp/autoyou-serve.exit || cat /tmp/autoyou-serve.exit"], timeout=5):
                 raise self._serve_failure(plan, project_port, START_COMMAND_EXITED)
             time.sleep(0.7)
-        hint = f"The frontend and a healthy route under {plan.frontend.api_prefix} must both respond." if plan.frontend else ""
+        hint = f"The frontend and the API health check at {frontend_health[0]} must both respond." if frontend_health else ""
         raise self._serve_failure(plan, project_port, hint)
 
     def invoke(self, plan: BuildPlan, arguments: list[str]) -> str:

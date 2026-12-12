@@ -17,7 +17,7 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from .dockerfile_plan import FRONTEND_API_PREFIX, RECIPE_ENVIRONMENT, dockerfile_plan
 from .php_runtime import PHP_RUN, PHP_VERSION, PHP_VERSIONS
-from .services import COMPOSE_FILES, SERVICES_FORMAT, CompanionService, discover_services, parse_services, render_blueprint
+from .services import COMPOSE_FILES, SERVICES_FORMAT, CompanionService, compose_manifest, discover_services, parse_services, render_blueprint
 from .source import BuildError, is_runtime_entry, read_yaml_mapping, relative_parts
 from .static_site import verify_static_site
 
@@ -49,11 +49,11 @@ NATIVE_IMAGE_PATTERNS = {stack: f"{stack}:{{}}-bookworm" for stack in ("python",
 DEFAULT_IMAGE_VERSIONS = {"python": "3.12", "node": "22", "go": "1.27", "rust": RUST_TOOLCHAINS["1.100"],
                           "dotnet": "10.0", "java": "21", "php": PHP_VERSIONS[0]}
 IMAGES = {stack: IMAGE_PATTERNS[stack].format(version) for stack, version in DEFAULT_IMAGE_VERSIONS.items()}
-VERSIONS = {"python": {"3.11", "3.12", "3.13"}, "node": {"22", "24", "26"},
+VERSIONS = {"python": {"3.11", "3.12", "3.13", "3.14"}, "node": {"22", "24", "26"},
             "go": {"1.26", "1.27"}, "rust": set(RUST_TOOLCHAINS), "dotnet": {"10.0", "11.0"},
             "java": set(JAVA_VERSIONS), "php": set(PHP_VERSIONS)}
 EXECUTABLES = {
-    "python": {"python", "python3", "pip", "pip3", "uv"}, "node": {"node", "npm", "npx", "pnpm", "yarn"},
+    "python": {"python", "python3", "pip", "pip3", "uv"}, "node": {"node", "npm", "npx", "pnpm", "yarn", "bun"},
     "go": {"go", NATIVE_APP}, "rust": {"cargo", NATIVE_APP},
     "dotnet": {"dotnet"}, "java": {"mvn", "java"}, "php": {"php", "composer", "apache2", "npm"},
 }
@@ -65,7 +65,7 @@ DEFAULT_DATA_DIRS = ("data", "uploads", "instance")
 DATA_DIR_NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
 MAX_DATA_DIRS = 8
 MAX_SETUP_COMMANDS = 4
-FRAMEWORK_STACKS = {"django": "python", "django-render": "python", "laravel": "php"}
+FRAMEWORK_STACKS = {"django": "python", "django-render": "python", "laravel": "php", "fastapi-project": "python"}
 FRAMEWORKS = ("", *FRAMEWORK_STACKS)
 COMMAND_FIELDS = ("install", "build", "run")
 COMMAND_OBJECT = {
@@ -118,10 +118,11 @@ PLAN_FORMAT["properties"]["frontend"] = {
     "properties": {
         **{name: PLAN_FORMAT["properties"][name] for name in FRONTEND_BUILD_FIELDS},
         "api_prefix": {"type": "string", "pattern": f"^{FRONTEND_API_PREFIX}$"},
+        "target_directory": {"type": "string"},
         "strip_prefix": {"type": "boolean"},
         "spa": {"type": "boolean"},
     },
-    "required": ["directory", "build", "api_prefix"],
+    "required": ["directory", "build"],
     "additionalProperties": False,
 }
 REPAIR_FORMAT = {**PLAN_FORMAT, "required": []}
@@ -169,15 +170,17 @@ README_MAVEN_PROJECT = re.compile(
     r"""\bmvnw?(?:\.cmd)?[ \t]+[^\r\n`;&|]*?(?<!\S)(?:-pl|--projects)[= \t]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s`;&|]+))"""
 )
 PACKAGE_MANAGER = re.compile(
-    r"(npm|pnpm|yarn)@([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[A-Za-z0-9.-]{1,40})?)"
+    r"(npm|pnpm|yarn|bun)@([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[A-Za-z0-9.-]{1,40})?)"
     r"(?:\+(sha1\.[a-f0-9]{40}|sha224\.[a-f0-9]{56}|sha256\.[a-f0-9]{64}|"
     r"sha384\.[a-f0-9]{96}|sha512\.[a-f0-9]{128}))?"
 )
 WORKSPACE_PATTERN = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*|\*)(?:/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*|\*)){0,3}")
 PNPM_LOCK_VERSIONS = {"5.4": "7.33.7", "6.0": "8.15.9", "9.0": "10.33.0"}
 DEFAULT_PNPM_VERSION = "10.33.0"
+DEFAULT_BUN_VERSION = "1.4.5"
 NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
-NODE_LOCKS = (*NPM_LOCKS, "pnpm-lock.yaml", "yarn.lock")
+BUN_LOCKS = ("bun.lock", "bun.lockb")
+NODE_LOCKS = (*NPM_LOCKS, "pnpm-lock.yaml", "yarn.lock", *BUN_LOCKS)
 RENDER_DJANGO_COMMAND = re.compile(
     r"(?:python(?:3)?[ \t]+-m[ \t]+)?gunicorn[ \t]+([A-Za-z_][A-Za-z0-9_.]*\.asgi):application"
     r"[ \t]+(?:-k|--worker-class)[ \t]+uvicorn\.workers\.UvicornWorker"
@@ -211,9 +214,10 @@ def _argv(value: Any, stack: str, field: str) -> list[str]:
 
 @dataclass
 class FrontendPlan:
-    api_prefix: str
     directory: str
     build: list[str]
+    api_prefix: str = ""
+    target_directory: str = ""
     workdir: str = "."
     install: list[str] | None = None
     runtime_version: str = ""
@@ -228,18 +232,22 @@ class FrontendPlan:
     def parse(cls, payload: Any, source: Path | None) -> FrontendPlan:
         fields = PLAN_FORMAT["properties"]["frontend"]["properties"]
         if not isinstance(payload, dict) or set(payload) - fields.keys():
-            raise BuildError("Use a Node frontend build and one local API route.")
-        prefix = payload.get("api_prefix")
+            raise BuildError("Use a supported frontend build plan.")
+        prefix = payload.get("api_prefix", "")
+        target = payload.get("target_directory", "")
         strip = payload.get("strip_prefix", False)
         spa = payload.get("spa", False)
-        if (not isinstance(prefix, str) or not re.fullmatch(FRONTEND_API_PREFIX, prefix)
-                or type(strip) is not bool or type(spa) is not bool):
-            raise BuildError("The frontend needs a local API path such as /api/.")
+        if (not isinstance(prefix, str) or not isinstance(target, str) or type(strip) is not bool or type(spa) is not bool
+                or bool(target) == bool(prefix) or (target and (target == "." or strip or spa))
+                or (prefix and not re.fullmatch(FRONTEND_API_PREFIX, prefix))):
+            raise BuildError("Use a frontend output folder in the backend or one local API mount such as /api/.")
+        if target:
+            relative_parts(target)
         build = BuildPlan.parse({"stack": "node", "mode": "static",
                                  **{key: payload[key] for key in FRONTEND_BUILD_FIELDS if key in payload}}, source)
         if not build.build or build.directory == ".":
             raise BuildError("The frontend must build into a dedicated output folder.")
-        return cls(api_prefix=prefix, strip_prefix=strip, spa=spa,
+        return cls(api_prefix=prefix, target_directory=target, strip_prefix=strip, spa=spa,
                    **{key: getattr(build, key) for key in FRONTEND_BUILD_FIELDS})
 
     def node_plan(self) -> BuildPlan:
@@ -327,10 +335,10 @@ class BuildPlan:
         if not isinstance(plan.package_manager, str) or (plan.package_manager and (
             plan.stack != "node" or not PACKAGE_MANAGER.fullmatch(plan.package_manager)
         )):
-            raise BuildError("Pin the Node package manager to an exact npm, pnpm, or Yarn version.")
+            raise BuildError("Pin the JavaScript package manager to an exact npm, pnpm, Yarn, or Bun version.")
         for command in (plan.install, plan.build, plan.run, *(plan.setup or [])):
-            if command and command[0] in {"pnpm", "yarn"} and command[0] != plan.node_manager:
-                raise BuildError("Pin the package_manager version for pnpm or Yarn commands.")
+            if command and command[0] in {"pnpm", "yarn", "bun"} and command[0] != plan.node_manager:
+                raise BuildError("Pin the package_manager version for pnpm, Yarn, or Bun commands.")
         if plan.framework not in FRAMEWORKS or (
             plan.framework and (plan.stack != FRAMEWORK_STACKS[plan.framework] or plan.mode != "web")
         ):
@@ -347,6 +355,10 @@ class BuildPlan:
             if plan.mode != "web":
                 raise BuildError("A separate frontend needs an HTTP backend.")
             plan.frontend = FrontendPlan.parse(plan.frontend, source)
+        if plan.framework == "fastapi-project" and (
+                not plan.frontend or not plan.frontend.target_directory
+                or not any(service.kind == "postgres" for service in plan.services or ())):
+            raise BuildError("The FastAPI full-stack project needs its embedded frontend and a PostgreSQL service.")
         if plan.stack in {"go", "rust"} and (plan.mode == "static" or plan.run[0] != NATIVE_APP):
             raise BuildError(f"Go and Rust web or CLI plans must run the compiled app at {NATIVE_APP}.")
         if plan.stack == "dotnet" and plan.mode == "static":
@@ -479,7 +491,7 @@ def _python_runtime(source: Path, metadata: dict) -> str:
         versions = SpecifierSet(requires)
     except InvalidSpecifier:
         return ""
-    return next((version for version in ("3.12", "3.13", "3.11")
+    return next((version for version in ("3.12", "3.13", "3.14", "3.11")
                  if not (versions & SpecifierSet(f"=={version}.*")).is_unsatisfiable()), "")
 
 
@@ -716,8 +728,11 @@ def _node_package_manager(source: Path, package: dict) -> str | None:
     pnpm_project = pnpm_lock.is_file() or (source / "pnpm-workspace.yaml").is_file()
     yarn_lock = source / "yarn.lock"
     yarn_project = yarn_lock.is_file() or (source / ".yarnrc.yml").is_file()
-    if sum((npm_lock, pnpm_project, yarn_project)) > 1:
+    bun_project = any((source / name).is_file() for name in BUN_LOCKS)
+    if sum((npm_lock, pnpm_project, yarn_project, bun_project)) > 1:
         return None
+    if bun_project:
+        return f"bun@{DEFAULT_BUN_VERSION}"
     if pnpm_project:
         lock_header = read_text(pnpm_lock, 4096) if pnpm_lock.is_file() else ""
         match = re.search(r"""(?m)^lockfileVersion:[ \t]*['"]?([0-9.]+)""", lock_header)
@@ -730,6 +745,8 @@ def _node_package_manager(source: Path, package: dict) -> str | None:
 
 
 def _node_install(source: Path, manager: str, version: str) -> list[str]:
+    if manager == "bun":
+        return ["bun", "install", *(["--frozen-lockfile"] if any((source / name).is_file() for name in BUN_LOCKS) else [])]
     if manager == "pnpm":
         return ["pnpm", "install", *(["--frozen-lockfile"] if (source / "pnpm-lock.yaml").is_file() else [])]
     if manager == "yarn":
@@ -1325,10 +1342,80 @@ def _php_plan(source: Path, package: Any) -> BuildPlan | None:
     return None
 
 
+def _full_stack_fastapi(source: Path) -> BuildPlan | None:
+    backend = source / "backend"
+    frontend = source / "frontend"
+    output = "backend/app/frontend"
+    if (not (backend / "Dockerfile").is_file() or not (source / "uv.lock").is_file()
+            or not any((source / name).is_file() for name in BUN_LOCKS)):
+        return None
+    root_package = _json_file(source / "package.json")
+    package = _json_file(frontend / "package.json")
+    if not isinstance(root_package, dict) or not isinstance(package, dict):
+        return None
+    manager = _node_package_manager(source, root_package)
+    package_name = package.get("name")
+    scripts = package.get("scripts")
+    if not (manager and manager.startswith("bun@") and isinstance(scripts, dict)
+            and isinstance(package_name, str) and re.fullmatch(r"(?:@[a-z0-9_-]+/)?[a-z0-9][a-z0-9_.-]{0,99}", package_name)
+            and isinstance(scripts.get("build"), str) and "vite build" in scripts["build"]):
+        return None
+    metadata = _python_metadata(backend)
+    tool = metadata.get("tool")
+    fastapi = tool.get("fastapi") if isinstance(tool, dict) else None
+    if (not isinstance(fastapi, dict) or fastapi.get("entrypoint") != "app.main:app"
+            or backend not in _uv_workspace_directories(source, _python_metadata(source))):
+        return None
+    vite = read_text(frontend / "vite.config.ts")
+    if (not re.search(r"""app\.frontend\(["']/["'],\s*directory=FRONTEND_DIR\)""", read_text(backend / "app/main.py"))
+            or not re.search(r"export\s+default\s+defineConfig\(\s*\{", vite)
+            or not re.search(r"""outDir:\s*["']\.\./backend/app/frontend["']""", vite)
+            or not re.search(r"createRouter\(\{\s*routeTree\s*,?\s*\}\)", read_text(frontend / "src/main.tsx"))):
+        return None
+    setup_script = read_text(backend / "scripts/prestart.sh")
+    settings = read_text(backend / "app/core/config.py")
+    if (not {"alembic upgrade head", "python app/initial_data.py"} <= {line.strip() for line in setup_script.splitlines()}
+            or not {"SECRET_KEY", "PROJECT_NAME", "FIRST_SUPERUSER", "FIRST_SUPERUSER_PASSWORD", "DATABASE_URL"}
+            <= set(re.findall(r"(?m)^    ([A-Z_]+):", settings))):
+        return None
+    entries = compose_manifest(source).get("services")
+    service = entries.get("backend") if isinstance(entries, dict) else None
+    if not isinstance(service, dict) or service.get("build") != {"context": ".", "dockerfile": "backend/Dockerfile"}:
+        return None
+    dependencies = service.get("depends_on")
+    if not isinstance(dependencies, (list, dict)) or len(dependencies) != 1:
+        return None
+    database = [item for item in discover_services(source) if item.kind == "postgres" and item.name in dependencies]
+    if len(database) != 1:
+        return None
+    health = service.get("healthcheck")
+    check = health.get("test") if isinstance(health, dict) else None
+    target = check[-1] if isinstance(check, list) and check[:3] == ["CMD", "curl", "-f"] and len(check) == 4 else None
+    route = re.fullmatch(r"http://localhost:(\d{4,5})(/[^?# ]*)", target) if isinstance(target, str) else None
+    install = _uv_package_install(metadata)
+    version = _python_runtime(backend, metadata)
+    if not (route and _is_openapi_path(route[2]) and install and version):
+        return None
+    return BuildPlan.parse({
+        "stack": "python", "mode": "web", "workdir": "backend", "install_workdir": ".",
+        "install": install, "runtime_version": version, "framework": "fastapi-project",
+        "run": ["python", "-m", "uvicorn", "app.main:app", "--host=0.0.0.0", f"--port={route[1]}"],
+        "setup": [["python", "-m", "alembic", "upgrade", "head"], ["python", "-m", "app.initial_data"]],
+        "services": [asdict(database[0])], "port": int(route[1]), "health_path": route[2],
+        "frontend": {
+            "directory": output, "target_directory": output, "package_manager": manager,
+            "install": [*_node_install(source, "bun", manager.partition("@")[2]), "--filter", package_name],
+            "build": ["bun", "run", "--filter", package_name, "build"],
+        },
+    }, source)
+
+
 def _detect_plan(source: Path) -> BuildPlan | None:
     explicit = source / "autoyou.app.json"
     if explicit.is_file():
         return BuildPlan.parse(_json_file(explicit), source)
+    if (full_stack := _full_stack_fastapi(source)) is not None:
+        return full_stack
 
     deployment = None
     if recipe := dockerfile_plan(source, VERSIONS):
@@ -1463,7 +1550,7 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
         "Set auto_port for a web server that selects its own port. "
         "Omit openapi_path unless a web app documents a custom schema path beginning with /. "
         "CLI runs a fixed command that can accept arguments. Use numeric port 8000 by default. "
-        "Optional runtime_version values are Python 3.11/3.12/3.13, Node 22/24/26, Go 1.26/1.27, Rust 1.99/1.100, "
+        "Optional runtime_version values are Python 3.11/3.12/3.13/3.14, Node 22/24/26, Go 1.26/1.27, Rust 1.99/1.100, "
         "and .NET 10.0/11.0 or the SDK pin from global.json. "
         "For server or CLI data, use /data when the app accepts a data path. "
         "Use data_dirs for documented writable folder names directly under workdir. The defaults are data, uploads, instance. "

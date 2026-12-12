@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import re
 import socket
 import sys
+import tarfile
 import threading
 import time
 import zipfile
@@ -23,6 +24,7 @@ from starlette.websockets import WebSocketDisconnect
 from yarl import URL
 
 from autoyou_agents.app_builder_agent import broker, browser_assets, builds, public_https, runner as runtime, source
+from autoyou_agents.app_builder_agent.fastapi_project import credentials as fastapi_credentials
 from autoyou_agents.app_builder_agent.php_runtime import PHP_RUN
 from autoyou_agents.app_builder_agent.plan import (
     BUILD_CACHE_DIR, DOTNET_PUBLISH_DIR, MAVEN_APP, NATIVE_APP, BuildPlan, InvalidModelPlan, detect_plan, suggested_plan,
@@ -215,6 +217,49 @@ def test_compose_frontend_cannot_proxy_an_undeclared_service(tmp_path):
     config = tmp_path / "frontend/nginx.conf"
     config.write_text(config.read_text().replace("http://api:8000/", "http://other:8000/"))
     assert detect_plan(tmp_path) is None
+
+
+def test_fastapi_full_stack_plan_builds_the_selected_workspace_and_runs_setup(tmp_path):
+    files = {
+        "package.json": '{"workspaces":["frontend","packages/*"]}',
+        "pyproject.toml": '[tool.uv.workspace]\nmembers = ["backend"]',
+        "uv.lock": "version = 1",
+        "bun.lock": "{}",
+        "backend/pyproject.toml": ('[project]\nname = "fixture-api"\nrequires-python = ">=3.14"\n'
+                                   '[tool.fastapi]\nentrypoint = "app.main:app"\n'),
+        "backend/Dockerfile": "FROM oven/bun:1 AS frontend-build\nFROM python:3.14\n",
+        "backend/app/main.py": 'app.frontend("/", directory=FRONTEND_DIR)',
+        "backend/app/core/config.py": ("class Settings:\n    SECRET_KEY: str\n    PROJECT_NAME: str\n"
+                                       "    FIRST_SUPERUSER: str\n    FIRST_SUPERUSER_PASSWORD: str\n    DATABASE_URL: str"),
+        "backend/scripts/prestart.sh": "alembic upgrade head\npython app/initial_data.py\n",
+        "frontend/package.json": '{"name":"fixture-web","scripts":{"build":"vite build"}}',
+        "frontend/src/main.tsx": "const router = createRouter({ routeTree })",
+        "frontend/vite.config.ts": 'export default defineConfig({build: {outDir: "../backend/app/frontend"}})',
+        "compose.yaml": """services:
+  db:
+    image: postgres:18
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    depends_on:
+      - db
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health/"]
+""",
+    }
+    for name, contents in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert (plan.framework, plan.runtime_version, plan.health_path) == ("fastapi-project", "3.14", "/api/health/")
+    assert plan.install == ["uv", "sync", "--locked", "--no-dev", "--package", "fixture-api"]
+    assert plan.setup == [["python", "-m", "alembic", "upgrade", "head"], ["python", "-m", "app.initial_data"]]
+    assert [(item.kind, item.version) for item in plan.services] == [("postgres", "18")]
+    assert plan.frontend.install == ["bun", "install", "--frozen-lockfile", "--filter", "fixture-web"]
+    assert plan.frontend.target_directory == "backend/app/frontend"
+    assert BuildPlan.parse(plan.to_dict(), tmp_path) == plan
 
 
 @pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
@@ -453,6 +498,37 @@ def test_archive_rejects_unsafe_names(tmp_path, archive_name):
     with pytest.raises(source.BuildError):
         source.extract_archive(path, tmp_path / "source")
     assert not (tmp_path / "escape.html").exists()
+
+
+@pytest.mark.parametrize("archive_type", ["zip", "tar"])
+@pytest.mark.parametrize("target", ["../../.venv/cache/skill", "../../../.venv/cache/skill"])
+def test_archive_ignores_generated_skill_links_inside_the_workspace(tmp_path, archive_type, target):
+    path = tmp_path / f"project.{archive_type}"
+    name = "project/.agents/skills/fixture"
+    if archive_type == "zip":
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("project/README.md", "fixture")
+            link = zipfile.ZipInfo(name)
+            link.create_system = 3
+            link.external_attr = 0o120777 << 16
+            archive.writestr(link, target)
+    else:
+        with tarfile.open(path, "w") as archive:
+            file = tarfile.TarInfo("project/README.md")
+            file.size = 7
+            archive.addfile(file, io.BytesIO(b"fixture"))
+            link = tarfile.TarInfo(name)
+            link.type = tarfile.SYMTYPE
+            link.linkname = target
+            archive.addfile(link)
+    folder = tmp_path / "source"
+    if target.startswith("../../../"):
+        with pytest.raises(source.BuildError, match="link"):
+            source.extract_archive(path, folder)
+    else:
+        source.extract_archive(path, folder)
+        assert (folder / "project/README.md").read_text(encoding="ascii") == "fixture"
+        assert not (folder / name).exists()
 
 
 def test_browser_folder_rejects_case_collisions(tmp_path):
@@ -2182,10 +2258,52 @@ def test_htmx_preview_relays_fragments_events_and_app_scoped_navigation(tmp_path
         })]
         assert client.put(route + "save", headers={**request_headers, "hx-current-url": "http://host.invalid/admin"}).status_code == 200
         assert "hx-current-url" not in sent[-1][2]
+        assert website.APP_AUTHORIZATION_HEADER in permitted
+        scoped = {**request_headers, website.APP_AUTHORIZATION_HEADER: "Bearer app-fixture"}
+        assert client.put(route + "save", headers=scoped).status_code == 200
+        assert sent[-1][2]["authorization"] == "Bearer app-fixture"
+        assert website.APP_AUTHORIZATION_HEADER not in sent[-1][2]
         assert client.put(route + "save", headers={**request_headers, **SHARED_REMOTE}).status_code == 404
         page = client.get(route)
         assert f'<base href="{prefix}">' in page.text
         assert "hx-trigger" not in page.headers
+
+
+def test_browser_storage_is_bounded_and_scoped_to_one_launch(tmp_path):
+    manager = builds.AppBuilds(tmp_path / "builds")
+    job_id = manager.create("upload", "Fixture", 64)["id"]
+    ready = manager.update(job_id, phase="ready", port=12345, fingerprint="00" * 32)
+    first, second = manager.grant(ready), manager.grant(ready)
+    route = f"/runtime/{job_id}/{first}/{website.PREVIEW_STORAGE_ROUTE}"
+    value = {"localStorage": {"app": "fixture"}, "sessionStorage": {"mode": "test"}}
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        assert client.post(route, json=value).status_code == 204
+        assert client.post(route, headers=SHARED_REMOTE, json=value).status_code == 404
+        assert client.post(route, json={"localStorage": {"app": 5}}).status_code == 400
+        assert client.post(route, json={"localStorage": {"app": "z" * website.PREVIEW_STORAGE_LIMIT}}).status_code == 413
+        assert manager.preview_session(first).storage == value
+        assert manager.preview_session(second).storage == {}
+        manager.update(job_id, phase="queued")
+        assert client.post(route, json=value).status_code == 404
+
+
+def test_initial_login_is_available_to_the_owner_of_a_ready_fastapi_app(tmp_path, monkeypatch):
+    manager = builds.AppBuilds(tmp_path / "builds")
+    job_id = manager.create("upload", "Fixture", 64)["id"]
+    generated = fastapi_credentials(manager.path(job_id), create=True)
+    path = "/api/builds/" + job_id
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        assert client.post(path + "/initial-login").status_code == 404
+        manager.update(job_id, phase="ready", plan={"framework": "fastapi-project", "mode": "web"},
+                       agent={"launch_path": website.BASE + f"apps/{job_id}/", "agent_name": "fixture_app"})
+        assert client.post(path + "/initial-login", headers=SHARED_REMOTE).status_code == 403
+        response = client.post(path + "/initial-login")
+        assert response.status_code == 200
+        assert response.json() == {"email": "owner@example.com", "password": generated["password"]}
+        assert response.headers["cache-control"] == "no-store"
+        assert generated["password"] not in client.get(path).text
+        assert generated["signing_key"] not in response.text
 
 
 def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkeypatch):

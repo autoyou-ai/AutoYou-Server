@@ -20,6 +20,7 @@ from autoyou_agents.app_builder_agent.browser_assets import (
     ASSET_DIRECTORY, ASSET_ROUTE, ASSET_TYPES, parse_asset, rewrite_app_links, rewrite_browser_assets,
 )
 from autoyou_agents.app_builder_agent.builds import AppBuilds
+from autoyou_agents.app_builder_agent.fastapi_project import INITIAL_EMAIL, credentials
 from autoyou_agents.app_builder_agent.source import BuildError, REMOTE_UPLOAD_CHUNK_BYTES, UPLOAD_CHUNK_BYTES
 from autoyou_agents.app_builder_agent.static_site import MAX_PREVIEW_BYTES, served_file
 from autoyou_agents.shared_tools.scheduler_mission_control import _describe_chat_auth_state, create_agent_chat_app
@@ -46,6 +47,10 @@ PREVIEW_HEADERS = {
 }
 MAX_APP_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_SOCKET_MESSAGE_BYTES = 2 * 1024 * 1024
+PREVIEW_STORAGE_LIMIT = 32 * 1024
+PREVIEW_STORAGE_ROUTE = "__autoyou_storage"
+APP_AUTHORIZATION_HEADER = "x-autoyou-app-authorization"
+APP_BEARER = re.compile(r"Bearer [A-Za-z0-9._~+/-]{1,4096}={0,2}", re.I)
 SAFE_REQUEST_HEADERS = {
     "accept", "accept-language", "content-type", "if-none-match", "if-modified-since", "last-event-id", "range",
     "x-requested-with", "x-csrf-token", "x-csrftoken", "hx-boosted", "hx-current-url", "hx-history-restore-request",
@@ -133,13 +138,21 @@ def _htmx_response_header(name: str, value: str, prefix: str, original_path: str
         return None
 
 
-def _preview_html(source: str, prefix: str, path: str, upstream_authority: str = "") -> str:
+def _preview_html(source: str, prefix: str, path: str, upstream_authority: str = "",
+                  *, storage: dict | None = None, root_document_base: bool = False) -> str:
     # Keep absolute links and common JavaScript requests inside this app. A
     # real browser sandbox supplies the origin boundary, independent of rewriting.
     source = rewrite_app_links(source, prefix, upstream_authority)
     shim = """<script>(function(){
 const base=PREFIX;
 const upstream=UPSTREAM_AUTHORITY;
+const authorizationHeader=AUTHORIZATION_HEADER;
+const storageValues=JSON.parse(STORAGE_DATA);
+Object.defineProperty(window, "__autoyouPreviewPath", {value: base});
+// Optional client-library cookie checks must not read the AutoYou origin.
+try { void document.cookie; } catch (error) {
+  if(error.name==="SecurityError") Object.defineProperty(document,"cookie",{get:()=>""});
+}
 const inside=(url)=>{
   if(typeof url!=='string') return url;
   if(url.startsWith('/') && !url.startsWith('//')) return url.startsWith(base)?url:base.slice(0,-1)+url;
@@ -155,9 +168,67 @@ const inside=(url)=>{
   return url;
 };
 const fetchOriginal=window.fetch;
-window.fetch=(url,options)=>fetchOriginal.call(window,inside(url),options);
+const inPreview=(value)=>{
+  try {
+    const target=new URL(value,document.baseURI);
+    return target.origin===new URL(location.href).origin && target.pathname.startsWith(base);
+  } catch (_) { return false; }
+};
+window.fetch=(input,options)=>{
+  const request=input instanceof Request;
+  const url=inside(request?input.url:input instanceof URL?input.href:input);
+  const actual=request?(url===input.url?input:new Request(new URL(url,document.baseURI),input)):url;
+  if(!inPreview(url)) return fetchOriginal.call(window,actual,options);
+  const headers=new Headers(options?.headers ?? (request?input.headers:undefined));
+  if(!headers.has("authorization")) return fetchOriginal.call(window,actual,options);
+  headers.set(authorizationHeader,headers.get("authorization"));
+  headers.delete("authorization");
+  return fetchOriginal.call(window,actual,{...options,headers});
+};
+const appRequests=new WeakSet();
 const open=XMLHttpRequest.prototype.open;
-XMLHttpRequest.prototype.open=function(method,url,...args){return open.call(this,method,inside(url),...args);};
+XMLHttpRequest.prototype.open=function(method,url,...args){
+  const target=inside(String(url));
+  const result=open.call(this,method,target,...args);
+  if(inPreview(target)) appRequests.add(this);
+  else appRequests.delete(this);
+  return result;
+};
+const setHeader=XMLHttpRequest.prototype.setRequestHeader;
+XMLHttpRequest.prototype.setRequestHeader=function(name,value){
+  const header=appRequests.has(this) && String(name).toLowerCase()==="authorization"?authorizationHeader:name;
+  return setHeader.call(this,header,value);
+};
+let storageWrite=Promise.resolve();
+for(const name of ["localStorage","sessionStorage"]){
+  try { if(window[name]) continue; } catch (_) {}
+  const values=new Map(Object.entries(storageValues[name] || {}));
+  const save=(entries)=>{
+    const next={...storageValues,[name]:Object.fromEntries(entries)};
+    const body=JSON.stringify(next);
+    if(new TextEncoder().encode(body).length>STORAGE_LIMIT) throw new DOMException("Preview storage is full.","QuotaExceededError");
+    storageValues[name]=next[name];
+    values.clear();
+    for(const [key,value] of entries) values.set(key,value);
+    storageWrite=storageWrite.then(()=>fetchOriginal.call(window,base+STORAGE_ROUTE,{
+      method:"POST",headers:{"Content-Type":"application/json"},body,credentials:"omit",keepalive:true
+    })).catch(()=>{});
+  };
+  const methods={
+    get length(){return values.size;},
+    key(index){return Array.from(values.keys())[Number(index) >>> 0] ?? null;},
+    getItem(key){return values.get(String(key)) ?? null;},
+    setItem(key,value){const next=new Map(values); next.set(String(key),String(value)); save(next);},
+    removeItem(key){const next=new Map(values); if(next.delete(String(key))) save(next);},
+    clear(){if(values.size) save(new Map());}
+  };
+  const storage=new Proxy(methods,{
+    get(object,key){return Reflect.has(object,key)?Reflect.get(object,key):values.get(key);},
+    set(object,key,value){if(typeof key!=="string" || Reflect.has(object,key)) return false; methods.setItem(key,value); return true;},
+    deleteProperty(object,key){if(typeof key!=="string" || Reflect.has(object,key)) return false; methods.removeItem(key); return true;}
+  });
+  Object.defineProperty(window,name,{value:storage,configurable:true});
+}
 for(const key of ['pushState','replaceState']){
   const original=history[key];
   history[key]=function(state,title,url){return original.call(this,state,title,inside(url));};
@@ -179,19 +250,24 @@ for(const key of ['WebSocket','EventSource']){
   }});
 }
 })();</script>""".replace("PREFIX", json.dumps(prefix)).replace("UPSTREAM_AUTHORITY", json.dumps(upstream_authority))
-    directory = path.rpartition("/")[0] + "/"
+    shim = (shim.replace("AUTHORIZATION_HEADER", json.dumps(APP_AUTHORIZATION_HEADER))
+            .replace("STORAGE_LIMIT", str(PREVIEW_STORAGE_LIMIT))
+            .replace("STORAGE_ROUTE", json.dumps(PREVIEW_STORAGE_ROUTE))
+            .replace("STORAGE_DATA", json.dumps(json.dumps(storage or {})).replace("<", r"\u003c")))
+    directory = "/" if root_document_base else path.rpartition("/")[0] + "/"
     shim = f'<base href="{html.escape(prefix.rstrip("/") + directory, quote=True)}">' + shim
     head = re.search(r"<head(?:\s[^>]*)?>", source[:16384], re.I)
     return source[:head.end()] + shim + source[head.end():] if head else shim + source
 
 
 def _rewrite_document(content: bytes, media_type: str, prefix: str, path: str, assets: Path,
-                      *, htmx_request: bool, upstream_authority: str = "") -> bytes:
+                      *, htmx_request: bool, upstream_authority: str = "",
+                      storage: dict | None = None, root_document_base: bool = False) -> bytes:
     text = content.decode("utf-8", errors="replace")
     if media_type == "text/html":
         # Fragments are inserted into a document that already has the preview bridge.
         text = (rewrite_app_links(text, prefix, upstream_authority) if htmx_request else
-                _preview_html(text, prefix, path, upstream_authority))
+                _preview_html(text, prefix, path, upstream_authority, storage=storage, root_document_base=root_document_base))
         with suppress(OSError, ValueError):
             text = rewrite_browser_assets(text, prefix, assets)
     else:
@@ -205,7 +281,7 @@ def _read_document(path: Path) -> bytes:
 
 
 async def _static_preview(request: Request, directory: Path, path: str, prefix: str, assets: Path,
-                          headers: dict[str, str]) -> Response:
+                          headers: dict[str, str], storage: dict) -> Response:
     if request.method not in {"GET", "HEAD"}:
         return Response(status_code=405, headers={**headers, "Allow": "GET, HEAD, OPTIONS"})
     try:
@@ -233,7 +309,7 @@ async def _static_preview(request: Request, directory: Path, path: str, prefix: 
         raise HTTPException(502, "The app response exceeds the preview size limit.")
     document_path = _target_path(file.relative_to(directory).as_posix())
     content = _rewrite_document(raw, media_type, prefix, document_path, assets,
-                                htmx_request=request.headers.get("hx-request") == "true")
+                                htmx_request=request.headers.get("hx-request") == "true", storage=storage)
     return Response(content if request.method == "GET" else b"", media_type=media_type,
                     headers={**headers, "Content-Length": str(len(content))})
 
@@ -302,7 +378,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
     @outer.websocket("/runtime/{job_id}/{token}/{path:path}")
     async def runtime_socket(websocket: WebSocket, job_id: str, token: str, path: str):
         try:
-            if not request_can_build_apps(websocket) or path.startswith(f"{ASSET_ROUTE}/"):
+            if not request_can_build_apps(websocket) or path.startswith(f"{ASSET_ROUTE}/") or path == PREVIEW_STORAGE_ROUTE:
                 raise KeyError(job_id)
             preview = builds.preview_target(job_id, token)
             if isinstance(preview, Path):
@@ -338,12 +414,29 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
             preview = builds.preview_target(job_id, token)
         except KeyError as exc:
             raise HTTPException(404, "This preview expired. Open the app from App Builder again.") from exc
+        session_state = builds.preview_session(token)
         prefix = f"{BASE}runtime/{job_id}/{token}/"
         headers = {
             **PREVIEW_HEADERS, "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers": ", ".join(sorted(SAFE_REQUEST_HEADERS)),
+            "Access-Control-Allow-Headers": ", ".join(sorted(SAFE_REQUEST_HEADERS | {APP_AUTHORIZATION_HEADER})),
             "Access-Control-Expose-Headers": ", ".join(sorted(HTMX_RESPONSE_HEADERS)),
         }
+        if path == PREVIEW_STORAGE_ROUTE:
+            headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+            if request.method == "OPTIONS":
+                return Response(status_code=204, headers=headers)
+            if request.method != "POST":
+                return Response(status_code=405, headers={**headers, "Allow": "POST, OPTIONS"})
+            try:
+                data = json.loads(await _body(request, PREVIEW_STORAGE_LIMIT))
+            except (ValueError, RecursionError) as exc:
+                raise HTTPException(400, "Invalid preview storage data.") from exc
+            if (not isinstance(data, dict) or data.keys() - {"localStorage", "sessionStorage"}
+                    or any(not isinstance(items, dict) or any(not isinstance(value, str) for value in items.values())
+                           for items in data.values())):
+                raise HTTPException(400, "Invalid preview storage data.")
+            session_state.storage = data
+            return Response(status_code=204, headers=headers)
         if isinstance(preview, Path):
             headers["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS"
         if request.method == "OPTIONS":
@@ -360,7 +453,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                     return FileResponse(file, headers=headers, media_type=asset.media_type)
             raise HTTPException(404, "This browser asset is unavailable.")
         if isinstance(preview, Path):
-            return await _static_preview(request, preview, path, prefix, asset_folder, headers)
+            return await _static_preview(request, preview, path, prefix, asset_folder, headers, session_state.storage)
         port, fingerprint, host = preview
         target_path = _target_path(path)
         target = f"https://{host}:{port}{target_path}"
@@ -368,6 +461,9 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
             target += "?" + request.url.query
         data = await _body(request, MAX_APP_REQUEST_BYTES)
         forwarded = {key: value for key, value in request.headers.items() if key in SAFE_REQUEST_HEADERS}
+        app_authorization = request.headers.get(APP_AUTHORIZATION_HEADER, "")
+        if APP_BEARER.fullmatch(app_authorization):
+            forwarded["authorization"] = app_authorization
         current_url = _app_current_url(forwarded.pop("hx-current-url", ""), prefix, target)
         if current_url:
             forwarded["hx-current-url"] = current_url
@@ -413,7 +509,8 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                 content.extend(chunk)
             if content and reply.content_type in {"text/html", "text/css"}:
                 content = _rewrite_document(bytes(content), reply.content_type, prefix, target_path, asset_folder,
-                                            htmx_request=htmx_request, upstream_authority=urlsplit(target).netloc)
+                                            htmx_request=htmx_request, upstream_authority=urlsplit(target).netloc,
+                                            storage=session_state.storage, root_document_base=session_state.root_document_base)
             if content and reply.content_type == "text/html":
                 headers = {key: value for key, value in headers.items() if key.lower() != "content-type"}
                 headers["Content-Type"] = "text/html; charset=utf-8"
@@ -486,6 +583,14 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
             _authorize(request)
             await builds.remove(job_id)
             return _api({"removed": True})
+
+        @app.post("/api/builds/{job_id}/initial-login")
+        async def initial_login(request: Request, job_id: str):
+            _authorize(request)
+            job = builds.read(job_id)
+            if job["phase"] != "ready" or (job.get("plan") or {}).get("framework") != "fastapi-project":
+                raise HTTPException(404, "This app has no initial login details.")
+            return _api({"email": INITIAL_EMAIL, "password": credentials(builds.path(job_id))["password"]})
 
         @app.post("/api/builds/{job_id}/invoke")
         async def invoke(request: Request, job_id: str):

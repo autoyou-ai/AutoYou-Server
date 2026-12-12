@@ -74,6 +74,11 @@ progress { width: 100%; height: 10px; accent-color: var(--green); }
 .actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; }
 .app-view { position: fixed; inset: 0; display: flex; flex-direction: column; overflow: auto; }
 .app-view iframe { display: block; width: 100%; min-height: 0; flex: 1 1 auto; border: 0; background: white; }
+.initial-login { padding: .6rem 1rem; background: var(--panel, #fff); }
+.initial-login summary { cursor: pointer; font-weight: 700; }
+.initial-login dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .3rem .8rem; }
+.initial-login dd { margin: 0; overflow-wrap: anywhere; }
+.initial-login dl[hidden] { display: none; }
 .cli { width: min(820px, calc(100% - 36px)); margin: 28px auto; }
 .cli input { width: min(100%, 540px); }
 .cli label.body-label { margin-top: 14px; }

@@ -18,6 +18,7 @@ def imported_app_frontend(agent: dict[str, str]) -> dict:
 def imported_app_page(job: dict, preview_path: str = "") -> str:
     title = escape(job["title"])
     base = "/agent/app_builder_agent/"
+    login = ""
     if preview_path and job.get("app_view") == "api":
         schema = escape(job.get("app_openapi_path", "/openapi.json") or "", quote=True)
         content = (
@@ -42,6 +43,15 @@ def imported_app_page(job: dict, preview_path: str = "") -> str:
         link = preview_path.rstrip("/") + job.get("app_entry", "/")
         content = (f'<iframe title="{title}" src="{escape(link, quote=True)}" '
                    'sandbox="allow-scripts allow-forms allow-downloads" referrerpolicy="no-referrer"></iframe>')
+        if (job.get("plan") or {}).get("framework") == "fastapi-project":
+            login = (
+                f'<details id="initial-app-login" class="initial-login" data-job="{escape(job["id"], quote=True)}">'
+                '<summary>Initial app login</summary><div>'
+                '<p id="initial-login-status" role="status"></p>'
+                '<dl id="initial-login-values" hidden><dt>Email</dt><dd><code id="initial-login-email"></code></dd>'
+                '<dt>Password</dt><dd><code id="initial-login-password"></code></dd></dl>'
+                f'</div></details><script src="{base}assets/app.js" defer></script>'
+            )
     else:
         content = (f'<main class="cli"><form id="run-form" data-job="{job["id"]}">'
                    '<label for="run-input">Arguments (optional)</label>'
@@ -52,4 +62,4 @@ def imported_app_page(job: dict, preview_path: str = "") -> str:
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{title}</title><link rel="stylesheet" href="{base}assets/styles.css"></head>'
             f'<body class="app-view"><header class="top"><a href="{base}">App Builder</a><h1>{title}</h1>'
-            '<a href="/websites">Website Apps</a></header>' + content + '</body></html>')
+            '<a href="/websites">Website Apps</a></header>' + login + content + '</body></html>')

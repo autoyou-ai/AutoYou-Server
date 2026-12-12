@@ -23,6 +23,24 @@ async function request(path, options = {}) {
   return data;
 }
 
+const initialLogin = byId("initial-app-login");
+if (initialLogin) {
+  initialLogin.addEventListener("toggle", async () => {
+    if (!initialLogin.open || !byId("initial-login-values").hidden) return;
+    const status = byId("initial-login-status");
+    status.textContent = "Loading login details...";
+    try {
+      const data = await request("builds/" + initialLogin.dataset.job + "/initial-login", {method: "POST"});
+      byId("initial-login-email").textContent = data.email;
+      byId("initial-login-password").textContent = data.password;
+      byId("initial-login-values").hidden = false;
+      status.textContent = "";
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  });
+}
+
 const runner = byId("run-form");
 if (runner) {
   runner.addEventListener("submit", async (event) => {
