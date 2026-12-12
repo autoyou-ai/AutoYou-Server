@@ -154,6 +154,7 @@ if (form) {
   const transferStatus = byId("transfer");
   const progress = byId("progress");
   const transferLabel = byId("transfer-label");
+  const nativeFolderPicker = window.webkit?.messageHandlers?.autoyouAppBuilderFolder;
   const requestedBuild = new URLSearchParams(location.search).get("build");
   let reopen = /^[0-9a-f]{24}$/.test(requestedBuild || "");
   let busy = false;
@@ -288,8 +289,7 @@ if (form) {
     actionButtons.forEach((control) => { control.disabled = true; });
     notice("");
     try {
-      await work();
-      notice("Project submitted. Track it in Your builds.");
+      if (await work() !== false) notice("Project submitted. Track it in Your builds.");
     } catch (error) {
       notice(error.message, true);
     } finally {
@@ -341,47 +341,88 @@ if (form) {
     }
   }
 
-  async function send(kind, title, blob) {
-    if (!blob.size || blob.size > maxBytes + (kind === "upload" ? 4 * 1024 * 1024 + 4 : 0)) {
-      throw new Error("The upload is empty or larger than 256 MB.");
-    }
-    const key = Array.from(crypto.getRandomValues(new Uint8Array(16)),
-      (byte) => byte.toString(16).padStart(2, "0")).join("");
-    const body = {kind, source: title, size: blob.size, upload_key: key};
-    progress.value = 0;
-    transferLabel.textContent = "Starting the upload...";
-    transferStatus.hidden = false;
-    const create = async (signal) => {
-      const job = await request("builds", {method: "POST", body, signal});
-      if (!/^[0-9a-f]{24}$/.test(job.id) || job.size !== blob.size || !validOffset(job.uploaded, blob)) {
-        throw new Error("The server could not confirm the upload.");
-      }
-      return job;
-    };
-    const job = idempotentUploads ? await retryUpload(create, transferLabel) : await create();
-    if (/^[0-9a-f]{64}$/.test(job.upload_receipt)) {
-      const saved = {id: job.id, receipt: job.upload_receipt, kind, blob, expires: Date.now() + uploadCacheAge};
-      pendingUpload = saved;
-      await uploadCache(() => saved);
-    }
-    await uploadFrom(job, blob, job.upload_chunk_bytes);
+  function isNativeArchive(source) {
+    return source && typeof source.handle === "string" && /^[0-9a-f]{32}$/.test(source.handle) &&
+      Number.isSafeInteger(source.size) && source.size > 0 && source.size <= maxBytes;
   }
 
-  function validOffset(offset, blob) {
-    return Number.isSafeInteger(offset) && offset >= 0 && offset <= blob.size;
+  function uploadSource(upload) {
+    return upload?.source ?? upload?.blob;
+  }
+
+  async function releaseNativeArchive(source) {
+    if (nativeFolderPicker && isNativeArchive(source)) {
+      try { await nativeFolderPicker.postMessage({op: "release", handle: source.handle}); } catch (_) {}
+    }
+  }
+
+  async function readUploadSlice(source, offset, limit) {
+    if (source instanceof Blob) return source.slice(offset, offset + limit, "application/octet-stream");
+    const length = Math.min(limit, source.size - offset);
+    const encoded = await nativeFolderPicker.postMessage({op: "read", handle: source.handle, offset, length});
+    if (typeof encoded !== "string") {
+      const error = new Error("The saved folder is unavailable. Choose the project folder again.");
+      error.status = 410;
+      throw error;
+    }
+    const data = atob(encoded);
+    if (data.length !== length) throw new Error("The selected folder could not be read completely.");
+    return new Blob([Uint8Array.from(data, (byte) => byte.charCodeAt(0))], {type: "application/octet-stream"});
+  }
+
+  async function send(kind, title, source) {
+    let retained = false;
+    try {
+      if (!source.size || source.size > maxBytes + (kind === "upload" ? 4 * 1024 * 1024 + 4 : 0)) {
+        throw new Error("The upload is empty or larger than 256 MB.");
+      }
+      const key = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        (byte) => byte.toString(16).padStart(2, "0")).join("");
+      const body = {kind, source: title, size: source.size, upload_key: key};
+      progress.value = 0;
+      transferLabel.textContent = "Starting the upload...";
+      transferStatus.hidden = false;
+      const create = async (signal) => {
+        const job = await request("builds", {method: "POST", body, signal});
+        if (!/^[0-9a-f]{24}$/.test(job.id) || job.size !== source.size || !validOffset(job.uploaded, source)) {
+          throw new Error("The server could not confirm the upload.");
+        }
+        return job;
+      };
+      const job = idempotentUploads ? await retryUpload(create, transferLabel) : await create();
+      if (/^[0-9a-f]{64}$/.test(job.upload_receipt)) {
+        const saved = {id: job.id, receipt: job.upload_receipt, kind, source, expires: Date.now() + uploadCacheAge};
+        const previous = pendingUpload;
+        pendingUpload = saved;
+        const stored = await uploadCache(() => saved);
+        const superseded = previous ?? stored;
+        if (superseded?.id !== job.id) await releaseNativeArchive(uploadSource(superseded));
+        retained = true;
+      }
+      await uploadFrom(job, source, job.upload_chunk_bytes);
+    } finally {
+      if (!retained) await releaseNativeArchive(source);
+    }
+  }
+
+  function validOffset(offset, source) {
+    return Number.isSafeInteger(offset) && offset >= 0 && offset <= source.size;
   }
 
   async function forgetUpload(id) {
-    if (pendingUpload?.id === id) pendingUpload = null;
-    await uploadCache((saved) => saved?.id === id ? null : undefined);
+    const previous = pendingUpload?.id === id ? pendingUpload : null;
+    if (previous) pendingUpload = null;
+    const stored = await uploadCache((saved) => saved?.id === id ? null : undefined);
+    await releaseNativeArchive(uploadSource(previous ?? (stored?.id === id ? stored : null)));
   }
 
   async function resumeUpload(jobs, limit) {
     if (busy || Date.now() < resumeAfter) return;
     if (pendingUpload === undefined) pendingUpload = await uploadCache();
     if (busy || !pendingUpload) return;
-    const {id, receipt, kind, blob, expires} = pendingUpload;
-    if (expires <= Date.now() || !(blob instanceof Blob)) {
+    const {id, receipt, kind, expires} = pendingUpload;
+    const source = uploadSource(pendingUpload);
+    if (expires <= Date.now() || !(source instanceof Blob || (nativeFolderPicker && isNativeArchive(source)))) {
       await forgetUpload(id);
       return;
     }
@@ -393,28 +434,29 @@ if (form) {
       await forgetUpload(id);
       return;
     }
-    if (job.upload_receipt !== receipt || job.kind !== kind || job.size !== blob.size || !validOffset(job.uploaded, blob)) return;
-    await submit(() => uploadFrom(job, blob, limit, true));
+    if (job.upload_receipt !== receipt || job.kind !== kind || job.size !== source.size || !validOffset(job.uploaded, source)) return;
+    await submit(() => uploadFrom(job, source, limit, true));
   }
 
-  async function uploadFrom(job, blob, limit, resumed = false) {
+  async function uploadFrom(job, source, limit, resumed = false) {
     const sliceBytes = Number.isInteger(limit) && limit > 0 && limit <= chunkBytes ? limit : remoteChunkBytes;
     let offset = job.uploaded;
-    progress.value = Math.floor(100 * offset / blob.size);
+    progress.value = Math.floor(100 * offset / source.size);
     transferLabel.textContent = resumed ? "Resuming the upload..." : "Uploading to this AutoYou computer...";
     transferStatus.hidden = false;
     try {
-      while (offset < blob.size) {
+      while (offset < source.size) {
+        const part = await readUploadSlice(source, offset, sliceBytes);
         offset = await retryUpload(async (signal) => {
           const result = await request(`builds/${job.id}/upload?offset=${offset}`, {
-            method: "PUT", body: blob.slice(offset, offset + sliceBytes, "application/octet-stream"), signal,
+            method: "PUT", body: part, signal,
           });
-          if (!validOffset(result.uploaded, blob) || result.uploaded === offset) {
+          if (!validOffset(result.uploaded, source) || result.uploaded <= offset) {
             throw new Error("The server could not confirm upload progress.");
           }
           return result.uploaded;
         }, transferLabel);
-        progress.value = Math.floor(100 * offset / blob.size);
+        progress.value = Math.floor(100 * offset / source.size);
         transferLabel.textContent = `${progress.value}% uploaded`;
       }
       transferLabel.textContent = "Saving the uploaded project...";
@@ -424,12 +466,31 @@ if (form) {
       }, transferLabel);
       if (pendingUpload?.id === job.id) await forgetUpload(job.id);
     } catch (error) {
+      if (error.status === 410 && pendingUpload?.id === job.id) await forgetUpload(job.id);
       resumeAfter = Date.now() + 30000;
       throw error;
     }
   }
 
-  byId("choose-folder").addEventListener("click", () => folder.click());
+  byId("choose-folder").addEventListener("click", (event) => {
+    if (!nativeFolderPicker) {
+      folder.click();
+      return;
+    }
+    if (!event.isTrusted) return;
+    submit(async () => {
+      progress.value = 0;
+      transferStatus.hidden = false;
+      transferLabel.textContent = "Preparing project folder...";
+      const source = await nativeFolderPicker.postMessage({op: "pick"});
+      if (source == null) return false;
+      if (!isNativeArchive(source) || typeof source.name !== "string" || !source.name.endsWith(".zip")) {
+        await releaseNativeArchive(source);
+        throw new Error("The selected folder could not be prepared.");
+      }
+      await send("archive", source.name, source);
+    });
+  });
   byId("choose-archive").addEventListener("click", () => archive.click());
   folder.addEventListener("change", () => {
     const files = Array.from(folder.files, (file) => ({path: file.webkitRelativePath || file.name, file}));

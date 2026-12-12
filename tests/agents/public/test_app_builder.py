@@ -2834,7 +2834,8 @@ def test_preview_rebases_credentialed_absolute_rpc_requests(tmp_path, monkeypatc
     assert all(headers["connect-protocol-version"] == "1" and "cookie" not in headers for _, headers in forwarded)
 
 
-def test_paired_browser_resumes_folder_upload_after_reopening(tmp_path, monkeypatch):
+@pytest.mark.parametrize("native_picker", [False, True], ids=["browser-folder", "ios-files-picker"])
+def test_paired_browser_resumes_folder_upload_after_reopening(tmp_path, monkeypatch, native_picker):
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
 
@@ -2872,13 +2873,48 @@ def test_paired_browser_resumes_folder_upload_after_reopening(tmp_path, monkeypa
             context = browser.new_context(extra_http_headers=OWN_REMOTE)
             url = f"http://127.0.0.1:{port}{website.BASE}"
             checkpoint = source.REMOTE_UPLOAD_CHUNK_BYTES
+            if native_picker:
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, "w") as package:
+                    for file in project.rglob("*"):
+                        if file.is_file():
+                            package.write(file, file.relative_to(tmp_path).as_posix())
+                encoded = json.dumps(base64.b64encode(archive.getvalue()).decode("ascii"))
+                context.add_init_script(f"""
+                    const fixture = atob({encoded});
+                    const handle = "a".repeat(32);
+                    window.projectFolderCalls = [];
+                    window.webkit = {{messageHandlers: {{autoyouAppBuilderFolder: {{postMessage: async (request) => {{
+                        window.projectFolderCalls.push(request);
+                        if (request.op === "pick") {{
+                            return window.cancelProjectFolder ? null : {{handle, size: fixture.length, name: "Fixture.zip"}};
+                        }}
+                        if (request.handle !== handle) throw new Error("Unexpected folder handle");
+                        if (request.op === "read") return btoa(fixture.slice(request.offset, request.offset + request.length));
+                        if (request.op === "release") return true;
+                        throw new Error("Unexpected folder operation");
+                    }}}}}}}};
+                """)
             first = context.new_page()
             first.goto(url)
+            if native_picker:
+                first.evaluate("document.querySelector('#choose-folder').click()")
+                assert first.evaluate("window.projectFolderCalls") == []
+                first.evaluate("window.cancelProjectFolder = true")
+                first.get_by_role("button", name="Choose folder").click()
+                playwright_api.expect(first.get_by_role("button", name="Choose folder")).to_be_enabled()
+                assert manager.list() == []
+                first.evaluate("window.cancelProjectFolder = false")
             with first.expect_response(f"**/upload?offset={checkpoint}") as unavailable:
-                first.locator("#folder-input").set_input_files(str(project))
+                if native_picker:
+                    first.get_by_role("button", name="Choose folder").click()
+                else:
+                    first.locator("#folder-input").set_input_files(str(project))
             assert unavailable.value.status == 503
             interrupted, = manager.list()
             assert interrupted["phase"] == "uploading" and interrupted["uploaded"] == checkpoint
+            if not native_picker:
+                first.evaluate("""uploadCache(({source, ...saved}) => ({...saved, blob: source}))""")
             first.close()
 
             def different_computer(route):
@@ -2902,6 +2938,8 @@ def test_paired_browser_resumes_folder_upload_after_reopening(tmp_path, monkeypa
             with other.expect_response("**/api/builds?capabilities=true"):
                 pass
             assert wrong_computer_requests == []
+            if native_picker:
+                assert other.evaluate("window.projectFolderCalls") == []
             assert manager.list()[0]["uploaded"] == checkpoint
             other.close()
 
@@ -2914,6 +2952,12 @@ def test_paired_browser_resumes_folder_upload_after_reopening(tmp_path, monkeypa
             playwright_api.expect(resumed.get_by_role("link", name="Open app")).to_be_visible()
             playwright_api.expect(resumed.locator("#notice")).to_have_text("Project submitted. Track it in Your builds.")
             assert resumed.evaluate("uploadCache()") is None
+            if native_picker:
+                calls = resumed.evaluate("window.projectFolderCalls")
+                reads = [call for call in calls if call["op"] == "read"]
+                assert reads[0]["offset"] == checkpoint
+                assert all(0 < call["length"] <= checkpoint for call in reads)
+                assert [call["op"] for call in calls] == ["read"] * len(reads) + ["release"]
             resumed.get_by_role("link", name="Open app").click()
             playwright_api.expect(resumed.frame_locator("iframe").get_by_role("heading", name="Project recovered")).to_be_visible()
 
@@ -5304,8 +5348,55 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
                 text = gzip.decompress(base64.b64decode(text)).decode("utf-8")
             return response.payload["status_code"], text
 
+        builds_path = "/agent/app_builder_agent/api/builds"
+
+        async def begin_upload(kind, title, data):
+            code, text = await browser_request("POST", builds_path, {"kind": kind, "source": title, "size": len(data)})
+            assert code == 202, text
+            created = json.loads(text)
+            return f"{builds_path}/{created['id']}", created
+
+        async def finish_upload(job_path, created, data):
+            chunk_size = created["upload_chunk_bytes"]
+            assert chunk_size == source.REMOTE_UPLOAD_CHUNK_BYTES
+            for offset in range(0, len(data), chunk_size):
+                code, text = await browser_request("PUT", f"{job_path}/upload?offset={offset}", data[offset:offset + chunk_size])
+                assert code == 200 and json.loads(text)["uploaded"] == min(len(data), offset + chunk_size), text
+            assert (await browser_request("POST", f"{job_path}/finish"))[0] == 202
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                code, text = await browser_request("GET", job_path)
+                assert code == 200, text
+                job = json.loads(text)
+                if job["phase"] == "ready":
+                    assert job["model_calls"] == 0
+                    return job
+                assert job["phase"] != "failed", job["message"]
+                await asyncio.sleep(0.2)
+            pytest.fail("The paired browser's import did not become ready")
+
+        async def import_project_snapshot():
+            archive = io.BytesIO()
+            contents = hashlib.shake_256(b"paired project snapshot").digest(70 * 1024)
+            with zipfile.ZipFile(archive, "w") as package:
+                package.writestr("Mobile Fixture/index.html", "<!doctype html><h1>Paired folder snapshot</h1>")
+                package.writestr("Mobile Fixture/sample.bin", contents)
+                package.writestr("__MACOSX/._Mobile Fixture", b"synthetic archive metadata")
+            data = archive.getvalue()
+            job_path, created = await begin_upload("archive", "Mobile Fixture.zip", data)
+            try:
+                job = await finish_upload(job_path, created, data)
+                assert (manager.path(job["id"]) / "source/Mobile Fixture/sample.bin").read_bytes() == contents
+                code, shell = await browser_request("GET", job["launch_path"])
+                assert code == 200
+                preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell)[1]
+                code, page = await browser_request("GET", preview)
+                assert code == 200 and "Paired folder snapshot" in page
+                assert await browser_request("GET", preview + "sample.bin") == (200, contents)
+            finally:
+                assert (await browser_request("DELETE", job_path))[0] == 200
+
         async def import_folder():
-            base = "/agent/app_builder_agent/api/builds"
             data = folder_upload({
                 "Remote Fixture/package.json": b'{"name":"paired-fixture","scripts":{"start":"node server.cjs"}}',
                 "Remote Fixture/payload.txt": b"n" * 70_000,
@@ -5328,29 +5419,9 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
                     b"}).listen(0, '127.0.0.1');\n"
                 ),
             })
-            code, text = await browser_request("POST", base, {"kind": "upload", "source": "Remote Fixture", "size": len(data)})
-            assert code == 202, text
-            created = json.loads(text)
-            job_path = f"{base}/{created['id']}"
+            job_path, created = await begin_upload("upload", "Remote Fixture", data)
             try:
-                chunk_size = created["upload_chunk_bytes"]
-                assert chunk_size == 32 * 1024
-                for offset in range(0, len(data), chunk_size):
-                    code, text = await browser_request("PUT", f"{job_path}/upload?offset={offset}", data[offset:offset + chunk_size])
-                    assert code == 200 and json.loads(text)["uploaded"] == min(len(data), offset + chunk_size), text
-                assert (await browser_request("POST", f"{job_path}/finish"))[0] == 202
-                deadline = time.monotonic() + 60
-                while time.monotonic() < deadline:
-                    code, text = await browser_request("GET", job_path)
-                    assert code == 200, text
-                    job = json.loads(text)
-                    if job["phase"] == "ready":
-                        break
-                    assert job["phase"] != "failed", job["message"]
-                    await asyncio.sleep(0.2)
-                else:
-                    pytest.fail("The paired browser's import did not become ready")
-                assert job["model_calls"] == 0
+                job = await finish_upload(job_path, created, data)
                 code, shell = await browser_request("GET", job["launch_path"])
                 assert code == 200 and 'id="api-operation"' in shell and 'data-schema="/openapi.json"' in shell
                 preview = re.search(r'data-preview="([^"]+)"', shell)[1]
@@ -5416,6 +5487,7 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
             closed = await asyncio.wait_for(messages.get(), timeout=10)
             assert closed.header.message_type == MessageType.HTTP_WS_CLOSE
 
+            await import_project_snapshot()
             if os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") == "1":
                 await import_folder()
 
