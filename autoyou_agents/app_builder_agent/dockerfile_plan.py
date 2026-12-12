@@ -15,7 +15,11 @@ from .source import BuildError, MAX_METADATA_BYTES, relative_parts
 BASE_IMAGE = re.compile(
     r"(?:docker\.io/library/)?(?:(?P<python>python):(?P<py_version>3\.\d+)(?:-slim(?:-bookworm)?|-bookworm)?"
     r"|(?P<node>node):(?P<node_version>\d+)(?:-slim|-bookworm(?:-slim)?)?)"
-    r"(?:\s+[Aa][Ss]\s+[A-Za-z0-9_-]+)?"
+    r"(?:\s+[Aa][Ss]\s+(?P<alias>[A-Za-z0-9_-]+))?"
+)
+NGINX_IMAGE = re.compile(
+    r"(?:docker\.io/library/)?nginx(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?"
+    r"(?:@sha256:[0-9a-f]{64})?(?:\s+[Aa][Ss]\s+[A-Za-z0-9_-]+)?"
 )
 RUNNER_ENV = {"HOST": "0.0.0.0", "PYTHONUNBUFFERED": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "BROWSER": "none"}
 RECIPE_ENVIRONMENT = {"NODE_ENV": ("production", "development", "test"), "PYTHONDONTWRITEBYTECODE": ("1",)}
@@ -24,12 +28,14 @@ APP_SERVICE_FIELDS = {
     "environment", "working_dir", "restart", "init", "container_name",
 }
 PYTHON_SERVERS = {"flask", "gunicorn", "hypercorn", "uvicorn"}
+NGINX_SERVICE_FIELDS = {"build", "image", "ports", "expose", "restart", "init", "container_name"}
 
 
 @dataclass
 class Recipe:
     stack: str
     runtime_version: str
+    alias: str = ""
     workdir: PurePosixPath = PurePosixPath("/")
     install: list[str] = field(default_factory=list)
     build: list[str] = field(default_factory=list)
@@ -126,17 +132,17 @@ def _set_environment(recipe: Recipe, values: dict[str, str]) -> None:
     recipe.environment.update(values)
 
 
-def _tcp_port(value: object) -> int:
+def _tcp_port(value: object, *, minimum: int = 1024) -> int:
     port, separator, protocol = str(value).partition("/")
     if (separator and protocol.lower() != "tcp") or not re.fullmatch(r"[0-9]{1,5}", port):
         raise ValueError("Docker recipe needs one TCP port")
     number = int(port)
-    if not 1024 <= number <= 65535:
-        raise ValueError("Docker recipe port is outside the private listener range")
+    if not minimum <= number <= 65535:
+        raise ValueError("Docker recipe port is outside the supported listener range")
     return number
 
 
-def _compose_port(service: dict) -> int | None:
+def _compose_port(service: dict, *, minimum: int = 1024) -> int | None:
     mappings = service.get("ports") or service.get("expose") or []
     if not isinstance(mappings, list):
         raise ValueError("Docker Compose ports must be a list")
@@ -145,9 +151,9 @@ def _compose_port(service: dict) -> int | None:
         if isinstance(mapping, dict):
             if mapping.get("protocol", "tcp") != "tcp":
                 raise ValueError("Docker Compose needs one TCP port")
-            ports.add(_tcp_port(mapping.get("target")))
+            ports.add(_tcp_port(mapping.get("target"), minimum=minimum))
         else:
-            ports.add(_tcp_port(str(mapping).rsplit(":", 1)[-1]))
+            ports.add(_tcp_port(str(mapping).rsplit(":", 1)[-1], minimum=minimum))
     if len(ports) > 1:
         raise ValueError("Docker Compose declares multiple app ports")
     return next(iter(ports), None)
@@ -168,8 +174,7 @@ def _build_command(recipe: Recipe, command: list[str]) -> None:
         raise ValueError("Docker recipe requires an unsupported build step")
 
 
-def _read_recipe(path: Path, context: Path, versions: dict[str, set[str]]) -> Recipe:
-    instructions = _instructions(path)
+def _read_recipe(instructions: list[tuple[str, str]], context: Path, versions: dict[str, set[str]]) -> Recipe:
     if not instructions or instructions[0][0] != "FROM":
         raise ValueError("Docker recipe needs one supported base image")
     image = BASE_IMAGE.fullmatch(instructions[0][1])
@@ -179,7 +184,7 @@ def _read_recipe(path: Path, context: Path, versions: dict[str, set[str]]) -> Re
     version = image["py_version"] or image["node_version"]
     if version not in versions[stack]:
         raise ValueError("Docker recipe runtime version is unsupported")
-    recipe = Recipe(stack, version)
+    recipe = Recipe(stack, version, alias=image["alias"] or "")
     work_started = False
     for instruction, value in instructions[1:]:
         if instruction == "WORKDIR" and not work_started:
@@ -211,6 +216,32 @@ def _read_recipe(path: Path, context: Path, versions: dict[str, set[str]]) -> Re
     return recipe
 
 
+def _nginx_document_root(recipe: Recipe, instructions: list[tuple[str, str]]) -> str:
+    if recipe.stack != "node" or not recipe.build or not NGINX_IMAGE.fullmatch(instructions[0][1]):
+        raise ValueError("Static Docker recipes need a Node build stage followed by Nginx")
+    directory = ""
+    for instruction, value in instructions[1:]:
+        if instruction in {"LABEL", "MAINTAINER"} or (instruction == "EXPOSE" and value in {"80", "80/tcp"}):
+            continue
+        if instruction == "CMD" and value.startswith("[") and _arguments(value) == ["nginx", "-g", "daemon off;"]:
+            continue
+        if instruction != "COPY" or directory:
+            raise ValueError("The Nginx stage requires a custom runtime")
+        selector, assets = value.split(maxsplit=1)
+        valid_stages = {"0", recipe.alias.lower()} - {""}
+        if not selector.startswith("--from=") or selector.removeprefix("--from=").lower() not in valid_stages:
+            raise ValueError("The Nginx stage must copy from the Node build stage")
+        source, destination = _arguments(assets)
+        if destination.rstrip("/") != "/usr/share/nginx/html":
+            raise ValueError("The Nginx stage must use its default document root")
+        directory = _relative(PurePosixPath(source).relative_to(recipe.workdir).as_posix())
+        if directory == ".":
+            raise ValueError("The Nginx stage must publish a dedicated build output directory")
+    if not directory:
+        raise ValueError("The Nginx stage does not publish a build output")
+    return directory
+
+
 def dockerfile_plan(source: Path, versions: dict[str, set[str]]) -> dict | None:
     """Read a single service and recipe that map to the existing app workload."""
     try:
@@ -238,7 +269,19 @@ def dockerfile_plan(source: Path, versions: dict[str, set[str]]) -> dict | None:
         path = (context / filename).resolve(strict=True)
         if not path.is_file() or not path.is_relative_to(context):
             return None
-        recipe = _read_recipe(path, context, versions)
+        instructions = _instructions(path)
+        stages = [index for index, (kind, _) in enumerate(instructions) if kind == "FROM"]
+        if len(stages) == 2:
+            if service.keys() - NGINX_SERVICE_FIELDS or _compose_port(service, minimum=1) not in {None, 80}:
+                return None
+            runtime_stage = stages[-1]
+            recipe = _read_recipe(instructions[:runtime_stage], context, versions)
+            directory = _nginx_document_root(recipe, instructions[runtime_stage:])
+            return {"stack": recipe.stack, "mode": "static", "workdir": base, "directory": directory,
+                    "runtime_version": recipe.runtime_version, "install": recipe.install, "build": recipe.build,
+                    "port": _tcp_port(recipe.environment.get("PORT", "8000")),
+                    "environment": {key: value for key, value in recipe.environment.items() if key in RECIPE_ENVIRONMENT}}
+        recipe = _read_recipe(instructions, context, versions)
         if "working_dir" in service and PurePosixPath(service["working_dir"]) != recipe.workdir:
             return None
         _set_environment(recipe, _runtime_environment(service.get("environment", {})))

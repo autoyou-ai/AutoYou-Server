@@ -475,6 +475,54 @@ CMD ["node", "index.js"]
     assert plan.services == [CompanionService("redis", "cache", "7")]
 
 
+STATIC_DOCKER_RECIPE = """FROM node:22-bookworm-slim AS compile-site
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+FROM nginx:1.28-alpine
+COPY --from=compile-site /app/dist/public/ /usr/share/nginx/html/
+EXPOSE 80/tcp
+"""
+
+
+@pytest.mark.parametrize("compose", [False, True])
+def test_multistage_docker_recipe_selects_the_published_site(tmp_path, compose):
+    project = tmp_path / "frontend" if compose else tmp_path
+    project.mkdir(exist_ok=True)
+    package = '{"scripts":{"build":"node build.js","start":"node dev.js"}}'
+    (tmp_path / "package.json").write_text(package, encoding="ascii")
+    (project / "package.json").write_text(package, encoding="ascii")
+    recipe = STATIC_DOCKER_RECIPE
+    if compose:
+        recipe = recipe.replace("--from=compile-site", "--from=0")
+        (tmp_path / "compose.yaml").write_text(
+            'services:\n  frontend:\n    build: frontend\n    ports: ["8080:80"]\n', encoding="ascii",
+        )
+    (project / "Dockerfile").write_text(recipe, encoding="ascii")
+
+    plan = detect_plan(tmp_path)
+    assert (plan.stack, plan.mode, plan.directory, plan.runtime_version) == ("node", "static", "dist/public", "22")
+    assert plan.workdir == ("frontend" if compose else ".")
+    assert plan.install == ["npm", "ci"]
+    assert plan.build == ["npm", "run", "build"]
+    assert plan.run == []
+
+
+@pytest.mark.parametrize("recipe", [
+    STATIC_DOCKER_RECIPE.replace("--from=compile-site", "--from=unrelated"),
+    STATIC_DOCKER_RECIPE.replace("/app/dist/public/", "/app/../private/"),
+    STATIC_DOCKER_RECIPE + "COPY nginx.conf /etc/nginx/conf.d/default.conf\n",
+    STATIC_DOCKER_RECIPE + 'ENTRYPOINT ["/usr/local/bin/custom-server"]\n',
+])
+def test_multistage_docker_recipe_defers_untranslated_runtime_settings(tmp_path, recipe):
+    (tmp_path / "package.json").write_text('{"scripts":{"build":"node build.js"}}', encoding="ascii")
+    (tmp_path / "Dockerfile").write_text(recipe, encoding="ascii")
+
+    assert detect_plan(tmp_path) is None
+
+
 @pytest.mark.parametrize("extra_instruction", [
     "RUN apt-get update",
     "RUN pip install flask && echo unexpected",
@@ -2109,6 +2157,58 @@ def test_exited_app_retries_a_reported_startup_flag_without_ollama(tmp_path, mon
             assert len(prepared) == 1
             assert manager.read(job_id)["plan"]["run"] == ["python", "launch.py", "--serve"]
             assert client.get(path + "/verify").json() == {"ready": True}
+        finally:
+            assert client.delete(path).json() == {"removed": True}
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+def test_multistage_docker_site_builds_from_a_folder_upload_and_restores(tmp_path, monkeypatch):
+    package = {"name": "fixture-site", "version": "1.0.0", "scripts": {"build": "node build.js", "start": "node dev.js"}}
+    lock = {"name": "fixture-site", "version": "1.0.0", "lockfileVersion": 3,
+            "packages": {"": {"name": "fixture-site", "version": "1.0.0"}}}
+    payload = folder_upload({
+        "Fixture/Dockerfile": STATIC_DOCKER_RECIPE.encode("ascii"),
+        "Fixture/package.json": json.dumps(package).encode("ascii"),
+        "Fixture/package-lock.json": json.dumps(lock).encode("ascii"),
+        "Fixture/build.js": b"const fs = require('node:fs');\n"
+                            b"fs.mkdirSync('dist/public', {recursive: true});\n"
+                            b"fs.writeFileSync('dist/public/index.html', '<h1>Built Docker site</h1>');\n"
+                            b"fs.writeFileSync('dist/public/style.css', 'h1 { color: green }');\n",
+    })
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(builds, "builds_root", lambda: manager.root)
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        reply = client.post("/api/builds", json={"kind": "upload", "source": "Fixture", "size": len(payload)})
+        assert reply.status_code == 202
+        job_id = reply.json()["id"]
+        path = f"/api/builds/{job_id}"
+        try:
+            assert client.put(path + "/upload?offset=0", content=payload).status_code == 200
+            assert client.post(path + "/finish").status_code == 202
+            job = wait_ready(client, path, seconds=120)
+            assert job["mode"] == "static" and job["model_calls"] == 0
+            assert client.get(path + "/verify").json() == {"ready": True}
+            assert any(entry["launch_path"] == job["launch_path"] for entry in builds.catalog_entries())
+            saved_build = manager.read(job_id)["prepared_build"]["archive"]
+
+            def assert_built_site():
+                launch = job["launch_path"].removeprefix("/agent/app_builder_agent")
+                shell = client.get(launch)
+                preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
+                response = client.get(preview)
+                assert response.status_code == 200 and "Built Docker site" in response.text
+                assert client.get(preview + "style.css").text == "h1 { color: green }"
+                assert client.get(preview + "build.js").status_code == 404
+                assert client.get(preview, headers=SHARED_REMOTE).status_code == 404
+
+            assert_built_site()
+            runner = DockerRunner(job_id)
+            runner.docker("stop", "--time", "3", runner.name)
+            assert client.post(path + "/restart").status_code == 202
+            assert wait_ready(client, path, seconds=120)["model_calls"] == 0
+            assert manager.read(job_id)["prepared_build"]["archive"] == saved_build
+            assert_built_site()
         finally:
             assert client.delete(path).json() == {"removed": True}
 

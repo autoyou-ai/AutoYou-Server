@@ -937,6 +937,15 @@ def _detect_plan(source: Path) -> BuildPlan | None:
     if explicit.is_file():
         return BuildPlan.parse(_json_file(explicit), source)
 
+    deployment = None
+    if recipe := dockerfile_plan(source, VERSIONS):
+        try:
+            deployment = BuildPlan.parse(recipe, source)
+        except BuildError:
+            pass
+    if deployment and deployment.mode == "static":
+        return deployment
+
     package = _json_file(source / "package.json")
     if isinstance(package, dict):
         if plan := _node_plan(source, package):
@@ -967,11 +976,8 @@ def _detect_plan(source: Path) -> BuildPlan | None:
             return plan
     if plan := _gitlab_pages_plan(source):
         return plan
-    if recipe := dockerfile_plan(source, VERSIONS):
-        try:
-            return BuildPlan.parse(recipe, source)
-        except BuildError:
-            pass
+    if deployment:
+        return deployment
     if (source / "index.html").is_file():
         return BuildPlan("python", "static")
     if plan := _python_console_plan(source, metadata):
