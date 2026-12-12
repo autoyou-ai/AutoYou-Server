@@ -164,6 +164,35 @@ def test_admin_browser_url_maps_wildcard_bind_to_localhost():
     ) == "http://127.0.0.1:18002/"
 
 
+def test_packaged_admin_browser_starts_after_server_imports(monkeypatch, tmp_path):
+    calls = []
+
+    async def server_main():
+        calls.append("serve")
+
+    def import_server(name, _parts):
+        assert name == "server"
+        calls.append("import server")
+        return SimpleNamespace(main=server_main)
+
+    monkeypatch.setattr(autoyou_app, "APP_ROOT", tmp_path)
+    for key in ("AUTOYOU_TEST_ROOT", autoyou_app.PACKAGED_RESOURCES_ROOT_ENV):
+        monkeypatch.setenv(key, str(tmp_path))
+    monkeypatch.setenv(autoyou_app.PACKAGED_RUNTIME_ENV, "1")
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setattr(autoyou_app, "_patch_dotenv_for_packaged_runtime", lambda: None)
+    monkeypatch.setattr(autoyou_app, "_prepare_runtime_server_imports", lambda _root: calls.append("prepare imports"))
+    monkeypatch.setattr(autoyou_app, "_get_shared_platform_runtime_module", lambda: SimpleNamespace(
+        configure_whisper_cache_environment=lambda _app: None,
+    ))
+    monkeypatch.setattr(autoyou_app, "_load_runtime_module_from_path", import_server)
+    monkeypatch.setattr(autoyou_app, "_start_packaged_admin_browser", lambda: calls.append("open browser"))
+
+    autoyou_app.run_server_mode()
+
+    assert calls == ["prepare imports", "import server", "open browser", "serve"]
+
+
 class _FakeProcess:
     def __init__(self):
         self._returncode = None

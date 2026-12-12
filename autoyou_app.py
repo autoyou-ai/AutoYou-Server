@@ -896,12 +896,13 @@ def _open_default_browser(url: str) -> bool:
 def _open_admin_browser_when_ready() -> None:
     url = _get_admin_browser_url()
     deadline = time.monotonic() + 120
-    from urllib.request import Request, urlopen
+    from urllib.request import ProxyHandler, Request, build_opener
 
+    opener = build_opener(ProxyHandler({}))
     while time.monotonic() < deadline:
         try:
             request = Request(url, headers={"Cache-Control": "no-cache"})
-            with urlopen(request, timeout=2) as response:
+            with opener.open(request, timeout=2) as response:
                 if 200 <= int(getattr(response, "status", 0)) < 500:
                     if not _open_default_browser(url):
                         _append_launcher_log(f"Admin UI is ready but no default browser opener was found: {url}")
@@ -1240,7 +1241,6 @@ class TrayApp:
 def run_server_mode():
     """Run the actual server logic (invoked with --run-server flag)."""
     print("Running in server mode...")
-    _start_packaged_admin_browser()
     os.environ[PACKAGED_RUNTIME_ENV] = "1"
     os.environ[PACKAGED_RESOURCES_ROOT_ENV] = str(APP_ROOT)
     os.environ["PYTHON_DOTENV_DISABLED"] = "1"
@@ -1261,6 +1261,8 @@ def run_server_mode():
         import asyncio
 
         server_module = _load_runtime_module_from_path("server", ("server.py",))
+        # The packaged import setup reloads HTTP modules used by the browser thread.
+        _start_packaged_admin_browser()
         asyncio.run(server_module.main())
     except KeyboardInterrupt:
         print("Server stopped.")
