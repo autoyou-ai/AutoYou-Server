@@ -29,8 +29,10 @@ import uuid
 from datetime import datetime, timedelta
 from contextlib import contextmanager, suppress
 import sys
-from pathlib import Path
 from urllib.parse import urlparse, urlunparse
+
+from shared.media_paths import page_database_path
+from shared.page_content import publish_page
 
 __debug_provenance_e__ = "AUTOYOU-PROVENANCE-E-pay-6f7240bcd2ac6f328866c429"
 
@@ -115,16 +117,6 @@ def _expand_source_aliases(sources: Optional[List[str]]) -> List[str]:
                     expanded.append(alias)
     return expanded
 
-def _get_app_data_root() -> Path:
-    """Get the application data root, handling both dev and compiled contexts."""
-    try:
-        from shared.platform_runtime import get_config_dir
-        app_root = get_config_dir("AutoYou", anchor=__file__)
-        return app_root
-    except (ImportError, Exception):
-        # Fallback: use script directory
-        return Path(__file__).resolve().parent
-
 class FeedItem(TypedDict):
     id: int
     type: str
@@ -155,11 +147,7 @@ class PageFeedDB:
     """
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        if db_path:
-            self.db_path = db_path
-        else:
-            app_root = _get_app_data_root()
-            self.db_path = str(app_root / "page_feed.db")
+        self.db_path = db_path or str(page_database_path())
         self._init_db()
 
     @contextmanager
@@ -364,8 +352,7 @@ class PageFeedDB:
                 (item_type, url, title or "", str(content or "")[:50000], source or "", added_at),
             )
             item_id = int(cur.lastrowid)
-        from shared.content_library import publish_content
-        publish_content("page_agent", str(item_id), title or "Saved page", "page", href="/agent/page_agent/", source_text=content)
+        publish_page(self.db_path, item_id)
         return FeedItem(
             id=item_id,
             type=item_type,
@@ -436,10 +423,19 @@ class PageFeedDB:
                 cur = con.execute("""INSERT INTO feed_items (type,url,title,content,source,added_at,client_post_id)
                     VALUES (?,?,?,?,?,?,?)""", (item_type, url, title, content, source, datetime.now().isoformat(), client_post_id))
                 item_id = int(cur.lastrowid)
-            con.execute("DELETE FROM feed_attachments WHERE item_id = ?", (item_id,))
-            con.executemany("INSERT INTO feed_attachments (item_id,position,blob_id,client_media_id) VALUES (?,?,?,?)",
-                            [(item_id, position, a["blob_id"], a["client_media_id"]) for position, a in enumerate(attachments)])
-            if tags is not None:
+            media = [(a["blob_id"], a["client_media_id"]) for a in attachments]
+            linked_media = con.execute(
+                "SELECT blob_id,client_media_id FROM feed_attachments WHERE item_id=? ORDER BY position", (item_id,),
+            ).fetchall()
+            if media != linked_media:
+                con.execute("DELETE FROM feed_attachments WHERE item_id = ?", (item_id,))
+                con.executemany(
+                    "INSERT INTO feed_attachments (item_id,position,blob_id,client_media_id) VALUES (?,?,?,?)",
+                    [(item_id, position, blob_id, client_media_id) for position, (blob_id, client_media_id) in enumerate(media)],
+                )
+            if tags is not None and sorted(tags) != [r[0] for r in con.execute(
+                "SELECT tag FROM item_tags WHERE item_id=? ORDER BY tag", (item_id,),
+            )]:
                 con.execute("DELETE FROM item_tags WHERE item_id=?", (item_id,))
                 con.executemany("INSERT INTO item_tags(item_id,tag,created_at) VALUES(?,?,?)",
                                 [(item_id, tag, datetime.now().isoformat()) for tag in tags])
@@ -448,6 +444,7 @@ class PageFeedDB:
             saved_revision = con.execute("SELECT sync_revision FROM feed_items WHERE id=?", (item_id,)).fetchone()[0]
         item = self.get_item(item_id)
         result = self.post_details([item]) if item else []
+        publish_page(self.db_path, item_id)
         if not result or result[0]["revision"] != saved_revision:
             raise FileExistsError("The saved post changed again. Refresh to retrieve it.")
         return result[0]
@@ -458,8 +455,7 @@ class PageFeedDB:
                               (title, url, content, item_type, source, item_id))
             changed = cur.rowcount > 0
         if changed:
-            from shared.content_library import publish_content
-            publish_content("page_agent", str(item_id), title or "Saved page", "page", href="/agent/page_agent/", force_revision=True, source_text=content)
+            publish_page(self.db_path, item_id)
         return changed
 
     def delete(self, item_id: int) -> bool:
@@ -505,7 +501,14 @@ class PageFeedDB:
                 "UPDATE blobs SET path = ?, filename = COALESCE(?, filename) WHERE id = ?",
                 (str(new_path), (str(new_filename) if new_filename else None), str(blob_id)),
             )
-            return cur.rowcount > 0
+            changed = cur.rowcount > 0
+            parents = con.execute(
+                "SELECT item_id FROM feed_attachments WHERE blob_id=? UNION SELECT id FROM feed_items WHERE url=?",
+                (blob_id, f"blob://{blob_id}"),
+            ).fetchall() if changed else []
+        for (item_id,) in parents:
+            publish_page(self.db_path, item_id)
+        return changed
 
     def delete_item_and_cleanup(self, item_id: int, uploads_dir: Optional[str] = None, *, base_revision: Optional[int] = None) -> Dict[str, Any]:
         """Remove a post and blobs no other post or attachment references."""
@@ -664,8 +667,6 @@ class PageFeedDB:
                 "INSERT INTO blobs (id, filename, mimetype, size, path, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (new_id, filename, mimetype or "", int(size or 0), path, created_at),
             )
-        from shared.content_library import publish_content, infer_kind
-        publish_content("page_agent", "attachment:" + new_id, filename, infer_kind(filename), path=path, source_collection="Attachments")
         return BlobMeta(
             id=new_id,
             filename=str(filename),
@@ -741,7 +742,10 @@ class PageFeedDB:
                 "UPDATE feed_items SET title = ? WHERE id = ?",
                 (title_norm, item_id),
             )
-            return cur.rowcount > 0
+            changed = cur.rowcount > 0
+        if changed:
+            publish_page(self.db_path, item_id)
+        return changed
 
     def add_tag(self, item_id: int, tag: str, uploads_dir: Optional[str] = None) -> bool:
         tag_norm = (tag or "").strip()
@@ -801,6 +805,7 @@ class PageFeedDB:
                             self.update_blob_path_and_filename(blob_id, new_path, new_name)
                         except Exception:
                             pass
+        publish_page(self.db_path, item_id)
         return True
 
     def delete_tag(self, item_id: int, tag: str, uploads_dir: Optional[str] = None) -> bool:
@@ -850,6 +855,7 @@ class PageFeedDB:
                             self.update_blob_path_and_filename(blob_id, new_path, base if os.path.basename(new_path) == base else os.path.basename(new_path))
                         except Exception:
                             pass
+        publish_page(self.db_path, item_id)
         return True
 
     def list_tags(self, item_id: int) -> List[str]:

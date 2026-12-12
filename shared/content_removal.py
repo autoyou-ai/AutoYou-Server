@@ -18,7 +18,6 @@ A file outside AutoYou's managed folders is never deleted, by any path through h
 from __future__ import annotations
 
 import logging
-import os
 import time
 from pathlib import Path
 
@@ -50,10 +49,9 @@ def _notes(row):
 
 def _pages(row):
     from page_feed_db import PageFeedDB
-    from shared.platform_runtime import get_config_dir
-    config_dir = get_config_dir("AutoYou", anchor=Path(__file__).resolve().parents[1] / "server.py")
-    db = PageFeedDB(db_path=os.path.join(str(config_dir), "page_feed.db"))
     from shared.media_paths import page_upload_dir
+
+    db = PageFeedDB()
     result = db.delete_item_and_cleanup(_number(row), uploads_dir=str(page_upload_dir()))
     if not result.get("deleted"):
         raise LookupError("Page not found")

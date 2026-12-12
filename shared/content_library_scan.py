@@ -8,7 +8,7 @@ from shared.sqlite_connection import sqlite_connection
 
 from shared.content_library import ContentLibrary, managed_roots, output_roots, infer_kind
 from shared.platform_runtime import get_mutable_data_dir, get_service_data_dir
-from shared.media_paths import page_database_path
+from shared.page_content import scan_pages
 
 
 def refresh_existing(cancelled=lambda: False):
@@ -22,7 +22,6 @@ def refresh_existing(cancelled=lambda: False):
     catalog = ContentLibrary()
     specs = [
         ("notes_agent", NotesTool._resolve_default_storage_dir() / "autoyou_notes.db", "SELECT id,title,'note' AS kind,'' AS path FROM notes"),
-        ("page_agent", page_database_path(), "SELECT id,title,'page' AS kind,'' AS path FROM feed_items"),
         ("media_agent", data_root() / "library.sqlite3", "SELECT id,title,CASE kind WHEN 'movie' THEN 'video' WHEN 'episode' THEN 'video' WHEN 'photo' THEN 'image' WHEN 'document' THEN 'file' ELSE kind END AS kind,COALESCE(file_path,'') AS path FROM items WHERE status!='deleted'"),
         ("media_generation_agent", get_service_data_dir("media_generation_agent", anchor=generation_anchor) / "media_history.db", "SELECT id,COALESCE(file_name,original_prompt) AS title,media_type AS kind,file_path AS path FROM media_history WHERE status='completed'"),
         ("location_agent", _database_path(), "SELECT substr(timestamp,1,10) AS id,'Locations on ' || substr(timestamp,1,10) AS title,'location' AS kind,'' AS path FROM locations GROUP BY substr(timestamp,1,10)"),
@@ -49,7 +48,7 @@ def refresh_existing(cancelled=lambda: False):
             # Do not return file paths or database exception details to clients.
             result["errors"].append(source + ": unable to read its catalog")
     from shared.recording_content import scan_recordings
-    for source, scan in (("attachments", scan_attachments), ("voice_training_agent", scan_voice), ("audio_folders", scan_audio_folders), ("recordings", scan_recordings),
+    for source, scan in (("page_agent", scan_pages), ("attachments", scan_attachments), ("voice_training_agent", scan_voice), ("audio_folders", scan_audio_folders), ("recordings", scan_recordings),
                          ("diary_agent", scan_private), ("games_agent", scan_games), ("reminders_agent", scan_reminders)):
         if cancelled():
             break
@@ -82,60 +81,48 @@ def _json(value, fallback):
 
 
 def scan_attachments(catalog=None, cancelled=lambda: False):
-    """Known databases only; carry native tags and parent links into the catalog."""
+    """Index Notes attachments with their native tags and parent links."""
     from autoyou_agents.notes_agent.notes_tool import NotesTool
     catalog = catalog or ContentLibrary()
-    count = 0
-    databases = [
-        ("page_agent", page_database_path()),
-        ("notes_agent", NotesTool._resolve_default_storage_dir() / "autoyou_notes.db"),
-    ]
-    for source, path in databases:
-        if not path.is_file():
-            continue
-        with sqlite_connection(path) as db:
-            db.row_factory = sqlite3.Row
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            table = "notes" if source == "notes_agent" else "feed_items"
-            if table not in tables:
+    path = NotesTool._resolve_default_storage_dir() / "autoyou_notes.db"
+    if not path.is_file():
+        return 0
+    with sqlite_connection(path) as db:
+        db.row_factory = sqlite3.Row
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "notes" not in tables:
+            return 0
+        media_parents = {}
+        for raw in db.execute("SELECT * FROM notes"):
+            if cancelled():
+                return 0
+            row = dict(raw)
+            tags = _json(row.get("tags"), [])
+            parent = catalog.publish("notes_agent", str(row["id"]), row.get("title") or "Untitled", "note",
+                href="/agent/notes_agent/", source_labels=tags if isinstance(tags, list) else [],
+                source_collection=row.get("category") or "", source_text=row.get("content") or "")
+            for entry in _json(row.get("metadata"), {}).get("media_attachments", []):
+                if isinstance(entry, dict) and entry.get("id") is not None:
+                    media_parents[str(entry["id"])] = parent
+        if "media_attachments" not in tables:
+            return 0
+        seen = set()
+        for raw in db.execute("SELECT * FROM media_attachments"):
+            if cancelled():
+                return len(seen)
+            row = dict(raw)
+            path = Path(row.get("path") or "")
+            if not row.get("path") or not path.is_file():
                 continue
-            parents, media_parents = {}, {}
-            for raw in db.execute("SELECT * FROM " + table):
-                if cancelled():
-                    return count
-                row = dict(raw)
-                tags = _json(row.get("tags"), []) if source == "notes_agent" else [r[0] for r in db.execute("SELECT tag FROM item_tags WHERE item_id=?", (row["id"],))] if "item_tags" in tables else []
-                parent = catalog.publish(source, str(row["id"]), row.get("title") or "Untitled", "note" if source == "notes_agent" else "page",
-                    href=f"/agent/{source}/", source_labels=tags if isinstance(tags, list) else [],
-                    source_collection=row.get("category") or "", source_text=row.get("content") or "")
-                parents[str(row["id"])] = parent
-                for entry in _json(row.get("metadata"), {}).get("media_attachments", []):
-                    if isinstance(entry, dict) and entry.get("id") is not None:
-                        media_parents[str(entry["id"])] = parent
-            media_table = "media_attachments" if source == "notes_agent" else "blobs"
-            if media_table not in tables:
-                continue
-            seen = set()
-            for raw in db.execute("SELECT * FROM " + media_table):
-                if cancelled():
-                    return count
-                row = dict(raw)
-                path = Path(row.get("path") or "")
-                if not row.get("path") or not path.is_file():
-                    continue
-                related = [media_parents.get(str(row["id"]))]
-                if source == "page_agent" and "feed_attachments" in tables:
-                    related = [parents.get(str(r[0])) for r in db.execute("SELECT item_id FROM feed_attachments WHERE blob_id=?", (row["id"],))] or [None]
-                for parent in related:
-                    sid = "attachment:" + str(row["id"]) + (":" + parent["source_id"] if parent and source == "page_agent" else "")
-                    catalog.publish(source, sid, row.get("filename") or path.name, infer_kind(path.name), path=str(path),
-                        parent_id=parent["id"] if parent else "", source_labels=parent["source_labels"] if parent else [],
-                        source_collection=parent["source_collection"] if parent else "Attachments",
-                        source_text=str(row.get("transcription") or ""))
-                    seen.add(sid)
-                    count += 1
-            _reconcile(catalog, source, "attachment:", seen)
-    return count
+            parent = media_parents.get(str(row["id"]))
+            sid = "attachment:" + str(row["id"])
+            catalog.publish("notes_agent", sid, row.get("filename") or path.name, infer_kind(path.name), path=str(path),
+                parent_id=parent["id"] if parent else "", source_labels=parent["source_labels"] if parent else [],
+                source_collection=parent["source_collection"] if parent else "Attachments",
+                source_text=str(row.get("transcription") or ""))
+            seen.add(sid)
+        _reconcile(catalog, "notes_agent", "attachment:", seen)
+        return len(seen)
 
 
 def _reconcile(catalog, source, prefix, seen):

@@ -44,6 +44,7 @@ def test_transcript_and_attachments_form_one_retryable_post(feed):
     assert all(r.status_code == 200 for r in responses), [r.text for r in responses]
     ids = {r.json()["item"]["id"] for r in responses}
     assert len(ids) == 1
+    assert len({r.json()["item"]["revision"] for r in responses}) == 1
     item_id = ids.pop()
     assert len(service.db.load_all()) == 1
     item = client.get("/api/feed/page").json()["items"][0]
@@ -60,6 +61,34 @@ def test_transcript_and_attachments_form_one_retryable_post(feed):
     restarted = PageFeedDB(service.db.db_path)
     assert len(restarted.load_all()) == 1
     assert restarted.post_details(restarted.load_all())[0]["attachments"][0]["blob_id"] == blobs[-1]
+
+
+def test_my_content_tracks_published_pages_and_edits_without_a_rescan(feed):
+    from shared.content_library import ContentLibrary
+
+    service, client = feed
+    library = ContentLibrary()
+    blobs = [photo(client, f"synthetic-{index}.png") for index in range(2)]
+    assert library.list(source="page_agent")["total"] == 0
+
+    payload = post_payload(blobs)
+    saved = client.post("/api/feed", json=payload).json()["item"]
+    page, = library.list(kind="page", source="page_agent")["items"]
+    images = library.list(kind="image", source="page_agent")["items"]
+    assert page["source_id"] == str(saved["id"]) and page["title"] == saved["title"]
+    assert len(images) == 2 and all(row["parent_id"] == page["id"] for row in images)
+
+    payload.update(title="Edited caption", attachments=payload["attachments"][1:])
+    assert client.post("/api/feed", json=payload).status_code == 200
+    edited, = library.list(kind="page", source="page_agent")["items"]
+    attachment, = library.list(kind="image", source="page_agent")["items"]
+    assert edited["id"] == page["id"] and edited["title"] == "Edited caption"
+    assert attachment["source_id"] == f"attachment:{blobs[1]}:{saved['id']}"
+    assert service.db.set_title(saved["id"], "Renamed photo")
+    assert library.list(kind="page", source="page_agent")["items"][0]["title"] == "Renamed photo"
+
+    assert client.delete(f"/api/feed/{saved['id']}").status_code == 200
+    assert library.list(source="page_agent")["total"] == 0
 
 
 def test_missing_or_duplicate_attachment_cannot_partially_publish(feed):

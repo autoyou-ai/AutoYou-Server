@@ -56,6 +56,58 @@ def test_page_sync_reads_actual_database_after_restart():
     assert any(row["title"] == "Synthetic saved page" for row in library.list(source="page_agent")["items"])
 
 
+def test_page_sync_repairs_deleted_posts_and_preserves_saved_attachments(isolated_storage):
+    from page_feed_db import PageFeedDB
+    from shared.content_library_scan import refresh_existing
+    from shared.media_paths import page_database_path
+
+    feed = PageFeedDB()
+    library = ContentLibrary()
+    files = output_dir("page_agent")
+    photo = files / "synthetic.png"
+    photo.write_bytes(b"synthetic image")
+    unposted = files / "synthetic-unposted.png"
+    unposted.write_bytes(b"synthetic staged image")
+    saved_blob = feed.insert_blob(photo.name, "image/png", photo.stat().st_size, str(photo))
+    orphan_blob = feed.insert_blob(unposted.name, "image/png", unposted.stat().st_size, str(unposted))
+    kept = feed.insert("image", f"blob://{saved_blob['id']}", title="Saved photo")
+    deleted = feed.insert("text", "", title="Removed outside My Content", content="Synthetic text")
+    with feed._connect() as connection:
+        connection.execute("DELETE FROM feed_items WHERE id=?", (deleted["id"],))
+
+    # Simulate a catalog from before legacy blob URLs had parent links.
+    with library.connect() as connection:
+        connection.execute("DELETE FROM content WHERE source='page_agent' AND kind='image'")
+    legacy = library.publish("page_agent", f"attachment:{saved_blob['id']}", photo.name, "image", path=str(photo))
+    library.annotate(legacy["id"], labels=["keep"], annotation="Synthetic note", collection="", expected_revision=legacy["revision"])
+    orphan = library.publish("page_agent", f"attachment:{orphan_blob['id']}", unposted.name, "image", path=str(unposted))
+    standalone = library.publish("page_agent", "synthetic-upload", "Standalone content upload", "file")
+    revision = library.list()["revision"]
+
+    path = page_database_path()
+    backup = isolated_storage / "page-backup.db"
+    path.rename(backup)
+    refresh_existing()
+    assert library.list(source="page_agent")["total"] == 5
+    backup.rename(path)
+
+    refresh_existing()
+    rows = library.list(source="page_agent")["items"]
+    saved_page = next(row for row in rows if row["kind"] == "page")
+    assert saved_page["source_id"] == str(kept["id"])
+    attachment, = [row for row in rows if row["kind"] == "image"]
+    assert attachment["parent_id"] == saved_page["id"]
+    assert attachment["id"] == legacy["id"] and attachment["labels"] == ["keep"]
+    assert all(row["source_id"] != str(deleted["id"]) for row in rows)
+    assert any(row["id"] == standalone["id"] for row in rows)
+    changes = library.list(source="page_agent", after=revision)["items"]
+    assert any(row["id"] == orphan["id"] and row["deleted"] for row in changes)
+    assert photo.is_file() and unposted.is_file()
+    revision = library.list()["revision"]
+    refresh_existing()
+    assert library.list()["revision"] == revision
+
+
 def test_legacy_tv_catalog_is_found_without_moving_it(isolated_storage):
     from autoyou_agents.media_agent.website.backend.store import data_root
 

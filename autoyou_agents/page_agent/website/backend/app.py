@@ -218,18 +218,9 @@ class PageFeedService:
         self.feed_items: list[Dict[str, Any]] = []
         self._next_id: int = 1
         try:
-            from shared.platform_runtime import get_config_dir
-            from pathlib import Path
-            module_dir = Path(__file__).resolve().parent
-            runtime_anchor = module_dir
-            for parent in module_dir.parents:
-                if (parent / "server.py").is_file() and (parent / "autoyou_agents").is_dir():
-                    runtime_anchor = parent
-                    break
-            config_dir = str(get_config_dir("AutoYou", anchor=runtime_anchor))
-
             from page_feed_db import PageFeedDB
-            self.db = PageFeedDB(db_path=os.path.join(config_dir, "page_feed.db"))
+            self.db = PageFeedDB()
+            config_dir = str(Path(self.db.db_path).parent)
         except Exception as e:
             self.db = None
             LOGGER.error(f"Failed to initialize page_feed.db: {e}")

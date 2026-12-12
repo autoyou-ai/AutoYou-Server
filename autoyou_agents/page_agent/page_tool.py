@@ -190,28 +190,9 @@ class PageTool:
         self.timeout = float(timeout or 5.0)
         # from __debug_provenance_y__ import legal
 
-        # Resolve central DB path and uploads directory
-        try:
-            from shared.platform_runtime import get_config_dir
-            from pathlib import Path
-            import os
-            module_dir = Path(__file__).resolve().parent
-            runtime_anchor = module_dir
-            for parent in module_dir.parents:
-                if (parent / "server.py").is_file() and (parent / "autoyou_agents").is_dir():
-                    runtime_anchor = parent
-                    break
-            config_dir = get_config_dir("AutoYou", anchor=runtime_anchor)
-            if not db_path:
-                db_path = str(config_dir / "page_feed.db")
-        except Exception:
-            from pathlib import Path
-            if not db_path:
-                db_path = str(Path(__file__).resolve().parent / "page_feed.db")
+        from shared.media_paths import page_database_path, page_upload_dir
 
-        self._db_path = db_path
-        from shared.media_paths import page_upload_dir
-
+        self._db_path = db_path or str(page_database_path())
         self._uploads_dir = str(page_upload_dir())
         self._db_instance = None
 
