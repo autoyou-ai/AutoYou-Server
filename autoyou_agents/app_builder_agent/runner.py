@@ -31,7 +31,7 @@ from autoyou_agents.shared_tools._subprocess_env import scrubbed_subprocess_env
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .broker import BROKER
-from .plan import BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, IMAGES, NATIVE_APP, RUNNER_USER_BIN, BuildPlan
+from .plan import BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, IMAGES, MAVEN_APP, NATIVE_APP, RUNNER_USER_BIN, BuildPlan
 from .services import SERVICE_VERSIONS, CompanionService, service_password
 from .source import BuildError, project_tar
 
@@ -56,6 +56,61 @@ PREVIEW_NETWORK_ENV = "AUTOYOU_APP_BUILDER_PREVIEW_NETWORK"
 RUNNER_USER = "1000:1000"
 NODE_TOOL_PREFIX = "/tmp/.local"
 NPM_REGISTRY = "https://registry.npmjs.org/"
+MAVEN_SETTINGS = "/tmp/autoyou-maven-settings.xml"
+MAVEN_PROXY_SETTINGS = """<settings><proxies><proxy>
+  <id>autoyou</id><active>true</active><protocol>http</protocol><host>{host}</host><port>8888</port>
+</proxy></proxies></settings>"""
+WRITE_MAVEN_SETTINGS = 'umask 077; printf "%s\\n" "$1" > "$2"'
+STAGE_MAVEN_APP = r'''
+scratch=$(mktemp /tmp/autoyou-maven-XXXXXXXX.java)
+trap 'rm -f -- "$scratch"' EXIT
+printf '%s\n' "$1" > "$scratch"
+java "$scratch" "$2"
+'''
+MAVEN_ARTIFACT_SELECTOR = '''
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.jar.JarFile;
+
+class SelectArtifact {
+    public static void main(String[] args) throws Exception {
+        var launchPath = Path.of(args[0]);
+        var candidates = new ArrayList<Path>();
+        var bootCandidates = new ArrayList<Path>();
+        try (var files = Files.newDirectoryStream(launchPath.getParent())) {
+            for (var path : files) {
+                var name = path.getFileName().toString();
+                if (path.equals(launchPath) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
+                        || !(name.endsWith(".jar") || name.endsWith(".war"))) {
+                    continue;
+                }
+                try (var archive = new JarFile(path.toFile(), false)) {
+                    var manifest = archive.getManifest();
+                    if (manifest == null) continue;
+                    var attributes = manifest.getMainAttributes();
+                    var main = attributes.getValue("Main-Class");
+                    if (main == null || main.isBlank()) continue;
+                    candidates.add(path);
+                    if (main.startsWith("org.springframework.boot.loader.") && attributes.getValue("Start-Class") != null) {
+                        bootCandidates.add(path);
+                    }
+                }
+            }
+        }
+        List<Path> outputs = bootCandidates.isEmpty() ? candidates : bootCandidates;
+        if (outputs.size() != 1) {
+            System.err.println("Expected one executable Maven archive in target. Specify the archive path if the project builds several.");
+            System.exit(1);
+        }
+        // Keep the launch link alongside the archive so relative class paths still resolve.
+        Files.deleteIfExists(launchPath);
+        Files.createSymbolicLink(launchPath, outputs.get(0).getFileName());
+    }
+}
+'''
 CONTAINER_LIMITS = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                     "--read-only", "--init", "--log-driver", "local",
                     "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--log-opt", "compress=false"]
@@ -761,6 +816,11 @@ class DockerRunner:
                                "--env", f"NUGET_PACKAGES={BUILD_CACHE_DIR}/nuget",
                                "--env", f"NUGET_HTTP_CACHE_PATH={BUILD_CACHE_DIR}/nuget-http",
                                "--env", f"ASPNETCORE_URLS=http://0.0.0.0:{plan.port}"]
+        elif plan.stack == "java":
+            paths.insert(1, "/opt/java/openjdk/bin")
+            runtime_options = ["--entrypoint", "", "--env", f"MAVEN_OPTS=-Duser.home=/tmp -Dmaven.repo.local={BUILD_CACHE_DIR}/maven",
+                               "--env", f"SERVER_PORT={plan.port}", "--env", "SERVER_ADDRESS=0.0.0.0",
+                               "--env", "SPRING_DOCKER_COMPOSE_ENABLED=false"]
         if plan.node_manager == "pnpm":
             runtime_options = [
                 "--env", f"PNPM_CONFIG_STORE_DIR={BUILD_CACHE_DIR}/pnpm",
@@ -877,6 +937,9 @@ class DockerRunner:
                        "--env", f"npm_config_registry={NPM_REGISTRY}"]
             if plan.stack == "go":
                 options.extend(["--env", f"GOPROXY=http://{relay_ip}:{GO_MODULE_PORT}"])
+            elif plan.stack == "java":
+                self._exec(plan, ["/bin/sh", "-eu", "-c", WRITE_MAVEN_SETTINGS, "maven-settings",
+                                  MAVEN_PROXY_SETTINGS.format(host=relay_ip), MAVEN_SETTINGS])
             elif plan.node_manager == "yarn":
                 options.extend(["--env", f"YARN_HTTPS_PROXY={proxy}", "--env", f"TMPDIR={BUILD_CACHE_DIR}",
                                 "--env", "YARN_NETWORK_CONCURRENCY=8"])
@@ -888,11 +951,16 @@ class DockerRunner:
                     update(stage, "Installing dependencies." if stage == "installing" else "Building the project.")
                     if stage == "building" and plan.stack == "rust":
                         argv = [*argv, "--profile", "dev"]
+                    if plan.stack == "java" and argv[0] == "mvn":
+                        argv = ["mvn", "--settings", MAVEN_SETTINGS, *argv[1:]]
                     self._exec(plan, argv, *options, workdir=plan.install_workdir if stage == "installing" else "", timeout=360)
             self._remove("container", self.relay)
         if plan.stack == "rust":
             self._exec(plan, ["install", "-m", "0700", "--", f"{BUILD_CACHE_DIR}/target/debug/{plan.build[3]}", NATIVE_APP])
-        if plan.stack in {"go", "rust", "dotnet"} or plan.node_manager in {"pnpm", "yarn"}:
+        if plan.stack == "java" and plan.run[:3] == ["java", "-jar", MAVEN_APP]:
+            self._exec(plan, ["/bin/sh", "-eu", "-c", STAGE_MAVEN_APP, "maven-artifact",
+                              MAVEN_ARTIFACT_SELECTOR, MAVEN_APP])
+        if plan.stack in {"go", "rust", "dotnet", "java"} or plan.node_manager in {"pnpm", "yarn"}:
             self._exec(plan, ["/bin/sh", "-eu", "-c", CLEAR_BUILD_CACHE, "build-cache", BUILD_CACHE_DIR])
         if plan.setup:
             update("configuring", "Running the project's setup commands.")
@@ -1014,6 +1082,8 @@ class DockerRunner:
                 paths = ("/openapi.json", "/swagger.json")
                 if plan.stack == "dotnet":
                     paths = (*paths, "/openapi/v1.json", "/swagger/v1/swagger.json")
+                elif plan.stack == "java":
+                    paths = (*paths, "/v3/api-docs")
                 if plan.openapi_path and plan.openapi_path not in paths:
                     paths = (plan.openapi_path, *paths)
                 schema_path = _published_openapi(port, paths, certificate_path, host)

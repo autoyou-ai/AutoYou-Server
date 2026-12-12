@@ -25,6 +25,7 @@ For a harness with access to the same AutoYou origin, import the [portable skill
 - Go web and command-line apps with `go.mod` and a main package at the root or a single command under `cmd/`.
 - Rust web and command-line apps with a Cargo binary at the project root. Projects with multiple declared binaries can set Cargo's `default-run`.
 - ASP.NET Core web apps and .NET 10 or 11 command-line projects. App Builder reads SDK-style project files, restores public NuGet dependencies, and saves the published app for restart. It honors a compatible SDK version pinned in `global.json`. In a repository with several runnable projects, document the intended app with `dotnet run --project` in the root README.
+- Maven projects with Java 17, 21, or 25, including Spring Boot web apps and command-line apps with a declared main class. App Builder builds the selected project with Maven Central dependencies and saves its executable JAR or WAR. It can select an app from the root Maven reactor, including a module named with `mvn -pl` or `./mvnw --projects` in the README. Spring Boot APIs can publish their schema at `/v3/api-docs`.
 - HTTP APIs with a JSON entry point or a published OpenAPI or Swagger document. App Builder generates operation choices and fields for documented path parameters, query parameters, and JSON request bodies. The custom request form can also send requests to the app.
 - Command-line tools with a working `--help` command. App Builder can install and verify a Python project with one console command declared in `pyproject.toml` and generate a website that accepts arguments and shows the output.
 
@@ -53,6 +54,8 @@ Web and command-line apps have a private Docker data volume at `/data`, availabl
 Go builds use the public Go module proxy and checksum database. Rust builds use crates.io. Go and Rust builds save the compiled executable in the prepared snapshot and use a separate compiler cache during the build. Dependencies from private module registries can be included in the submitted checkout as vendored dependencies.
 
 .NET builds use Microsoft's Linux SDK images and the public NuGet package endpoints. Applications run from their published DLL and restart from the saved publish output. An imported project can define local package sources for dependencies included in the checkout. For apps with no homepage, App Builder checks the standard ASP.NET Core and Swashbuckle OpenAPI routes to generate the operation form.
+
+Maven builds use the official Maven image with Eclipse Temurin and reach Maven Central through the build relay. App Builder looks for an executable archive in the selected project's `target` directory and prefers a single repackaged Spring Boot archive when the project also produces a thin JAR. The protected preview starts from the saved archive after a restart.
 
 In WSL, App Builder uses a configured local Docker engine. When the default Linux socket is absent, it can use Docker Desktop through the Windows Docker CLI on the distro's `PATH`. This requires Docker Desktop to publish loopback ports that the distro can reach. If the app relay is unreachable, enable the distro under **Settings > Resources > WSL Integration** or use a Docker engine inside the distro. [Docker Desktop WSL guide](https://docs.docker.com/desktop/features/wsl/#enable-docker-in-a-wsl-2-distribution)
 
@@ -102,10 +105,12 @@ Use `data_dirs` to specify different persistent folders for an app. Each entry i
 
 Use `services` to declare database dependencies. Each entry has a `kind` of `postgres` or `redis` and may set its local `name` and major `version`. PostgreSQL also accepts a `database` and a `user`. Supported major versions are PostgreSQL 14 through 18 and Redis 7 and 8. Use an empty list to override discovery.
 
-Use `runtime_version` to select Python 3.11, 3.12, or 3.13, Node 22, 24, or 26, Go 1.26 or 1.27, or Rust 1.99 or 1.100. App Builder recognizes supported versions in `.python-version`, `.nvmrc`, `.node-version`, `go.mod`, and Rust toolchain files. It also recognizes simple Node engine requirements such as `26.x`.
+Use `runtime_version` to select Python 3.11, 3.12, or 3.13, Node 22, 24, or 26, Go 1.26 or 1.27, Rust 1.99 or 1.100, or Java 17, 21, or 25. App Builder recognizes supported versions in `.python-version`, `.nvmrc`, `.node-version`, `go.mod`, Rust toolchain files, and Maven compiler properties. It also recognizes simple Node engine requirements such as `26.x`.
 
 Use `package_manager` to pin a Node package manager in a supplied plan, such as `pnpm@10.33.0`. pnpm and Yarn commands require this field. An integrity hash in the pin is verified during installation. Use `install_workdir` when a workspace needs dependency installation from a different directory. Both paths are relative to the project root.
 
 Go and Rust plans use `mode` `web` or `cli` and put `/work/.autoyou-app` first in `run`. For Go, set `build` to an array such as `["go", "build", "-o", "/work/.autoyou-app", "."]`. For Rust, use `["cargo", "build", "--bin", "app"]` with the project's binary name. App Builder copies the Cargo executable into the launch path.
+
+For Maven, set `stack` to `java` and use `["mvn", "--batch-mode", "-DskipTests", "package"]` for `build`. Set `run` to `["java", "-jar", "target/.autoyou-app.jar"]` to use automatic archive selection, or specify the project's actual archive path in that command. Use `workdir` for the app module when the executable resides in a subdirectory.
 
 An authenticated owner harness can send this same object as `plan` in its project submission or in a restart request for a failed build. App Builder checks the plan against the saved project and verifies the running result before adding it to Website Apps. A supplied plan uses zero local model requests.

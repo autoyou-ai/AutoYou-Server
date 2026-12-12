@@ -29,6 +29,8 @@ elif BUILD_STACK == "rust":
     PACKAGE_HOSTS = {"index.crates.io", "static.crates.io"}
 elif BUILD_STACK == "dotnet":
     PACKAGE_HOSTS = {"api.nuget.org", "globalcdn.nuget.org"}
+elif BUILD_STACK == "java":
+    PACKAGE_HOSTS = {"repo.maven.apache.org", "repo1.maven.org"}
 
 
 def public_addresses(records):

@@ -136,11 +136,13 @@ async def research_failure(plan: BuildPlan, error: str) -> str:
         (("healthy http", "connection refused", "address already"), "HTTP server binding host port"),
         (("failed building wheel", "compiler", "gcc"), "Linux wheels and build dependencies"),
         (("nu1101", "nu1301", "netsdk1045"), "NuGet restore or SDK target framework compatibility"),
+        (("invalid target release", "dependencyresolutionexception", "non-resolvable parent pom"),
+         "Maven dependency resolution and Java compiler compatibility"),
     ) if any(word in lowered for word in words)), "common dependency installation errors in Linux containers")
     # The query is entirely derived from a fixed vocabulary. README, private
     # repository names, machine paths and logs stay on the computer.
     ecosystem = {"python": "Python pip", "node": f"Node {plan.node_manager}", "go": "Go modules",
-                 "rust": "Rust Cargo", "dotnet": ".NET NuGet"}[plan.stack]
+                 "rust": "Rust Cargo", "dotnet": ".NET NuGet", "java": "Java Maven"}[plan.stack]
     query = f"{ecosystem} documentation {issue}"
     try:
         from autoyou_agents.internet_agent.internet_tool import internet_search

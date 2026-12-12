@@ -28,20 +28,28 @@ DOTNET_PUBLISH_DIR = "/work/.autoyou-publish"
 DOTNET_FRAMEWORK = re.compile(r"net(10\.0|11\.0)")
 DOTNET_SDK_VERSION = re.compile(r"(10\.0|11\.0)\.[1-9]\d{2}")
 DOTNET_PROJECT_TYPES = {".csproj", ".fsproj", ".vbproj"}
+MAVEN_APP = "target/.autoyou-app.jar"
+JAVA_VERSIONS = ("17", "21", "25")
+SPRING_WEB_STARTERS = {
+    "spring-boot-starter-web", "spring-boot-starter-webmvc", "spring-boot-starter-webflux",
+    "spring-boot-starter-websocket", "spring-boot-starter-jersey", "spring-boot-starter-data-rest",
+}
 RUST_TOOLCHAINS = {"1.99": "1.99.1", "1.100": "1.100.1"}
 IMAGE_PATTERNS = {
     "python": "python:{}-slim-bookworm", "node": "node:{}-bookworm-slim",
     "go": "golang:{}-bookworm", "rust": "rust:{}-slim-bookworm",
-    "dotnet": "mcr.microsoft.com/dotnet/sdk:{}",
+    "dotnet": "mcr.microsoft.com/dotnet/sdk:{}", "java": "maven:3-eclipse-temurin-{}-noble",
 }
 IMAGES = {stack: IMAGE_PATTERNS[stack].format(version) for stack, version in
-          {"python": "3.12", "node": "22", "go": "1.27", "rust": RUST_TOOLCHAINS["1.100"], "dotnet": "10.0"}.items()}
+          {"python": "3.12", "node": "22", "go": "1.27", "rust": RUST_TOOLCHAINS["1.100"],
+           "dotnet": "10.0", "java": "21"}.items()}
 VERSIONS = {"python": {"3.11", "3.12", "3.13"}, "node": {"22", "24", "26"},
-            "go": {"1.26", "1.27"}, "rust": set(RUST_TOOLCHAINS), "dotnet": {"10.0", "11.0"}}
+            "go": {"1.26", "1.27"}, "rust": set(RUST_TOOLCHAINS), "dotnet": {"10.0", "11.0"},
+            "java": set(JAVA_VERSIONS)}
 EXECUTABLES = {
     "python": {"python", "python3", "pip", "pip3"}, "node": {"node", "npm", "npx", "pnpm", "yarn"},
     "go": {"go", NATIVE_APP}, "rust": {"cargo", NATIVE_APP},
-    "dotnet": {"dotnet"},
+    "dotnet": {"dotnet"}, "java": {"mvn", "java"},
 }
 MAX_MODEL_CALLS = 2
 MODES = ("web", "static", "cli")
@@ -98,7 +106,7 @@ PLAN_FORMAT = {
 REPAIR_FORMAT = {**PLAN_FORMAT, "required": []}
 README_NAMES = {"readme", "readme.md", "readme.markdown", "readme.rst", "readme.txt"}
 DOCUMENT_NAMES = {"package.json", "requirements.txt", "pyproject.toml", "dockerfile", "go.mod", "cargo.toml",
-                  "rust-toolchain.toml", "global.json", "directory.build.props"}
+                  "rust-toolchain.toml", "global.json", "directory.build.props", "pom.xml"}
 HTTP_PATH = re.compile(r"/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]*")
 RUST_BINARY_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,79}")
 BIND_ADDRESS = re.compile(r"[\"`](?:0\.0\.0\.0|127\.0\.0\.1|localhost|\[::\])?:(\d{4,5})[\"`]")
@@ -132,6 +140,9 @@ UVICORN_CHOICES = {"--lifespan": {"auto", "on", "off"},
                    "--log-level": {"critical", "error", "warning", "info", "debug", "trace"}}
 README_DOTNET_PROJECT = re.compile(
     r"""\bdotnet[ \t]+run[ \t]+--project[= \t]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s`;&|]+))"""
+)
+README_MAVEN_PROJECT = re.compile(
+    r"""\bmvnw?(?:\.cmd)?[ \t]+[^\r\n`;&|]*?(?<!\S)(?:-pl|--projects)[= \t]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s`;&|]+))"""
 )
 PACKAGE_MANAGER = re.compile(
     r"(npm|pnpm|yarn)@([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[A-Za-z0-9.-]{1,40})?)"
@@ -247,6 +258,10 @@ class BuildPlan:
             raise BuildError(f"Go and Rust web or CLI plans must run the compiled app at {NATIVE_APP}.")
         if plan.stack == "dotnet" and plan.mode == "static":
             raise BuildError(".NET projects must use a web or CLI plan.")
+        if plan.stack == "java" and plan.mode == "static":
+            raise BuildError("Maven projects must use a web or CLI plan.")
+        if plan.stack == "java" and plan.run[:3] == ["java", "-jar", MAVEN_APP] and not plan.build:
+            raise BuildError("Building the project is required to select an executable Maven archive.")
         if plan.stack == "go" and (plan.build[:2] != ["go", "build"]
                                    or ("-o", NATIVE_APP) not in zip(plan.build, plan.build[1:])):
             raise BuildError(f"Go plans must build with go build -o {NATIVE_APP}.")
@@ -784,7 +799,7 @@ def _rust_plan(source: Path) -> BuildPlan | None:
                      port=_native_port(code), runtime_version=toolchain)
 
 
-def _dotnet_xml(path: Path) -> ET.Element | None:
+def _project_xml(path: Path) -> ET.Element | None:
     try:
         text = read_text(path, 64_000)
         if "<!DOCTYPE" not in text.upper():
@@ -817,7 +832,7 @@ def _dotnet_config(source: Path, directory: Path, filename: str) -> Path | None:
 
 
 def _dotnet_app_plan(source: Path, project: Path) -> BuildPlan | None:
-    element = _dotnet_xml(project)
+    element = _project_xml(project)
     if element is None or element.tag.rsplit("}", 1)[-1] != "Project":
         return None
     sdk = element.get("Sdk", "")
@@ -825,7 +840,7 @@ def _dotnet_app_plan(source: Path, project: Path) -> BuildPlan | None:
         return None
     web = sdk == "Microsoft.NET.Sdk.Web"
     props = _dotnet_config(source, project.parent, "Directory.Build.props")
-    values = _dotnet_properties(_dotnet_xml(props)) if props else {}
+    values = _dotnet_properties(_project_xml(props)) if props else {}
     values.update(_dotnet_properties(element))
     if values.get("IsTestProject", "").lower() == "true" or values.get(
         "OutputType", "Exe" if web else "Library"
@@ -876,6 +891,112 @@ def _dotnet_plan(source: Path) -> BuildPlan | None:
                       README_DOTNET_PROJECT.findall(_readme_setup(readme)) for ref in groups if ref}
         documented = [plan for path, plan in candidates if path.relative_to(source).as_posix() in references
                       or plan.workdir in references]
+        if documented:
+            return documented[0] if len(documented) == 1 else None
+    web = [plan for _, plan in candidates if plan.mode == "web"]
+    return web[0] if len(web) == 1 else None
+
+
+def _maven_projects(source: Path) -> dict[Path, ET.Element]:
+    projects = {}
+    visited = set()
+    pending = [source]
+    while pending:
+        directory = pending.pop()
+        if directory in visited:
+            continue
+        visited.add(directory)
+        project = _project_xml(directory / "pom.xml")
+        if project is None or project.tag.rsplit("}", 1)[-1] != "project":
+            continue
+        projects[directory] = project
+        for module in project.findall("./{*}modules/{*}module"):
+            name = (module.text or "").strip()
+            try:
+                path = directory / _project_directory(name)
+            except BuildError:
+                continue
+            if "," not in name:
+                pending.append(path)
+    return projects
+
+
+def _maven_parents(directory: Path, projects: dict[Path, ET.Element]) -> list[ET.Element]:
+    parents = []
+    visited = {directory}
+    project = projects[directory]
+    while (parent := project.find("{*}parent")) is not None:
+        relative = parent.findtext("{*}relativePath", "../pom.xml").strip()
+        if not relative:
+            break
+        path = (directory / relative).resolve()
+        if path.name != "pom.xml" or path.parent in visited or path.parent not in projects:
+            break
+        directory = path.parent
+        project = projects[directory]
+        if any(project.findtext(f"{{*}}{key}", project.findtext(f"./{{*}}parent/{{*}}{key}", "")).strip()
+               != parent.findtext(f"{{*}}{key}", "").strip() for key in ("groupId", "artifactId", "version")):
+            break
+        visited.add(directory)
+        parents.append(project)
+    return parents
+
+
+def _maven_app_plan(source: Path, directory: Path, projects: dict[Path, ET.Element]) -> BuildPlan | None:
+    project = projects[directory]
+    if project.findtext("{*}packaging", "jar").strip() not in {"jar", "war"}:
+        return None
+    parents = _maven_parents(directory, projects)
+    plugins = project.findall("./{*}build/{*}plugins/{*}plugin") + [
+        plugin for parent in parents for plugin in parent.findall("./{*}build/{*}plugins/{*}plugin")
+        if plugin.findtext("{*}inherited", "true").strip() != "false"
+    ]
+    boot = any(plugin.findtext("{*}artifactId", "").strip() == "spring-boot-maven-plugin" for plugin in plugins)
+    executable = any(
+        plugin.findtext("{*}artifactId", "").strip() in {"maven-jar-plugin", "maven-shade-plugin", "maven-assembly-plugin"}
+        and plugin.find(".//{*}mainClass") is not None for plugin in plugins
+    )
+    if not boot and not executable:
+        return None
+    dependencies = {dependency.findtext("{*}artifactId", "").strip()
+                    for element in (project, *parents) for dependency in element.findall("./{*}dependencies/{*}dependency")
+                    if dependency.findtext("{*}scope", "").strip() not in {"test", "provided"}}
+    mode = "web" if boot and SPRING_WEB_STARTERS.intersection(dependencies) else "cli"
+    properties = {item.tag.rsplit("}", 1)[-1]: (item.text or "").strip()
+                  for element in (*reversed(parents), project) for item in element.findall("./{*}properties/*")}
+    version = next((properties[key] for key in ("maven.compiler.release", "java.version", "maven.compiler.target",
+                                               "maven.compiler.source") if properties.get(key)), "21")
+    if version.startswith("${") and version.endswith("}"):
+        version = properties.get(version[2:-1], "21")
+    match = re.fullmatch(r"(?:1\.)?(\d{1,2})", version)
+    if match is None:
+        return None
+    runtime = next((major for major in JAVA_VERSIONS if int(major) >= int(match[1])), "")
+    if not runtime:
+        return None
+    workdir = directory.relative_to(source).as_posix()
+    if len(workdir) > MAX_ARGUMENT_LENGTH - len("./"):
+        return None
+    build = ["mvn", "--batch-mode", "--no-transfer-progress", "-DskipTests"]
+    if workdir != ".":
+        build.extend(["--file", "/work/pom.xml", "--projects", f"./{workdir}", "--also-make"])
+    return BuildPlan("java", mode, workdir=workdir, install=[], build=[*build, "clean", "package"],
+                     run=["java", "-jar", MAVEN_APP], runtime_version=runtime)
+
+
+def _maven_plan(source: Path) -> BuildPlan | None:
+    if not (source / "pom.xml").is_file():
+        return None
+    source = source.resolve()
+    projects = _maven_projects(source)
+    candidates = [(path, plan) for path in projects if (plan := _maven_app_plan(source, path, projects))]
+    if len(candidates) == 1:
+        return candidates[0][1]
+    if candidates and (readme := _readme(source)):
+        selectors = {ref.replace("\\", "/").removeprefix("./").rstrip("/") for groups in
+                     README_MAVEN_PROJECT.findall(_readme_setup(readme)) for ref in groups if ref}
+        documented = [plan for path, plan in candidates if plan.workdir in selectors
+                      or ":" + projects[path].findtext("{*}artifactId", "").strip() in selectors]
         if documented:
             return documented[0] if len(documented) == 1 else None
     web = [plan for _, plan in candidates if plan.mode == "web"]
@@ -971,7 +1092,7 @@ def _detect_plan(source: Path) -> BuildPlan | None:
                 default_install = ["python", "-m", "pip", "install", "uvicorn", kind.lower()]
             return BuildPlan("python", "web", install=install or default_install, run=run,
                              runtime_version=_python_runtime(source, metadata), openapi_path=schema_path)
-    for detect_native in (_go_plan, _rust_plan, _dotnet_plan):
+    for detect_native in (_go_plan, _rust_plan, _dotnet_plan, _maven_plan):
         if plan := detect_native(source):
             return plan
     if plan := _gitlab_pages_plan(source):
@@ -1068,6 +1189,10 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
     )
     if prior is not None:
         prompt += " Return only the fields that need to change. Omit commands that should stay the same."
+    if "pom.xml" in context or (prior and prior.stack == "java"):
+        prompt += (f" For Maven use stack java, mvn package, and java -jar {MAVEN_APP} to launch a single "
+                   "executable archive from target. An explicit archive path can select another output. "
+                   "Use a Java runtime version of 17, 21, or 25.")
     diagnostics = {"error": error[-2400:], "research": research[:1200],
                    "failed_plan": excerpt_text(json.dumps(prior.to_dict(), ensure_ascii=False), 500) if prior else ""}
     try:

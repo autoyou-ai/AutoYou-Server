@@ -24,7 +24,7 @@ from yarl import URL
 
 from autoyou_agents.app_builder_agent import broker, browser_assets, builds, public_https, runner as runtime, source
 from autoyou_agents.app_builder_agent.plan import (
-    BUILD_CACHE_DIR, DOTNET_PUBLISH_DIR, NATIVE_APP, BuildPlan, InvalidModelPlan, detect_plan, suggested_plan,
+    BUILD_CACHE_DIR, DOTNET_PUBLISH_DIR, MAVEN_APP, NATIVE_APP, BuildPlan, InvalidModelPlan, detect_plan, suggested_plan,
 )
 from autoyou_agents.app_builder_agent.runner import PREVIEW_NETWORK_ENV, AppEndpoint, DockerRunner
 from autoyou_agents.app_builder_agent.services import CompanionService, service_password
@@ -1038,6 +1038,120 @@ def test_dotnet_detector_selects_a_portable_application(tmp_path, framework, out
     else:
         assert plan.mode == mode and plan.image == "mcr.microsoft.com/dotnet/sdk:11.0"
         assert plan.run == ["dotnet", f"{DOTNET_PUBLISH_DIR}/Fixture.dll"]
+
+
+def maven_reactor_files():
+    project = """<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>"""
+    parent = """<parent>
+    <groupId>example.fixture</groupId><artifactId>reactor</artifactId><version>1.0.0</version>
+    <relativePath>{}</relativePath>
+  </parent>"""
+    return {
+        "pom.xml": f"""{project}
+  <parent>
+    <groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId>
+    <version>3.5.7</version><relativePath/>
+  </parent>
+  <groupId>example.fixture</groupId><artifactId>reactor</artifactId><version>1.0.0</version>
+  <packaging>pom</packaging>
+  <properties><java.version>21</java.version></properties>
+  <modules><module>shared</module><module>apps/web</module></modules>
+</project>""",
+        "shared/pom.xml": f"""{project}
+  {parent.format('../pom.xml')}
+  <artifactId>shared</artifactId>
+</project>""",
+        "apps/web/pom.xml": f"""{project}
+  {parent.format('../../pom.xml')}
+  <artifactId>web</artifactId>
+  <dependencies>
+    <dependency><groupId>example.fixture</groupId><artifactId>shared</artifactId><version>1.0.0</version></dependency>
+    <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>
+  </dependencies>
+  <build>
+    <finalName>custom-name</finalName>
+    <plugins>
+      <plugin>
+        <artifactId>maven-jar-plugin</artifactId>
+        <configuration><archive><manifest><mainClass>example.fixture.App</mainClass></manifest></archive></configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId>
+        <configuration><classifier>boot</classifier></configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>""",
+        "shared/src/main/java/example/fixture/Message.java": """package example.fixture;
+
+public class Message {
+  public static String text() { return "Spring Boot fixture"; }
+}
+""",
+        "apps/web/src/main/java/example/fixture/App.java": '''package example.fixture;
+
+import java.util.Map;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@SpringBootApplication
+@RestController
+public class App {
+  public static void main(String[] args) { SpringApplication.run(App.class, args); }
+
+  @GetMapping("/message")
+  public Map<String, String> message() { return Map.of("message", Message.text()); }
+
+  @GetMapping(value = "/v3/api-docs", produces = "application/json")
+  public String schema() {
+    return """
+      {"openapi":"3.0.3","info":{"title":"Fixture API","version":"1.0"},
+       "paths":{"/message":{"get":{"responses":{"200":{"description":"OK"}}}}}}
+      """;
+  }
+}
+''',
+    }
+
+
+def test_maven_reactor_prefers_the_documented_runnable_module(tmp_path):
+    files = maven_reactor_files()
+    files["pom.xml"] = files["pom.xml"].replace("</modules>", "<module>apps/other</module></modules>")
+    files["apps/other/pom.xml"] = files["apps/web/pom.xml"].replace("<artifactId>web<", "<artifactId>other<")
+    for name, contents in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding="ascii")
+    assert detect_plan(tmp_path) is None
+    (tmp_path / "README.md").write_text("## Run\n\n`./mvnw --projects :web --also-make package`\n", encoding="ascii")
+
+    plan = detect_plan(tmp_path)
+    assert (plan.stack, plan.mode, plan.workdir, plan.image) == (
+        "java", "web", "apps/web", "maven:3-eclipse-temurin-21-noble",
+    )
+    assert plan.build[4:] == ["--file", "/work/pom.xml", "--projects", "./apps/web", "--also-make", "clean", "package"]
+    assert plan.run == ["java", "-jar", MAVEN_APP] and plan.auto_port
+    assert BuildPlan.parse(plan.to_dict(), tmp_path) == plan
+
+
+def test_maven_cli_requires_an_executable_jar_declaration(tmp_path):
+    pom = tmp_path / "pom.xml"
+    properties = "<properties><jdk>25</jdk><maven.compiler.release>${jdk}</maven.compiler.release></properties>"
+    pom.write_text(f"<project>{properties}</project>", encoding="ascii")
+    assert detect_plan(tmp_path) is None
+    pom.write_text(f"""<project>{properties}
+      <build><plugins><plugin><artifactId>maven-jar-plugin</artifactId>
+      <configuration><archive><manifest><mainClass>example.fixture.Main</mainClass></manifest></archive></configuration>
+      </plugin></plugins></build></project>""", encoding="ascii")
+
+    plan = detect_plan(tmp_path)
+    assert plan.mode == "cli" and plan.image == "maven:3-eclipse-temurin-25-noble"
+    assert plan.run == ["java", "-jar", MAVEN_APP] and not plan.auto_port
+    with pytest.raises(source.BuildError, match="required to select"):
+        BuildPlan.parse({**plan.to_dict(), "build": []}, tmp_path)
 
 
 def test_missing_wsl_docker_integration_reports_how_to_enable_the_engine(monkeypatch):
@@ -2718,7 +2832,7 @@ cache.connect().then(() => {
 
 
 @pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
-@pytest.mark.parametrize("stack", ["go", "rust", "dotnet-web", "dotnet-api", "dotnet-cli"])
+@pytest.mark.parametrize("stack", ["go", "rust", "dotnet-web", "dotnet-api", "dotnet-cli", "java-api"])
 def test_compiled_apps_use_public_dependencies_and_restore_without_the_compiler(tmp_path, monkeypatch, stack):
     project = tmp_path / "compiled-fixture"
     project.mkdir()
@@ -2747,6 +2861,8 @@ fn main() {
     else { println!("{}", STANDARD.encode(input)); }
 }
 ''', encoding="ascii")
+    elif stack == "java-api":
+        files = maven_reactor_files()
     else:
         web = stack in {"dotnet-web", "dotnet-api"}
         app = project / "src" / "Web" if web else project
@@ -2805,11 +2921,16 @@ else {
             preview = re.search(r'<iframe[^>]+src="([^"]+)"', launched.text)[1].removeprefix("/agent/app_builder_agent")
             expected = 'Go fixture 00000000-0000-0000-0000-000000000000' if stack == "go" else '.NET fixture "NuGet"'
             assert expected in client.get(preview).text
-        elif stack == "dotnet-api":
-            assert 'data-schema="/openapi/v1.json"' in launched.text
+        elif stack in {"dotnet-api", "java-api"}:
+            schema_path, label = ("/v3/api-docs", "Spring Boot fixture") if stack == "java-api" else (
+                "/openapi/v1.json", "ASP.NET fixture",
+            )
+            assert f'data-schema="{schema_path}"' in launched.text
             preview = re.search(r'data-preview="([^"]+)"', launched.text)[1].removeprefix("/agent/app_builder_agent")
-            assert "/message" in client.get(preview + "openapi/v1.json").json()["paths"]
-            assert client.get(preview + "message").json() == {"message": "ASP.NET fixture"}
+            assert "/message" in client.get(preview + schema_path.lstrip("/")).json()["paths"]
+            assert client.get(preview + "message").json() == {"message": label}
+            if stack == "java-api":
+                assert client.get(preview + "message", headers=SHARED_REMOTE).status_code == 404
         else:
             assert 'id="run-form"' in launched.text
             response = client.post(path + "/invoke", json={"arguments": '"fixture output"'})
@@ -2819,11 +2940,18 @@ else {
         raise source.BuildError("Cold recovery must use the prepared executable")
 
     with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
-        created = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+        if stack == "java-api":
+            payload = folder_upload({f"Java fixture/{name}": text.encode("ascii") for name, text in files.items()})
+            created = client.post("/api/builds", json={"kind": "upload", "source": "Java fixture", "size": len(payload)})
+        else:
+            created = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
         assert created.status_code == 202
         path = f"/api/builds/{created.json()['id']}"
         try:
-            job = wait_ready(client, path, seconds=180)
+            if stack == "java-api":
+                assert client.put(path + "/upload?offset=0", content=payload).json() == {"uploaded": len(payload)}
+                assert client.post(path + "/finish").status_code == 202
+            job = wait_ready(client, path, seconds=540 if stack == "java-api" else 180)
             assert job["model_calls"] == 0
             assert manager.read(job["id"])["prepared_build"]
             check_app(client, job, path)
