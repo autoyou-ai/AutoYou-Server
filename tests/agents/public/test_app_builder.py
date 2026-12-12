@@ -24,7 +24,7 @@ from starlette.websockets import WebSocketDisconnect
 from yarl import URL
 
 from autoyou_agents.app_builder_agent import broker, browser_assets, builds, public_https, runner as runtime, source
-from autoyou_agents.app_builder_agent.container_plan import ContainerPlan
+from autoyou_agents.app_builder_agent.container_plan import ContainerPlan, published_app_environment, published_app_secrets
 from autoyou_agents.app_builder_agent.fastapi_project import credentials as fastapi_credentials
 from autoyou_agents.app_builder_agent.php_runtime import PHP_RUN
 from autoyou_agents.app_builder_agent.plan import (
@@ -78,6 +78,55 @@ def test_preview_rebases_absolute_urls_for_the_private_upstream():
     assert 'action="/preview/submit"' in preview and 'src="/preview/image.png"' in preview
     assert 'href="http://fixture-relay:8081/unrelated"' in preview
     assert 'href="https://fixture-relay:8080@example.invalid/file"' in preview
+
+
+def test_preview_scopes_turbopack_bootstrap_urls():
+    document = (
+        r'<head><script src="/_next/static/chunks/turbopack-fixture.js"></script></head>'
+        r'<script>self.__next_f.push([1,"4:I[0,[\"/_next/static/chunks/fixture.js\"],\"default\"]\n"])</script>'
+        r'<script>const example = "/_next/static/chunks/reference.js";</script>'
+    )
+    preview = website._preview_html(document, "/preview/", "/")
+    assert 'const nextChunks="/_next/";' in preview
+    assert 'src="/preview/_next/static/chunks/turbopack-fixture.js"' in preview
+    assert r'\"/preview/_next/static/chunks/fixture.js\"' in preview
+    assert 'const example = "/_next/static/chunks/reference.js";' in preview
+
+
+def test_preview_rebases_flight_assets_without_changing_length_framed_rows():
+    binary = b'other data\nf:"/_next/static/chunks/literal.js"\n'
+    framed = b"3:T" + format(len(binary), "x").encode("ascii") + b"," + binary
+    content = (
+        b'1:"/_next/static/chunks/entry.js"\n'
+        b'2:I[0,["/_next/static/chunks/import.js"],"default"]\n'
+        + framed
+        + b'4:[["$","script",null,{"src":"/_next/static/chunks/lazy.js","label":"/_next/static/literal"}]]\n'
+    )
+    result = website._rewrite_next_flight(content, "/preview/")
+    assert result == (
+        b'1:"/preview/_next/static/chunks/entry.js"\n'
+        b'2:I[0,["/preview/_next/static/chunks/import.js"],"default"]\n'
+        + framed
+        + b'4:[["$","script",null,{"src":"/preview/_next/static/chunks/lazy.js","label":"/_next/static/literal"}]]\n'
+    )
+    assert website._rewrite_next_flight(result, "/preview/") == result
+    malformed = b'1:"/_next/static/chunks/entry.js"\n2:Tff,short'
+    assert website._rewrite_next_flight(malformed, "/preview/") == malformed
+
+
+def test_preview_redirects_next_location_writes_without_editing_literals():
+    prefix = (
+        b'const text = "window.location.href=literal";\n'
+        b'const template = `window.location.href=text`;\n'
+        b'const expression = /window.location.href=literal/;\n'
+        b'// window.location.href=comment\n'
+        b'object.window.location.href="/other";\n'
+        b'if (window.location.href==="/already") {};\n'
+    )
+    direct = b'window.location.href=(useElsewhere,"/login");'
+    result = website._rewrite_next_navigation(prefix + direct)
+    assert result == prefix + b'window.__autoyouPreviewRedirect.href=(useElsewhere,"/login");'
+    assert website._rewrite_next_navigation(result) == result
 
 
 def test_docker_jobs_use_the_mounted_user_data_directory(tmp_path, monkeypatch):
@@ -134,6 +183,96 @@ volumes:
                                            {"SITE_TITLE": "Synthetic notes", "DEBUG": "false"}, "1200:1201", ["serve", "--no-telemetry"])
     (tmp_path / "data").mkdir()
     assert detect_plan(tmp_path) is None
+
+
+PUBLISHED_COMPOSE = """
+services:
+  app:
+    image: ghcr.io/example/notes:stable
+    ports: ["9090:3000"]
+    depends_on:
+      db: {condition: service_healthy}
+      cache: {condition: service_started}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/api/health"]
+    environment:
+      DATABASE_URL: postgresql://fixture:synthetic-default@db:5432/notes?schema=public
+      REDIS_URL: redis://cache:6379/2
+      APP_SECRET: ${APP_SECRET:?Set a secret}
+      TWO_FACTOR_ENCRYPTION_KEY: replace-me-with-a-64-character-hex-string
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+  db:
+    image: postgres:15-alpine
+    volumes: ["pg-data:/var/lib/postgresql/data"]
+    environment:
+      POSTGRES_USER: fixture
+      POSTGRES_DB: notes
+      POSTGRES_PASSWORD: synthetic-default
+  cache:
+    image: redis:7-alpine
+    volumes: ["cache-data:/data"]
+volumes:
+  pg-data:
+  cache-data:
+"""
+
+
+def test_compose_published_app_manages_database_cache_and_secrets(tmp_path):
+    (tmp_path / "compose.yaml").write_text(PUBLISHED_COMPOSE, encoding="utf-8")
+    plan = detect_plan(tmp_path)
+    assert plan and plan.stack == "container" and plan.port == 3000
+    assert plan.health_path == "/api/health"
+    assert plan.services == [CompanionService("postgres", "db", "15", "notes", "fixture"),
+                             CompanionService("redis", "cache", "7")]
+    assert plan.container.generate_secrets == ["APP_SECRET", "TWO_FACTOR_ENCRYPTION_KEY"]
+    assert plan.container.environment == {
+        "DATABASE_URL": "postgresql://db:5432/notes?schema=public", "REDIS_URL": "redis://cache:6379/2", "LOG_LEVEL": "info",
+    }
+    assert "synthetic-default" not in json.dumps(plan.to_dict())
+    restored = BuildPlan.parse(plan.to_dict(), tmp_path)
+    assert (restored.container, restored.services, restored.health_path) == (plan.container, plan.services, plan.health_path)
+    postgres, redis = plan.services
+    env = published_app_environment(plan.container.environment,
+                                    {**postgres.app_environment("synthetic-db"), **redis.app_environment("synthetic-redis")})
+    assert env["DATABASE_URL"] == "postgresql://fixture:synthetic-db@db:5432/notes?schema=public&sslmode=disable"
+    assert env["REDIS_URL"] == "redis://:synthetic-redis@cache:6379/2"
+    assert "APP_SECRET" not in env
+
+
+def test_compose_published_app_reads_only_project_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET", "synthetic-host-secret")
+    monkeypatch.setenv("LOG_LEVEL", "error")
+    file = tmp_path / "compose.yaml"
+    file.write_text(PUBLISHED_COMPOSE.replace("POSTGRES_DB: notes", "POSTGRES_DB: ${PROJECT_DB}"), encoding="utf-8")
+    (tmp_path / ".env").write_text("APP_SECRET=synthetic-project-secret\nPROJECT_DB=notes\n", encoding="utf-8")
+    plan = detect_plan(tmp_path)
+    assert plan and plan.services[0].database == "notes"
+    assert plan.container.environment["LOG_LEVEL"] == "info"
+    assert plan.container.environment["APP_SECRET"] == "synthetic-project-secret"
+    assert plan.container.generate_secrets == ["TWO_FACTOR_ENCRYPTION_KEY"]
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("pg-data:/var/lib/postgresql/data", "/var/run/docker.sock:/var/lib/postgresql/data"),
+    ("cache: {condition: service_started}", "other: {condition: service_started}"),
+    ("image: redis:7-alpine", "image: example/background:stable"),
+    ("db:5432/notes?schema=public", "db:5432/notes?host=example.test"),
+    ("db:5432/notes?schema=public", "external.example.test:5432/notes?schema=public"),
+])
+def test_compose_published_app_requires_private_supported_services(tmp_path, old, new):
+    (tmp_path / "compose.yaml").write_text(PUBLISHED_COMPOSE.replace(old, new), encoding="utf-8")
+    assert detect_plan(tmp_path) is None
+
+
+def test_published_compose_secrets_survive_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(tmp_path))
+    names = ["APP_SECRET", "TWO_FACTOR_ENCRYPTION_KEY"]
+    with pytest.raises(source.BuildError, match="needs its original secrets"):
+        published_app_secrets(tmp_path, names, restoring=True)
+    secrets = published_app_secrets(tmp_path, names, restoring=False)
+    assert set(secrets) == set(names)
+    assert len(set(secrets.values())) == 2 and all(re.fullmatch(r"[a-f0-9]{64}", value) for value in secrets.values())
+    assert published_app_secrets(tmp_path, names, restoring=True) == secrets
 
 
 @pytest.mark.parametrize("arguments", [

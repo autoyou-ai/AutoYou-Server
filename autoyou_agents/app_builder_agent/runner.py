@@ -34,7 +34,8 @@ from autoyou_agents.shared_tools._subprocess_env import scrubbed_subprocess_env
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .broker import BROKER
-from .container_plan import data_mounts, image_repository, public_image, runtime_user
+from .container_plan import (SECRET_NAMES, data_mounts, image_repository, public_image, published_app_environment,
+                             published_app_secrets, runtime_user)
 from .fastapi_project import ADAPT_FRONTEND, INITIAL_EMAIL, credentials
 from .php_runtime import LARAVEL_APP_KEY, LARAVEL_INITIALIZE, PHP_RECIPE_LABEL, php_image_recipe
 from .plan import (BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, DEFAULT_IMAGE_VERSIONS, IMAGES, MAVEN_APP, NATIVE_APP,
@@ -483,6 +484,7 @@ class DockerRunner:
         self.frontend_name = f"{self.name}-frontend"
         self.frontend_archive = ""
         self.container_cache: dict[str, str] = {}
+        self.container_secrets: tuple[str, ...] = ()
         self.prepared_frontend: FrontendPlan | None = None
         self.network = f"{self.name}-net"
         self.data_volume = f"{self.name}-data"
@@ -985,8 +987,12 @@ class DockerRunner:
         if not isinstance(volumes, dict):
             raise BuildError("Docker did not report valid image data directories.")
         targets = data_mounts(list(dict.fromkeys([*container.mounts, *volumes])))
-        if cache is not None and targets and self._inspect("volume", self.data_volume, "{{.Name}}") is None:
-            raise BuildError("The published app's saved data volume is missing.")
+        if cache is not None:
+            volumes = [f"{self.name}-{service.kind}-data" for service in plan.services or ()]
+            if targets:
+                volumes.append(self.data_volume)
+            if any(self._inspect("volume", name, "{{.Name}}") is None for name in volumes):
+                raise BuildError("A saved data volume for the published app is missing.")
         owner = container.user
         environment = {}
         if not owner:
@@ -995,11 +1001,16 @@ class DockerRunner:
             except BuildError:
                 owner = RUNNER_USER
                 environment["HOME"] = "/tmp"
+        generated = published_app_secrets(workspace, container.generate_secrets, restoring=cache is not None)
         self.clean()
         mounts = self._published_data(targets, owner)
         self._create_network()
-        environment.update(container.environment)
-        environment.update(self._ensure_services(plan, workspace))
+        environment.update(published_app_environment(container.environment, self._ensure_services(plan, workspace)))
+        environment.update(generated)
+        self.container_secrets = tuple(sorted(
+            {value for name, value in environment.items() if value and (name in SECRET_NAMES or name.endswith("PASSWORD"))},
+            key=len, reverse=True,
+        ))
         with tempfile.TemporaryDirectory(prefix="autoyou-container-env-") as directory:
             env_file = Path(directory) / "container.env"
             env_file.write_text("".join(f"{name}={value}\n" for name, value in environment.items()), encoding="utf-8")
@@ -1421,6 +1432,8 @@ class DockerRunner:
                       self._exec(plan, ["tail", "-c", "2000", "/tmp/autoyou-serve.log"]))
         except BuildError:
             detail = ""
+        for secret in self.container_secrets:
+            detail = detail.replace(secret, "[redacted]")
         return BuildError(f"The project did not serve a healthy HTTP response on port {port}. {hint} {detail}".strip())
 
     def launch(self, plan: BuildPlan, workspace: Path, *, relay_image: str = IMAGES["python"]) -> AppEndpoint:

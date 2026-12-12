@@ -1443,8 +1443,8 @@ def _detect_plan(source: Path) -> BuildPlan | None:
         return deployment
     readme = _readme(source)
     if published := container_deployment(source, _readme_setup(readme) if readme else ""):
-        container, port = published
-        return BuildPlan("container", "web", port=port, services=[], container=container)
+        return BuildPlan("container", "web", port=published.port, services=published.services,
+                         health_path=published.health_path, container=published.container)
 
     package = _json_file(source / "package.json")
     php = _php_plan(source, package)

@@ -47,13 +47,25 @@ PREVIEW_HEADERS = {
 }
 MAX_APP_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_SOCKET_MESSAGE_BYTES = 2 * 1024 * 1024
+MAX_NEXT_SCRIPT_BYTES = 2 * 1024 * 1024
 PREVIEW_STORAGE_LIMIT = 32 * 1024
 PREVIEW_STORAGE_ROUTE = "__autoyou_storage"
 APP_AUTHORIZATION_HEADER = "x-autoyou-app-authorization"
 APP_BEARER = re.compile(r"Bearer [A-Za-z0-9._~+/-]{1,4096}={0,2}", re.I)
+TURBOPACK_SCRIPT = re.compile(
+    r"""<script\b[^>]*\ssrc=["']((?:/[A-Za-z0-9_.-]+)*/_next/)static/chunks/turbopack-[A-Za-z0-9_.-]+\.js""", re.I,
+)
+NEXT_FLIGHT_SCRIPT = re.compile(r"(<script\b[^>]*>)(\s*self\.__next_f\.push\([\s\S]*?)(</script>)", re.I)
+NEXT_FLIGHT_ROW = re.compile(rb"[a-f0-9]+:")
+NEXT_FLIGHT_LENGTH = re.compile(rb"[A-Za-z]([a-f0-9]{1,12}),")
+NEXT_STATIC_URL = re.compile(rb'"((?:/[A-Za-z0-9_.-]+)*/_next/static/)')
+NEXT_ASSET_PROP = re.compile(rb'("(?:href|src)"\s*:\s*)' + NEXT_STATIC_URL.pattern)
+NEXT_SCRIPT_PATH = re.compile(r"(?:/[A-Za-z0-9_.-]+)*/_next/static/chunks/[A-Za-z0-9_.-]+\.js")
+NEXT_LOCATION_ASSIGNMENT = re.compile(r"window\.(location)\.href\s*=(?!=|>)")
 SAFE_REQUEST_HEADERS = {
     "accept", "accept-language", "content-type", "if-none-match", "if-modified-since", "last-event-id", "range",
     "connect-protocol-version", "connect-timeout-ms",
+    "rsc", "next-router-state-tree", "next-router-prefetch", "next-router-segment-prefetch", "next-url",
     "x-requested-with", "x-csrf-token", "x-csrftoken", "hx-boosted", "hx-current-url", "hx-history-restore-request",
     "hx-prompt", "hx-request", "hx-target", "hx-trigger", "hx-trigger-name",
 }
@@ -143,10 +155,16 @@ def _preview_html(source: str, prefix: str, path: str, upstream_authority: str =
                   *, storage: dict | None = None, root_document_base: bool = False) -> str:
     # Keep absolute links and common JavaScript requests inside this app. A
     # real browser sandbox supplies the origin boundary, independent of rewriting.
+    turbopack = TURBOPACK_SCRIPT.search(source)
+    if turbopack:
+        asset_url = f'"{turbopack[1]}static/'
+        scoped_url = '"' + prefix.rstrip("/") + asset_url[1:]
+        source = NEXT_FLIGHT_SCRIPT.sub(lambda chunk: chunk[1] + chunk[2].replace(asset_url, scoped_url) + chunk[3], source)
     source = rewrite_app_links(source, prefix, upstream_authority)
     shim = """<script>(function(){
 const base=PREFIX;
 const upstream=UPSTREAM_AUTHORITY;
+const nextChunks=TURBOPACK_CHUNK_PATH;
 const browserOrigin=new URL(location.href).origin;
 const authorizationHeader=AUTHORIZATION_HEADER;
 const storageValues=JSON.parse(STORAGE_DATA);
@@ -171,6 +189,33 @@ const inside=(url)=>{
   }
   return url;
 };
+Object.defineProperty(window,"__autoyouPreviewRedirect",{value:{
+  set href(value){window.location.href=inside(String(value));}
+}});
+if(nextChunks){
+  window.TURBOPACK_CHUNK_BASE_PATH=inside(nextChunks);
+  const scopedAsset=(value)=>{
+    try{
+      const target=new URL(value,document.baseURI);
+      if(target.origin===browserOrigin && target.pathname.startsWith(nextChunks)) return inside(target.href);
+    }catch(_){}
+    return value;
+  };
+  // The runtime and React preload hints can both create lazy asset elements.
+  for(const [prototype,key] of [[HTMLScriptElement.prototype,"src"],[HTMLLinkElement.prototype,"href"]]){
+    const property=Object.getOwnPropertyDescriptor(prototype,key);
+    Object.defineProperty(prototype,key,{...property,set(value){
+      return property.set.call(this,scopedAsset(value));
+    }});
+  }
+  const attr=Element.prototype.setAttribute;
+  Element.prototype.setAttribute=function(name,value){
+    if((this instanceof HTMLScriptElement && name==="src") || (this instanceof HTMLLinkElement && name==="href")){
+      value=scopedAsset(value);
+    }
+    return attr.call(this,name,value);
+  };
+}
 const fetchOriginal=window.fetch;
 const inPreview=(value)=>{
   try {
@@ -277,6 +322,7 @@ for(const key of ['WebSocket','EventSource']){
 }
 })();</script>""".replace("PREFIX", json.dumps(prefix)).replace("UPSTREAM_AUTHORITY", json.dumps(upstream_authority))
     shim = (shim.replace("AUTHORIZATION_HEADER", json.dumps(APP_AUTHORIZATION_HEADER))
+            .replace("TURBOPACK_CHUNK_PATH", json.dumps(turbopack[1] if turbopack else ""))
             .replace("STORAGE_LIMIT", str(PREVIEW_STORAGE_LIMIT))
             .replace("STORAGE_ROUTE", json.dumps(PREVIEW_STORAGE_ROUTE))
             .replace("STORAGE_DATA", json.dumps(json.dumps(storage or {})).replace("<", r"\u003c")))
@@ -299,6 +345,70 @@ def _rewrite_document(content: bytes, media_type: str, prefix: str, path: str, a
     else:
         text = re.sub(r'''(url\(\s*['"]?)(/(?!/))''', lambda match: match[1] + prefix, text, flags=re.I)
     return text.encode("utf-8")
+
+
+def _rewrite_next_flight(content: bytes, prefix: str) -> bytes:
+    mount = prefix.encode("ascii")
+
+    def scoped(asset: bytes) -> bytes:
+        return asset if asset.startswith(mount) else mount.rstrip(b"/") + asset
+
+    rows = []
+    position = 0
+    while position < len(content):
+        identifier = NEXT_FLIGHT_ROW.match(content, position)
+        if identifier is None:
+            return content
+        start = identifier.end()
+        length = NEXT_FLIGHT_LENGTH.match(content, start)
+        if length:
+            # Text and typed arrays can contain newlines. Preserve their
+            # byte lengths and avoid mistaking their content for asset rows.
+            end = length.end() + int(length[1], 16)
+            if end > len(content):
+                return content
+            rows.append(content[position:end])
+        else:
+            end = content.find(b"\n", start) + 1
+            if not end:
+                return content
+            payload = content[start:end]
+            if payload.startswith((b"I[", b"H")) or NEXT_STATIC_URL.match(payload):
+                payload = NEXT_STATIC_URL.sub(lambda match: b'"' + scoped(match[1]), payload)
+            else:
+                payload = NEXT_ASSET_PROP.sub(lambda match: match[1] + b'"' + scoped(match[2]), payload)
+            rows.append(content[position:start] + payload)
+        position = end
+    return b"".join(rows)
+
+
+def _rewrite_next_navigation(content: bytes) -> bytes:
+    # The iframe cannot intercept Location navigations on its opaque origin.
+    # Change direct writes in bundled Next scripts, skipping literals and comments.
+    if len(content) > MAX_NEXT_SCRIPT_BYTES or b"window.location.href" not in content:
+        return content
+    try:
+        script = content.decode("utf-8")
+    except UnicodeError:
+        return content
+    from pygments.lexers.javascript import JavascriptLexer
+    from pygments.token import Comment, Name
+
+    output = []
+    cursor = 0
+    previous = ""
+    for offset, token, value in JavascriptLexer().get_tokens_unprocessed(script):
+        if value == "window" and token in Name and not previous.endswith("."):
+            assignment = NEXT_LOCATION_ASSIGNMENT.match(script, offset)
+            if assignment:
+                output.extend((script[cursor:assignment.start(1)], "__autoyouPreviewRedirect"))
+                cursor = assignment.end(1)
+        if token not in Comment and not value.isspace():
+            previous = value
+    if not output:
+        return content
+    output.append(script[cursor:])
+    return "".join(output).encode("utf-8")
 
 
 def _read_document(path: Path) -> bytes:
@@ -493,6 +603,8 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
         current_url = _app_current_url(forwarded.pop("hx-current-url", ""), prefix, target)
         if current_url:
             forwarded["hx-current-url"] = current_url
+        if forwarded.get("next-url", "").startswith(prefix):
+            forwarded["next-url"] = forwarded["next-url"][len(prefix) - 1:]
         htmx_request = forwarded.get("hx-request") == "true"
         wants_events = request.method == "GET" and "text/event-stream" in forwarded.get("accept", "").lower()
         connection = AsyncExitStack()
@@ -537,6 +649,14 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                 content = _rewrite_document(bytes(content), reply.content_type, prefix, target_path, asset_folder,
                                             htmx_request=htmx_request, upstream_authority=urlsplit(target).netloc,
                                             storage=session_state.storage, root_document_base=session_state.root_document_base)
+            if content and reply.content_type == "text/x-component":
+                content = _rewrite_next_flight(bytes(content), prefix)
+            if (content and reply.status == 200 and reply.content_type in {"text/javascript", "application/javascript"}
+                    and NEXT_SCRIPT_PATH.fullmatch(target_path) and b"window.location.href" in content):
+                original = bytes(content)
+                content = await asyncio.to_thread(_rewrite_next_navigation, original)
+                if content is not original:
+                    headers = {key: value for key, value in headers.items() if key.lower() not in {"etag", "last-modified"}}
             if content and reply.content_type == "text/html":
                 headers = {key: value for key, value in headers.items() if key.lower() != "content-type"}
                 headers["Content-Type"] = "text/html; charset=utf-8"
