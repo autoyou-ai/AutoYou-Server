@@ -413,15 +413,19 @@ async def test_streamed_text_drops_upstream_length(monkeypatch):
     assert "content-length" not in {name.lower() for name, _ in open_headers}
 
 
-@pytest.mark.parametrize(("path", "content_type"), [
-    ("/agent/page_agent/api/blob/synthetic-photo", "image/jpeg"),
-    ("/agent/music_agent/api/stream/synthetic-track", "audio/mpeg"),
-    ("/agent/media_agent/api/playback/synthetic-video/v1/original.mp4", "video/mp4"),
-    ("/agent/diary_agent/api/diary/entries/synthetic-entry/media/synthetic-photo", "image/jpeg"),
-    ("/agent/notes_agent/api/media/synthetic-photo", "image/jpeg"),
+@pytest.mark.parametrize(("path", "content_type", "disposition"), [
+    ("/agent/page_agent/api/blob/synthetic-photo", "image/jpeg", None),
+    ("/agent/music_agent/api/stream/synthetic-track", "audio/mpeg", None),
+    ("/agent/media_agent/api/playback/synthetic-video/v1/original.mp4", "video/mp4", None),
+    ("/agent/diary_agent/api/diary/entries/synthetic-entry/media/synthetic-photo", "image/jpeg", None),
+    ("/agent/notes_agent/api/media/synthetic-photo", "image/jpeg", None),
+    pytest.param(
+        "/agent/app_builder_agent/runtime/" + "a" * 24 + "/" + "b" * 32 + "/export",
+        "text/plain; charset=iso-8859-1", 'Attachment; filename="export.txt"', id="app-builder-attachment",
+    ),
 ])
 @pytest.mark.asyncio
-async def test_mobile_agent_media_preserves_native_binary_bodies(monkeypatch, path, content_type):
+async def test_mobile_agent_media_preserves_native_binary_bodies(monkeypatch, path, content_type, disposition):
     from shared.binary_http import RESPONSE_BODY, decode_frame, encode_frame
 
     class NativeDataChannel(_CapturingDataChannelManager):
@@ -441,10 +445,10 @@ async def test_mobile_agent_media_preserves_native_binary_bodies(monkeypatch, pa
     channel = NativeDataChannel()
     webrtc.datachannel_managers["synthetic-session"] = channel
     body = bytes(range(256)) * 3072
-    webrtc._http_client = _FakeHTTPClient(_FakeStreamResponse(
-        body=body,
-        headers={"Content-Type": content_type, "Content-Length": str(len(body))},
-    ))
+    headers = {"Content-Type": content_type, "Content-Length": str(len(body))}
+    if disposition is not None:
+        headers["Content-Disposition"] = disposition
+    webrtc._http_client = _FakeHTTPClient(_FakeStreamResponse(body=body, headers=headers))
     request = DataChannelMessage(
         MessageHeader("synthetic-message", MessageType.HTTP_REQUEST, 0, "synthetic-session", "tester"),
         {"request_id": "synthetic-media", "method": "GET", "url": path,
@@ -459,6 +463,8 @@ async def test_mobile_agent_media_preserves_native_binary_bodies(monkeypatch, pa
     headers = channel.sent_messages[0].payload["headers"]
     assert headers["X-AutoYou-Binary-HTTP"] == "1"
     assert headers["Content-Type"] == content_type
+    if disposition is not None:
+        assert headers["Content-Disposition"] == disposition
     decoded = [decode_frame(frame) for frame in channel.frames]
     assert len(decoded) > 32
     assert [frame[2] for frame in decoded] == list(range(1, len(decoded) + 1))

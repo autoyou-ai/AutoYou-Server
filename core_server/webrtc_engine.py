@@ -11136,7 +11136,10 @@ class WebRTCManager:
 
                     # Decide content-type handling (text vs. binary)
                     ct = (upstream_response_headers.get("Content-Type") or upstream_response_headers.get("content-type") or "").lower()
-                    is_textual = (
+                    disposition = resp.headers.get("content-disposition") or resp.headers.get("Content-Disposition") or ""
+                    # App exports must keep their original bytes even when the file is text.
+                    is_preview_attachment = is_imported_preview and disposition.partition(";")[0].strip().lower() == "attachment"
+                    is_textual = not is_preview_attachment and (
                         ct.startswith("text/")
                         or "application/json" in ct
                         or "application/javascript" in ct

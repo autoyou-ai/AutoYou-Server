@@ -5173,6 +5173,7 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
     import server
 
     relay = FastAPI()
+    exported_bytes = b"AutoYou file fixture: caf\xe9\xff\r\n" * 4096
 
     @relay.put("/file-fixture")
     async def export_file(request: Request):
@@ -5181,6 +5182,11 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
             content = await form["file"].read()
         return Response(hashlib.sha256(content).hexdigest(), media_type="text/plain",
                         headers={"Content-Disposition": 'attachment; filename="checksum.txt"'})
+
+    @relay.get("/download-fixture")
+    async def download_file():
+        return Response(exported_bytes, media_type="text/plain; charset=iso-8859-1",
+                        headers={"Content-Disposition": 'attachment; filename="export.txt"'})
 
     @relay.websocket("/socket")
     async def echo(socket: WebSocket):
@@ -5251,7 +5257,8 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
         host.register_handler(MessageType.HTTP_REQUEST, engine._handle_http_request)
         host.register_handler(MessageType.HTTP_WS_DATA, engine._handle_ws_data_from_client)
         host.register_handler(MessageType.CHAT, lambda message: engine._handle_chat_message(message, trusted_session_id=owner))
-        for kind in (MessageType.CHAT, MessageType.VOICE_CALL_CONTROL, MessageType.HTTP_RESPONSE, MessageType.HTTP_WS_UPGRADE,
+        for kind in (MessageType.CHAT, MessageType.VOICE_CALL_CONTROL, MessageType.HTTP_RESPONSE, MessageType.HTTP_STREAM_OPEN,
+                     MessageType.HTTP_STREAM_DATA, MessageType.HTTP_STREAM_END, MessageType.HTTP_WS_UPGRADE,
                      MessageType.HTTP_WS_DATA, MessageType.HTTP_WS_CLOSE):
             client.register_handler(kind, messages.put)
 
@@ -5274,12 +5281,24 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
                 request.payload["body_base64"] = True
             assert await client.send_message(request)
             response = await asyncio.wait_for(messages.get(), timeout=12)
-            assert response.header.message_type == MessageType.HTTP_RESPONSE
             assert response.payload["request_id"] == request.header.message_id
             if expected_headers:
                 received_headers = {name.lower(): value for name, value in response.payload["headers"].items()}
+                received_headers.update((name.lower(), value) for name, value in response.payload.get("raw_headers") or ())
                 for name, value in expected_headers.items():
                     assert received_headers.get(name) == value
+            if response.header.message_type == MessageType.HTTP_STREAM_OPEN:
+                result = bytearray()
+                while True:
+                    frame = await asyncio.wait_for(messages.get(), timeout=12)
+                    assert frame.payload["request_id"] == request.header.message_id
+                    if frame.header.message_type == MessageType.HTTP_STREAM_END:
+                        return response.payload["status_code"], bytes(result)
+                    assert frame.header.message_type == MessageType.HTTP_STREAM_DATA
+                    piece = frame.payload["data"]
+                    assert piece.startswith("base64:")
+                    result.extend(base64.b64decode(piece.removeprefix("base64:"), validate=True))
+            assert response.header.message_type == MessageType.HTTP_RESPONSE
             text = response.payload["body"]
             if response.payload.get("compressed"):
                 text = gzip.decompress(base64.b64decode(text)).decode("utf-8")
@@ -5377,7 +5396,13 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
                 "PUT", preview + "/file-fixture", payload,
                 headers={"Content-Type": "multipart/form-data; boundary=autoyou-fixture", "X-Xsrftoken": "synthetic-token"},
                 expected_headers={"content-disposition": 'attachment; filename="checksum.txt"'},
-            ) == (200, hashlib.sha256(sample).hexdigest())
+            ) == (200, hashlib.sha256(sample).hexdigest().encode("ascii"))
+            assert await browser_request(
+                "GET", preview + "/download-fixture",
+                expected_headers={"content-disposition": 'attachment; filename="export.txt"',
+                                  "content-type": "text/plain; charset=iso-8859-1",
+                                  "content-length": str(len(exported_bytes))},
+            ) == (200, exported_bytes)
 
             assert await client.send_message(upgrade(path))
             connected = await asyncio.wait_for(messages.get(), timeout=10)
