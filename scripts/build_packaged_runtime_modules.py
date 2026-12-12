@@ -301,6 +301,11 @@ class RuntimeModulePlan:
 
 
 def _is_skipped_path(relative_path: Path) -> bool:
+    if relative_path.parts[:1] == ("autoyou_agents",) and (
+        _is_agent_runtime_data_path(relative_path)
+        or (relative_path.suffix == ".py" and "desktop_assets" in relative_path.parts)
+    ):
+        return True
     return (
         any(part in SKIP_DIRECTORY_NAMES for part in relative_path.parts)
         or sys.platform == "darwin" and (
@@ -367,8 +372,9 @@ def _is_agent_runtime_data_path(relative_path: Path) -> bool:
     ``media_agent/website/backend/media_agent_data``). They are git-ignored, so a
     developer checkout that has run the agent holds the owner's own files there,
     and the website-asset rule would otherwise package them into the app.
+    Older checkouts can also have local UI preferences beside the backend.
     """
-    return any(
+    return relative_path.name == "ui_preferences.json" or any(
         part.lower() == "data" or part.lower().endswith("_data")
         for part in relative_path.parts[1:-1]
     )
@@ -466,8 +472,6 @@ def _iter_agent_asset_files(repo_root: Path) -> Iterator[Path]:
             allowed_sources = desktop_asset_sources.get(package_name)
             if allowed_sources is not None and source_path.resolve() not in allowed_sources:
                 continue
-        if _is_agent_runtime_data_path(relative_path):
-            continue
         if not _is_skipped_path(relative_path) and _is_trusted_runtime_source(relative_path) and _is_agent_asset(relative_path):
             yield relative_path
 

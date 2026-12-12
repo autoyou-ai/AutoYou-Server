@@ -75,6 +75,7 @@ def _populate_emotivoice_runtime_sources(repo_root: Path) -> None:
 
 
 def test_desktop_runtime_packager_includes_templates_but_excludes_user_assets(tmp_path):
+    _populate_required_runtime_sources(tmp_path)
     agent_root = tmp_path / "autoyou_agents" / "codex_desktop_agent"
     assets_root = agent_root / "desktop_assets"
     template = assets_root / "manifest.template.json"
@@ -84,15 +85,17 @@ def test_desktop_runtime_packager_includes_templates_but_excludes_user_assets(tm
     _write_text(assets_root / "manifest.json", '{"asset_packs": [{"targets": []}]}\n')
     _write_text(assets_root / "captures" / "full_screen.png", "synthetic capture\n")
     _write_text(assets_root / "windows" / "1.0" / "sprites" / "button.png", "synthetic sprite\n")
+    capture_tool = assets_root / "tools" / "capture_sprites.py"
+    _write_text(capture_tool, "VALUE = 'local tool'\n")
     _write_text(agent_root / "agent.py", "from shared_tools.desktop_app_control import send_prompt_to_desktop_app\n")
 
     included = runtime_builder._desktop_asset_sources(agent_root)
-    runtime_assets = {
-        path.as_posix()
-        for path in runtime_builder._iter_agent_asset_files(tmp_path)
-    }
+    plan = runtime_builder.build_runtime_module_plan(tmp_path)
+    runtime_assets = {path.as_posix() for path in plan.asset_files}
+    compiled = {spec.source_relative_path for spec in plan.compile_specs}
 
     assert included == {template.resolve(), prompt.resolve()}
+    assert capture_tool.relative_to(tmp_path) not in compiled
     assert all(path.name not in {"manifest.json", "full_screen.png", "button.png"} for path in included)
     assert "autoyou_agents/codex_desktop_agent/desktop_assets/manifest.template.json" in runtime_assets
     assert "autoyou_agents/codex_desktop_agent/desktop_assets/setup_prompt.md" in runtime_assets
@@ -187,6 +190,7 @@ def test_named_agent_roots_add_agents_and_safe_assets(tmp_path, monkeypatch):
     _write_text(agents / "notes_agent" / "desktop_assets" / "icon.svg", "<svg/>\n")
     _write_text(agents / "extra_agent" / "agent.py")
     _write_text(agents / "extra_agent" / "website" / "manifest.json", "{}\n")
+    _write_text(agents / "extra_agent" / "website" / "backend" / "ui_preferences.json", "{}\n")
     _write_text(agents / "extra_agent" / "extra_agent" / "extra_agent.db", "live state\n")
     partner = extra_root / "partner_agents"
     _write_text(partner / "partner_agent" / "agent.py")
@@ -212,6 +216,7 @@ def test_named_agent_roots_add_agents_and_safe_assets(tmp_path, monkeypatch):
     assert "autoyou_agents/partner_agent/prompt.py" in compiled
     assert "autoyou_agents/notes_agent/desktop_assets/icon.svg" in assets
     assert "autoyou_agents/extra_agent/website/manifest.json" in assets
+    assert "autoyou_agents/extra_agent/website/backend/ui_preferences.json" not in assets
     assert "autoyou_agents/partner_agent/AGENT.md" in assets
     assert "autoyou_agents/partner_agent/worker/index.mjs" in assets
     assert "autoyou_agents/partner_agent/worker/index.test.mjs" not in assets
@@ -432,6 +437,7 @@ def test_runtime_module_plan_keeps_agent_ui_assets_only(tmp_path):
     )
     _write_text(tmp_path / "autoyou_agents" / "notes_agent" / "media" / "attachment.jpg", "ignored\n")
     _write_text(tmp_path / "autoyou_agents" / "internet_agent" / "chrome_profile" / "Default" / "Preferences", "ignored\n")
+    _write_text(tmp_path / "autoyou_agents" / "page_agent" / "website" / "backend" / "ui_preferences.json", "{}\n")
 
     plan = runtime_builder.build_runtime_module_plan(tmp_path)
     asset_paths = {path.as_posix() for path in plan.asset_files}
@@ -444,6 +450,7 @@ def test_runtime_module_plan_keeps_agent_ui_assets_only(tmp_path):
     )
     assert "autoyou_agents/notes_agent/media/attachment.jpg" not in asset_paths
     assert "autoyou_agents/internet_agent/chrome_profile/Default/Preferences" not in asset_paths
+    assert "autoyou_agents/page_agent/website/backend/ui_preferences.json" not in asset_paths
 
 
 def test_runtime_module_plan_keeps_explicit_package_initializers(tmp_path):
