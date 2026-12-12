@@ -176,6 +176,7 @@ README_ASGI = re.compile(README_PYTHON_RUN_PREFIX +
                          r"(?P<server>uvicorn|fastapi[ \t]+(?:dev|run))[ \t]+(?P<arguments>[^\x60\r\n]+)")
 README_STREAMLIT = re.compile(README_PYTHON_RUN_PREFIX +
                               r"streamlit[ \t]+run(?:[ \t]+(?P<arguments>[^\x60\r\n]*))?(?=\x60|\r?$)")
+STREAMLIT_HEALTH_PATH = "/_stcore/health"
 STREAMLIT_OPTIONS = {
     "--server.address": "0.0.0.0", "--server.port": "8000", "--server.baseUrlPath": "",
     "--server.headless": "true", "--server.fileWatcherType": "none", "--browser.gatherUsageStats": "false",
@@ -882,7 +883,7 @@ def _streamlit_plan(source: Path, metadata: dict) -> BuildPlan | None:
     except BuildError:
         return None
     return BuildPlan("python", "web", workdir=workdir, install=install, run=run, framework="streamlit",
-                     install_workdir=install_dir, runtime_version=version, health_path="/_stcore/health")
+                     install_workdir=install_dir, runtime_version=version, health_path=STREAMLIT_HEALTH_PATH)
 
 
 def _django_plan(source: Path, install: list[str], metadata: dict) -> BuildPlan | None:

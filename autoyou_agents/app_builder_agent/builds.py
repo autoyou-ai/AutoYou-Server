@@ -79,6 +79,15 @@ class AppCookieJar(aiohttp.CookieJar):
             self.clear()
         super().update_cookies(bounded, response_url)
 
+    def browser_cookie(self, name: str, url: URL) -> str:
+        if url.raw_host != self._app_host:
+            return ""
+        selected = self.filter_cookies(url).get(name)
+        if selected is None or any(cookie.key == name and cookie.value == selected.value and cookie["httponly"]
+                                   for cookie in self):
+            return ""
+        return selected.value
+
 
 @dataclass
 class PreviewGrant:
@@ -89,6 +98,7 @@ class PreviewGrant:
     cookies: AppCookieJar | None = None
     storage: dict[str, dict[str, str]] = field(default_factory=dict)
     root_document_base: bool = False
+    framework: str = ""
 
 
 def builds_root() -> Path:
@@ -728,9 +738,11 @@ class AppBuilds:
         if len(self.previews) >= 128:
             self.previews.pop(next(iter(self.previews)))
         token = secrets.token_urlsafe(24)
-        frontend = (job.get("plan") or {}).get("frontend") or {}
+        plan = job.get("plan") or {}
+        frontend = plan.get("frontend") or {}
         self.previews[token] = PreviewGrant(job["id"], now + 3600, job["updated"], host,
-                                            root_document_base=bool(frontend.get("target_directory")))
+                                            root_document_base=bool(frontend.get("target_directory")),
+                                            framework=plan.get("framework", ""))
         return token
 
     def preview_target(self, job_id: str, token: str) -> tuple[int, bytes, str] | Path:

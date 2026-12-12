@@ -15,12 +15,14 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 import aiohttp
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from yarl import URL
 
 from autoyou_agents.app_builder_agent.browser_assets import (
     ASSET_DIRECTORY, ASSET_ROUTE, ASSET_TYPES, parse_asset, rewrite_app_links, rewrite_browser_assets,
 )
-from autoyou_agents.app_builder_agent.builds import AppBuilds
+from autoyou_agents.app_builder_agent.builds import AppBuilds, AppCookieJar
 from autoyou_agents.app_builder_agent.fastapi_project import INITIAL_EMAIL, credentials
+from autoyou_agents.app_builder_agent.plan import STREAMLIT_HEALTH_PATH
 from autoyou_agents.app_builder_agent.source import BuildError, REMOTE_UPLOAD_CHUNK_BYTES, UPLOAD_CHUNK_BYTES
 from autoyou_agents.app_builder_agent.static_site import MAX_PREVIEW_BYTES, served_file
 from autoyou_agents.shared_tools.scheduler_mission_control import _describe_chat_auth_state, create_agent_chat_app
@@ -52,6 +54,9 @@ PREVIEW_STORAGE_LIMIT = 32 * 1024
 PREVIEW_STORAGE_ROUTE = "__autoyou_storage"
 APP_AUTHORIZATION_HEADER = "x-autoyou-app-authorization"
 APP_BEARER = re.compile(r"Bearer [A-Za-z0-9._~+/-]{1,4096}={0,2}", re.I)
+STREAMLIT_XSRF_COOKIE = "_streamlit_xsrf"
+STREAMLIT_XSRF_TOKEN = re.compile(r"[A-Za-z0-9._~|+%/=-]{1,512}")
+DOWNLOAD_DISPOSITION = re.compile(r"attachment(?:[ \t]*;[^\x00-\x1f\x7f]{0,2048})?", re.I)
 TURBOPACK_SCRIPT = re.compile(
     r"""<script\b[^>]*\ssrc=["']((?:/[A-Za-z0-9_.-]+)*/_next/)static/chunks/turbopack-[A-Za-z0-9_.-]+\.js""", re.I,
 )
@@ -67,7 +72,7 @@ SAFE_REQUEST_HEADERS = {
     "connect-protocol-version", "connect-timeout-ms",
     "rsc", "next-router-state-tree", "next-router-prefetch", "next-router-segment-prefetch", "next-url",
     "x-requested-with", "x-csrf-token", "x-csrftoken", "hx-boosted", "hx-current-url", "hx-history-restore-request",
-    "hx-prompt", "hx-request", "hx-target", "hx-trigger", "hx-trigger-name",
+    "hx-prompt", "hx-request", "hx-target", "hx-trigger", "hx-trigger-name", "x-xsrftoken",
 }
 SAFE_RESPONSE_HEADERS = {"content-type", "content-range", "accept-ranges", "etag", "last-modified"}
 HTMX_HISTORY_HEADERS = {"hx-push-url", "hx-replace-url"}
@@ -156,7 +161,7 @@ def _htmx_response_header(name: str, value: str, prefix: str, original_path: str
 
 
 def _preview_html(source: str, prefix: str, path: str, upstream_authority: str = "",
-                  *, storage: dict | None = None, root_document_base: bool = False) -> str:
+                  *, storage: dict | None = None, root_document_base: bool = False, browser_cookie: str = "") -> str:
     # Keep absolute links and common JavaScript requests inside this app. A
     # real browser sandbox supplies the origin boundary, independent of rewriting.
     turbopack = TURBOPACK_SCRIPT.search(source)
@@ -175,7 +180,7 @@ const storageValues=JSON.parse(STORAGE_DATA);
 Object.defineProperty(window, "__autoyouPreviewPath", {value: base});
 // Optional client-library cookie checks must not read the AutoYou origin.
 try { void document.cookie; } catch (error) {
-  if(error.name==="SecurityError") Object.defineProperty(document,"cookie",{get:()=>""});
+  if(error.name==="SecurityError") Object.defineProperty(document,"cookie",{get:()=>APP_BROWSER_COOKIE});
 }
 const inside=(url)=>{
   if(typeof url!=='string') return url;
@@ -324,12 +329,18 @@ for(const key of ['WebSocket','EventSource']){
     return Reflect.construct(target,args,newTarget);
   }});
 }
-})();</script>""".replace("PREFIX", json.dumps(prefix)).replace("UPSTREAM_AUTHORITY", json.dumps(upstream_authority))
-    shim = (shim.replace("AUTHORIZATION_HEADER", json.dumps(APP_AUTHORIZATION_HEADER))
-            .replace("TURBOPACK_CHUNK_PATH", json.dumps(turbopack[1] if turbopack else ""))
-            .replace("STORAGE_LIMIT", str(PREVIEW_STORAGE_LIMIT))
-            .replace("STORAGE_ROUTE", json.dumps(PREVIEW_STORAGE_ROUTE))
-            .replace("STORAGE_DATA", json.dumps(json.dumps(storage or {})).replace("<", r"\u003c")))
+})();</script>"""
+    settings = {
+        "PREFIX": prefix,
+        "UPSTREAM_AUTHORITY": upstream_authority,
+        "AUTHORIZATION_HEADER": APP_AUTHORIZATION_HEADER,
+        "TURBOPACK_CHUNK_PATH": turbopack[1] if turbopack else "",
+        "STORAGE_LIMIT": PREVIEW_STORAGE_LIMIT,
+        "STORAGE_ROUTE": PREVIEW_STORAGE_ROUTE,
+        "APP_BROWSER_COOKIE": browser_cookie,
+        "STORAGE_DATA": json.dumps(storage or {}),
+    }
+    shim = re.sub("|".join(settings), lambda match: json.dumps(settings[match[0]]).replace("<", r"\u003c"), shim)
     directory = "/" if root_document_base else path.rpartition("/")[0] + "/"
     shim = f'<base href="{html.escape(prefix.rstrip("/") + directory, quote=True)}">' + shim
     head = re.search(r"<head(?:\s[^>]*)?>", source[:16384], re.I)
@@ -338,17 +349,36 @@ for(const key of ['WebSocket','EventSource']){
 
 def _rewrite_document(content: bytes, media_type: str, prefix: str, path: str, assets: Path,
                       *, htmx_request: bool, upstream_authority: str = "",
-                      storage: dict | None = None, root_document_base: bool = False) -> bytes:
+                      storage: dict | None = None, root_document_base: bool = False, browser_cookie: str = "") -> bytes:
     text = content.decode("utf-8", errors="replace")
     if media_type == "text/html":
         # Fragments are inserted into a document that already has the preview bridge.
         text = (rewrite_app_links(text, prefix, upstream_authority) if htmx_request else
-                _preview_html(text, prefix, path, upstream_authority, storage=storage, root_document_base=root_document_base))
+                _preview_html(text, prefix, path, upstream_authority, storage=storage,
+                              root_document_base=root_document_base, browser_cookie=browser_cookie))
         with suppress(OSError, ValueError):
             text = rewrite_browser_assets(text, prefix, assets)
     else:
         text = re.sub(r'''(url\(\s*['"]?)(/(?!/))''', lambda match: match[1] + prefix, text, flags=re.I)
     return text.encode("utf-8")
+
+
+async def _streamlit_preview_cookie(session: aiohttp.ClientSession, cookies: AppCookieJar, target: str,
+                                    fingerprint: aiohttp.Fingerprint) -> str:
+    # Streamlit puts its script-readable token on the health response. Prime the
+    # preview's jar before the app's JavaScript starts issuing file requests.
+    document = URL(target)
+    token = cookies.browser_cookie(STREAMLIT_XSRF_COOKIE, document)
+    if not token:
+        try:
+            async with session.get(document.with_path(STREAMLIT_HEALTH_PATH), allow_redirects=False, ssl=fingerprint,
+                                   timeout=aiohttp.ClientTimeout(total=3)) as reply:
+                if reply.status != 200:
+                    return ""
+        except (aiohttp.ClientError, TimeoutError):
+            return ""
+        token = cookies.browser_cookie(STREAMLIT_XSRF_COOKIE, document)
+    return f"{STREAMLIT_XSRF_COOKIE}={token}" if STREAMLIT_XSRF_TOKEN.fullmatch(token) else ""
 
 
 def _rewrite_next_flight(content: bytes, prefix: str) -> bytes:
@@ -559,7 +589,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
         headers = {
             **PREVIEW_HEADERS, "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
             "Access-Control-Allow-Headers": ", ".join(sorted(SAFE_REQUEST_HEADERS | {APP_AUTHORIZATION_HEADER})),
-            "Access-Control-Expose-Headers": ", ".join(sorted(HTMX_RESPONSE_HEADERS)),
+            "Access-Control-Expose-Headers": ", ".join(sorted(HTMX_RESPONSE_HEADERS | {"content-disposition"})),
         }
         if path == PREVIEW_STORAGE_ROUTE:
             headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
@@ -615,14 +645,20 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
         streaming = False
         try:
             timeout = aiohttp.ClientTimeout(total=3600 if wants_events else 24, connect=3, sock_read=26)
+            cookies = builds.preview_cookies(token)
+            certificate = aiohttp.Fingerprint(fingerprint)
             session = await connection.enter_async_context(aiohttp.ClientSession(
-                trust_env=False, cookie_jar=builds.preview_cookies(token), timeout=timeout,
+                trust_env=False, cookie_jar=cookies, timeout=timeout,
             ))
             reply = await connection.enter_async_context(session.request(
                 request.method, target, data=data or None, headers=forwarded,
-                allow_redirects=False, ssl=aiohttp.Fingerprint(fingerprint),
+                allow_redirects=False, ssl=certificate,
             ))
             headers.update({key: value for key, value in reply.headers.items() if key.lower() in SAFE_RESPONSE_HEADERS})
+            disposition = reply.headers.get("Content-Disposition", "").strip()
+            attachment = DOWNLOAD_DISPOSITION.fullmatch(disposition) is not None
+            if attachment:
+                headers["Content-Disposition"] = disposition
             if htmx_request:
                 document_path = urlsplit(current_url).path if current_url else target_path
                 for name in HTMX_RESPONSE_HEADERS:
@@ -632,7 +668,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                             headers[name] = rebased
             if 300 <= reply.status < 400 and reply.headers.get("Location"):
                 headers["Location"] = _preview_location(prefix, target_path, reply.headers["Location"], host)
-            if wants_events and reply.content_type == "text/event-stream" and reply.status == 200:
+            if wants_events and not attachment and reply.content_type == "text/event-stream" and reply.status == 200:
                 async def events():
                     try:
                         async for chunk in reply.content.iter_any():
@@ -649,10 +685,16 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                 if len(content) + len(chunk) > MAX_PREVIEW_BYTES:
                     raise HTTPException(502, "The app response exceeds the preview size limit.")
                 content.extend(chunk)
+            if attachment:
+                return Response(bytes(content), status_code=reply.status, headers=headers)
             if content and reply.content_type in {"text/html", "text/css"}:
+                browser_cookie = ""
+                if session_state.framework == "streamlit" and reply.content_type == "text/html" and not htmx_request:
+                    browser_cookie = await _streamlit_preview_cookie(session, cookies, target, certificate)
                 content = _rewrite_document(bytes(content), reply.content_type, prefix, target_path, asset_folder,
                                             htmx_request=htmx_request, upstream_authority=urlsplit(target).netloc,
-                                            storage=session_state.storage, root_document_base=session_state.root_document_base)
+                                            storage=session_state.storage, root_document_base=session_state.root_document_base,
+                                            browser_cookie=browser_cookie)
             if content and reply.content_type == "text/x-component":
                 content = _rewrite_next_flight(bytes(content), prefix)
             if (content and reply.status == 200 and reply.content_type in {"text/javascript", "application/javascript"}

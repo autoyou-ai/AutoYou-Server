@@ -3,6 +3,7 @@ import base64
 from contextlib import asynccontextmanager, contextmanager
 import gzip
 import hashlib
+from http.cookies import SimpleCookie
 import io
 import json
 import os
@@ -20,6 +21,7 @@ import pytest
 import requests
 import uvicorn
 from fastapi.testclient import TestClient
+from multidict import CIMultiDict
 from starlette.websockets import WebSocketDisconnect
 from yarl import URL
 
@@ -2679,6 +2681,46 @@ def test_browser_asset_preview_requires_the_owner_and_current_launch_grant(tmp_p
         assert client.get(route + address).status_code == 404
 
 
+@pytest.mark.asyncio
+async def test_preview_browser_cookies_respect_the_app_host_path_and_http_only():
+    jar = builds.AppCookieJar("127.0.0.1")
+    app = URL("https://127.0.0.1:12345")
+    document = app.with_path("/dashboard/view")
+    jar.update_cookies(SimpleCookie("visible=fixture; Path=/dashboard; Secure"), document)
+    jar.update_cookies(SimpleCookie("hidden=fixture; Path=/; HttpOnly; Secure"), document)
+
+    assert jar.browser_cookie("visible", document) == "fixture"
+    assert jar.browser_cookie("hidden", document) == ""
+    assert jar.browser_cookie("visible", app.with_path("/other")) == ""
+    assert jar.browser_cookie("visible", document.with_scheme("http")) == ""
+    assert jar.browser_cookie("visible", document.with_host("other.example")) == ""
+
+
+def test_preview_passes_through_html_attachments_as_downloads(tmp_path, monkeypatch):
+    manager = builds.AppBuilds(tmp_path / "builds")
+    job_id = manager.create("upload", "Fixture", 64)["id"]
+    ready = manager.update(job_id, phase="ready", port=12345, fingerprint="00" * 32)
+    route = f"/runtime/{job_id}/{manager.grant(ready)}/export"
+    exported = b'<html><head><title>Export</title></head><body><img src="/plot.png"></body></html>'
+
+    @asynccontextmanager
+    async def upstream(_session, _method, _target, **_options):
+        async def chunks(_size):
+            yield exported
+
+        headers = CIMultiDict({"content-type": "text/html", "content-disposition": 'attachment; filename="report.html"'})
+        yield SimpleNamespace(status=200, content_type="text/html", content=SimpleNamespace(iter_chunked=chunks), headers=headers)
+
+    monkeypatch.setattr(website.aiohttp.ClientSession, "request", upstream)
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        response = client.get(route)
+        assert response.status_code == 200 and response.content == exported
+        assert response.headers["content-disposition"] == 'attachment; filename="report.html"'
+        assert "content-disposition" in response.headers["access-control-expose-headers"].split(", ")
+        assert "allow-same-origin" not in response.headers["content-security-policy"]
+        assert client.get(route, headers=SHARED_REMOTE).status_code == 404
+
+
 def test_htmx_preview_relays_fragments_events_and_app_scoped_navigation(tmp_path, monkeypatch):
     manager = builds.AppBuilds(tmp_path / "builds")
     job_id = manager.create("upload", "Fixture", 64)["id"]
@@ -4617,14 +4659,17 @@ async def app(scope, receive, send):
 
 
 @pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
-def test_streamlit_widget_works_in_the_protected_preview_after_cold_restart(tmp_path, monkeypatch):
+def test_streamlit_widgets_and_files_work_in_the_protected_preview_after_cold_restart(tmp_path, monkeypatch):
     from fastapi import FastAPI
 
     playwright_api = pytest.importorskip("playwright.sync_api")
     project = tmp_path / "dashboard"
     project.mkdir()
     (project / "requirements.txt").write_text("streamlit==1.68.0\n", encoding="ascii")
-    (project / "streamlit_app.py").write_text('''import sys
+    (project / "streamlit_app.py").write_text('''import csv
+from io import StringIO
+import sys
+
 import streamlit as st
 
 st.title("App Builder dashboard")
@@ -4632,6 +4677,13 @@ st.text(f"Environment {sys.prefix}")
 if st.button("Increment"):
     st.session_state.count = st.session_state.get("count", 0) + 1
 st.text(f"Count {st.session_state.get('count', 0)}")
+
+uploaded = st.file_uploader("Upload CSV", type="csv")
+if uploaded:
+    records = csv.DictReader(StringIO(uploaded.getvalue().decode("ascii")))
+    total = sum(int(record["value"]) for record in records)
+    st.text(f"Total {total}")
+    st.download_button("Download summary", f"total\\n{total}\\n", "summary.csv", mime="text/csv")
 ''', encoding="ascii")
 
     manager = builds.AppBuilds(tmp_path / "builds")
@@ -4675,6 +4727,20 @@ st.text(f"Count {st.session_state.get('count', 0)}")
                         playwright_api.expect(preview.get_by_text("Environment /work/.venv")).to_be_visible()
                         preview.get_by_role("button", name="Increment").click()
                         playwright_api.expect(preview.get_by_text("Count 1", exact=True)).to_be_visible()
+                        with page.expect_response(lambda response: response.request.method == "PUT"
+                                                  and "/_stcore/upload_file/" in response.url) as sent:
+                            preview.locator('input[type="file"]').set_input_files({
+                                "name": "values.csv", "mimeType": "text/csv", "buffer": b"value\n2\n3\n",
+                            })
+                        assert sent.value.ok, f"Streamlit rejected the protected upload with HTTP {sent.value.status}."
+                        assert sent.value.request.all_headers().get("x-xsrftoken")
+                        with requests.put(sent.value.url, files={"file": ("invalid.csv", b"value\n99\n")}, timeout=10) as unsigned:
+                            assert unsigned.status_code == 403
+                        playwright_api.expect(preview.get_by_text("Total 5", exact=True)).to_be_visible()
+                        with page.expect_download() as received:
+                            preview.get_by_role("button", name="Download summary").click()
+                        assert received.value.suggested_filename == "summary.csv"
+                        assert Path(received.value.path()).read_bytes() == b"total\n5\n"
                         page.close()
                     assert manager.read(job_id)["prepared_build"] == saved["prepared_build"]
             finally:
@@ -5095,7 +5161,7 @@ def test_app_live_connections_and_restart_keep_runtime_data(tmp_path, monkeypatc
 @pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_PEER") != "1", reason="requires a local WebRTC test environment")
 def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatch, caplog):
     from aiortc import RTCConfiguration, RTCPeerConnection
-    from fastapi import FastAPI, WebSocket
+    from fastapi import FastAPI, Request, Response, WebSocket
     from autoyou_agents.app_builder_agent.runner import _relay_certificate
     from autoyou_agents.shared_tools.agent_directory import command_name_for_agent
     from autoyou_agents.shared_tools import scheduler_mission_control
@@ -5107,6 +5173,14 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
     import server
 
     relay = FastAPI()
+
+    @relay.put("/file-fixture")
+    async def export_file(request: Request):
+        assert request.headers.get("x-xsrftoken") == "synthetic-token"
+        async with request.form() as form:
+            content = await form["file"].read()
+        return Response(hashlib.sha256(content).hexdigest(), media_type="text/plain",
+                        headers={"Content-Disposition": 'attachment; filename="checksum.txt"'})
 
     @relay.websocket("/socket")
     async def echo(socket: WebSocket):
@@ -5185,10 +5259,10 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
             return create_http_request_message("GET", target, {"Upgrade": "websocket", "Sec-WebSocket-Protocol": "fixture"},
                                                session_id=owner)
 
-        async def browser_request(method, target, body=None):
-            headers = {}
+        async def browser_request(method, target, body=None, *, headers=None, expected_headers=None):
+            headers = dict(headers or {})
             if isinstance(body, bytes):
-                headers["Content-Type"] = "application/octet-stream"
+                headers.setdefault("Content-Type", "application/octet-stream")
                 encoded = base64.b64encode(body).decode("ascii")
             elif body is not None:
                 headers["Content-Type"] = "application/json"
@@ -5202,6 +5276,10 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
             response = await asyncio.wait_for(messages.get(), timeout=12)
             assert response.header.message_type == MessageType.HTTP_RESPONSE
             assert response.payload["request_id"] == request.header.message_id
+            if expected_headers:
+                received_headers = {name.lower(): value for name, value in response.payload["headers"].items()}
+                for name, value in expected_headers.items():
+                    assert received_headers.get(name) == value
             text = response.payload["body"]
             if response.payload.get("compressed"):
                 text = gzip.decompress(base64.b64decode(text)).decode("utf-8")
@@ -5292,6 +5370,14 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
             preview = path.rsplit("/", 1)[0]
             asset_path = f"{preview}/{browser_assets.ASSET_ROUTE}/{asset.host}{asset.path}"
             assert await browser_request("GET", asset_path) == (200, asset_content)
+            sample = hashlib.shake_256(b"protected file fixture").digest(256 * 1024)
+            payload = (b'--autoyou-fixture\r\nContent-Disposition: form-data; name="file"; filename="sample.txt"\r\n'
+                       b'Content-Type: application/octet-stream\r\n\r\n' + sample + b'\r\n--autoyou-fixture--\r\n')
+            assert await browser_request(
+                "PUT", preview + "/file-fixture", payload,
+                headers={"Content-Type": "multipart/form-data; boundary=autoyou-fixture", "X-Xsrftoken": "synthetic-token"},
+                expected_headers={"content-disposition": 'attachment; filename="checksum.txt"'},
+            ) == (200, hashlib.sha256(sample).hexdigest())
 
             assert await client.send_message(upgrade(path))
             connected = await asyncio.wait_for(messages.get(), timeout=10)
