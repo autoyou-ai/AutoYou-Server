@@ -3458,6 +3458,146 @@ def lfs_pointer(payload):
             f"oid sha256:{hashlib.sha256(payload).hexdigest()}\nsize {len(payload)}\n").encode("ascii")
 
 
+@pytest.mark.parametrize("trigger", ["download-size", "expanded-size", "file-count", "private", "corrupt-file", "truncated-tree"])
+def test_github_recovers_an_oversized_folder_at_one_commit(tmp_path, monkeypatch, trigger):
+    commit, pinned_module = "a" * 40, "b" * 40
+    root, examples, selected = "c" * 40, "d" * 40, "e" * 40
+    folder = "examples/Site"
+    payload = b"verified folder asset"
+    pointer = lfs_pointer(payload)
+    index_html = b'<main>Selected GitHub folder</main><script src="/vendor/app.js"></script>'
+    module_payload = b"document.title = 'Pinned module';"
+    files = {f"{folder}/index.html": index_html, f"{folder}/asset space.bin": pointer}
+    limit = 4096
+    monkeypatch.setattr(source, "MAX_SOURCE_BYTES", limit)
+    private = trigger == "private"
+    if private:
+        monkeypatch.setenv(source.GITHUB_TOKEN_ENV, "synthetic-github-token")
+    else:
+        monkeypatch.delenv(source.GITHUB_TOKEN_ENV, raising=False)
+    if trigger == "file-count":
+        monkeypatch.setattr(source, "MAX_FILES", 16)
+        siblings = {f"unrelated/{i}.txt": "fixture" for i in range(20)}
+    else:
+        siblings = {"unrelated.txt": b"x" * (2 * limit)}
+    archive_limit = trigger not in {"expanded-size", "file-count"}
+    compression = zipfile.ZIP_STORED if archive_limit else zipfile.ZIP_DEFLATED
+    full = repository_archive("full", commit, {**files, **siblings}, compression=compression)
+    assert (len(full) > limit) is archive_limit
+    # Use an owner named "zip" to exercise ref extraction from the canonical archive URL.
+    api = "https://api.github.com/repos/zip/site"
+    raw = f"https://raw.githubusercontent.com/zip/site/{commit}/"
+    archive = "https://codeload.github.com/zip/site/zip/release/ui"
+    ref = "release%2Fui" if archive_limit else commit
+    commit_url = f"{api}/commits/{ref}?per_page=1"
+    blobs = {}
+
+    def blob(name, body):
+        oid = hashlib.sha1(f"blob {len(body)}\0".encode() + body, usedforsecurity=False).hexdigest()
+        blobs[name] = (oid, body)
+        return {"path": name.rsplit("/", 1)[-1], "mode": "100644", "type": "blob", "sha": oid, "size": len(body)}
+
+    def tree_entry(name, sha):
+        return {"path": name, "mode": "040000", "type": "tree", "sha": sha}
+
+    def tree_reply(sha, *entries):
+        return json.dumps({"sha": sha, "truncated": False, "tree": entries}).encode()
+
+    replies = {
+        commit_url: json.dumps({"sha": commit, "commit": {"tree": {"sha": root}}}).encode(),
+        f"{api}/git/trees/{root}": tree_reply(
+            root, tree_entry("examples", examples), tree_entry("unrelated", "f" * 40),
+            blob(".gitattributes", b"[attr]large filter=lfs\n"),
+            blob(".gitmodules", b'[submodule "widget"]\npath = examples/Site/vendor\nurl = https://github.com/example/widget.git\n'),
+        ),
+        f"{api}/git/trees/{examples}": tree_reply(
+            examples, tree_entry("Site", selected), blob("examples/.gitattributes", b"Site/*.bin large\n"),
+        ),
+        f"{api}/git/trees/{selected}?recursive=1": tree_reply(
+            selected, blob(f"{folder}/index.html", index_html), blob(f"{folder}/asset space.bin", pointer),
+            {"path": "vendor", "mode": "160000", "type": "commit", "sha": pinned_module},
+        ),
+        f"https://media.githubusercontent.com/media/zip/site/{commit}/{folder}/asset%20space.bin": payload,
+        f"https://codeload.github.com/example/widget/zip/{pinned_module}":
+            repository_archive("widget", pinned_module, {"app.js": module_payload}),
+    }
+    for name, (oid, content) in blobs.items():
+        replies[f"{api}/git/blobs/{oid}"] = content
+        replies[raw + name.replace(" ", "%20")] = content
+    replies[raw + f"{folder}/asset%20space.bin"] = payload
+    if trigger == "truncated-tree":
+        flat_tree = f"{api}/git/trees/{selected}"
+        replies[flat_tree] = replies[flat_tree + "?recursive=1"]
+        replies[flat_tree + "?recursive=1"] = json.dumps({"sha": selected, "truncated": True, "tree": []}).encode()
+    if trigger == "corrupt-file":
+        replies[raw + f"{folder}/index.html"] = b"?" * len(index_html)
+        replies[f"{api}/git/blobs/{blobs[f'{folder}/index.html'][0]}"] = b"?" * len(index_html)
+    if private:
+        replies[api + "/zipball/release%2Fui"] = full
+    else:
+        replies[archive] = full
+    calls = []
+
+    @asynccontextmanager
+    async def https(**_options):
+        @asynccontextmanager
+        async def get(url, headers=None):
+            calls.append((url, (headers or {}).get("Authorization")))
+            is_private = private and url.startswith(api + "/")
+            authenticated = bool(headers and headers.get("Authorization"))
+            assert not authenticated or is_private
+            body = replies.get(url) if authenticated or not is_private else None
+
+            async def chunks(_limit):
+                for i in range(0, len(body or b""), 1024):
+                    yield body[i:i + 1024]
+
+            yield public_https.Response(200 if body is not None else 404, {}, len(body or b""), chunks)
+
+        yield get
+
+    monkeypatch.setattr(source, "open_public_https", https)
+    monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    manager = builds.AppBuilds(tmp_path / "builds")
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        link = "https://github.com/zip/site/tree/release%2Fui/examples/Site"
+        created = client.post("/api/builds", json={"kind": "url", "source": link})
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        path = f"/api/builds/{job_id}"
+        if trigger == "corrupt-file":
+            with pytest.raises(AssertionError, match="pinned Git blob"):
+                wait_ready(client, path)
+            assert not (manager.path(job_id) / "source").exists()
+            assert not list(manager.path(job_id).glob("github-folder-*"))
+            return
+        job = wait_ready(client, path)
+        assert job["mode"] == "static" and job["model_calls"] == 0
+        assert client.get(path + "/verify").json() == {"ready": True}
+        document = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent")).text
+        preview = re.search(r'<iframe[^>]+src="([^"]+)"', document)[1].removeprefix("/agent/app_builder_agent")
+        assert "Selected GitHub folder" in client.get(preview).text
+        assert client.get(preview + "asset%20space.bin").content == payload
+        assert client.get(preview + "vendor/app.js").content == module_payload
+        assert client.post(path + "/restart").status_code == 202
+        assert wait_ready(client, path)["model_calls"] == 0
+
+    assert manager.read(job_id)["source_directory"] == f"checkout/{folder}"
+    assert sorted(child.name for child in (manager.path(job_id) / "source" / "checkout").iterdir()) == [
+        ".gitattributes", ".gitmodules", "examples",
+    ]
+    assert not any(url.endswith("?recursive=1") and selected not in url for url, _ in calls)
+    assert any(url == commit_url for url, _ in calls)
+    if trigger == "truncated-tree":
+        assert (f"{api}/git/trees/{selected}", None) in calls
+    if private:
+        assert (commit_url, "Bearer synthetic-github-token") in calls
+        assert not any(url.startswith(raw) for url, _ in calls)
+    else:
+        assert (raw + f"{folder}/index.html", None) in calls
+
+
 @pytest.mark.parametrize("trigger", ["download-size", "expanded-size", "file-count"])
 def test_gitlab_retries_oversized_repository_as_a_pinned_folder(tmp_path, monkeypatch, trigger):
     commit, pinned_module = "d" * 40, "e" * 40

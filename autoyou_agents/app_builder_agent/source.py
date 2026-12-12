@@ -208,7 +208,7 @@ def project_url(value: str) -> tuple[str, str]:
 
 
 def _archive_credentials(url: str) -> tuple[str, str, dict[str, str]] | None:
-    """Only attach credentials to the two repository archive endpoints."""
+    """Recognize repository archive URLs eligible for provider authentication."""
     parsed = https_url(url)
     if parsed.hostname == "codeload.github.com" and not parsed.query:
         match = re.fullmatch(rf"/({REPO_COMPONENT})/({REPO_COMPONENT})/zip/(.+)", parsed.path)
@@ -226,8 +226,18 @@ def _archive_credentials(url: str) -> tuple[str, str, dict[str, str]] | None:
     return None
 
 
+def repository_auth_headers(variable: str, headers: dict[str, str]) -> dict[str, str] | None:
+    token = os.environ.get(variable, "").strip()
+    if not token:
+        return None
+    if not re.fullmatch(r"[!-~]{1,4096}", token):
+        raise BuildError(f"The server's {variable} value is invalid.")
+    return {**headers, "Authorization": f"Bearer {token}"}
+
+
 async def fetch_download(
     get, url: str, output: Path, headers: dict[str, str] | None, max_bytes: int, *, limit_message: str,
+    on_chunk: Callable[[bytes], None] | None = None,
 ) -> int:
     try:
         for _ in range(5):
@@ -248,6 +258,8 @@ async def fetch_download(
                         if size > max_bytes:
                             raise ImportLimitError(limit_message)
                         stream.write(part)
+                        if on_chunk is not None:
+                            on_chunk(part)
                 return response.status
     except DownloadLimitError as exc:
         raise ImportLimitError(limit_message) from exc
@@ -263,13 +275,10 @@ async def download_archive(
         async with asyncio.timeout(180), open_public_https(max_bytes=max_bytes, seconds=180) as get:
             status = await fetch_download(get, url, output, headers, max_bytes, limit_message=limit_message)
             if allow_credentials and status in {401, 403, 404} and (credentials := _archive_credentials(url)):
-                endpoint, variable, headers = credentials
-                token = os.environ.get(variable, "").strip()
-                if not token:
+                endpoint, variable, request_headers = credentials
+                headers = repository_auth_headers(variable, request_headers)
+                if headers is None:
                     raise ArchiveUnavailable(status, f"The repository or ref is unavailable (HTTP {status}). Check the link, configure {variable} on the server for private access, or upload the checkout.")
-                if not re.fullmatch(r"[!-~]{1,4096}", token):
-                    raise BuildError(f"The server's {variable} value is invalid.")
-                headers["Authorization"] = f"Bearer {token}"
                 status = await fetch_download(get, endpoint, output, headers, max_bytes, limit_message=limit_message)
                 if status != 200:
                     raise ArchiveUnavailable(status, f"The repository or ref is unavailable (HTTP {status}). Check the link and the server token's repository access, or upload the checkout.")

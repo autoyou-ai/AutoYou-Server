@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
 
 import aiohttp
 
-from . import git_lfs, source
+from . import git_lfs, github_snapshot, source
 from .public_https import DownloadError
 from .source import ArchiveLocation, ArchiveUnavailable, BuildError, ImportLimitError, SourceTree
 
@@ -208,15 +208,19 @@ def _extract_snapshot(archive: Path, destination: Path) -> SourceTree:
 
 async def _stage_archive(
     locations: list[ArchiveLocation], archive: Path, destination: Path,
-) -> tuple[ArchiveLocation, dict[str, str] | None, SourceTree]:
+) -> tuple[ArchiveLocation, dict[str, str] | None, SourceTree, github_snapshot.FolderSnapshot | None]:
     deadline = asyncio.get_running_loop().time() + 180
+    downloaded = False
 
     async def attempt(location: ArchiveLocation) -> tuple[dict[str, str] | None, SourceTree]:
+        nonlocal downloaded
+        downloaded = False
         try:
             async with asyncio.timeout_at(deadline):
                 headers = await source.download_archive(location.url, archive, max_bytes=source.MAX_SOURCE_BYTES)
         except TimeoutError as exc:
             raise BuildError("Could not download the project archive from its public HTTPS host.") from exc
+        downloaded = True
         return headers, await asyncio.to_thread(_extract_snapshot, archive, destination)
 
     for index, location in enumerate(locations):
@@ -227,13 +231,25 @@ async def _stage_archive(
                 continue
             raise
         except ImportLimitError:
+            repository = _archive_repository(location.url) if location.directory else None
+            if repository is not None and repository.host == "github.com":
+                ref = urlsplit(location.url).path.split("/", 4)[4]
+                if downloaded:
+                    ref = await asyncio.to_thread(_commit_from_archive, archive)
+                archive.unlink(missing_ok=True)
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        snapshot = await github_snapshot.stage_folder(repository.path, ref, location.directory, destination)
+                except (aiohttp.ClientError, DownloadError, TimeoutError) as exc:
+                    raise BuildError("Could not download the selected GitHub folder over HTTPS.") from exc
+                return location, snapshot.headers, snapshot.tree, snapshot
             scoped = _gitlab_directory_archive(location)
             if scoped is None:
                 raise
             archive.unlink(missing_ok=True)
             location = scoped
             headers, tree = await attempt(location)
-        return location, headers, tree
+        return location, headers, tree, None
     raise BuildError("The repository link has no archive location.")
 
 
@@ -253,7 +269,7 @@ def _workspace_scope(root: Path, directory: Path) -> tuple[Path, str]:
 async def stage_project_url(
     locations: list[ArchiveLocation], archive: Path, destination: Path,
 ) -> tuple[Path, str]:
-    location, headers, tree = await _stage_archive(locations, archive, destination)
+    location, headers, tree, github_folder = await _stage_archive(locations, archive, destination)
     repository = _archive_repository(location.url)
     root = source.project_root(destination)
     if repository is None:
@@ -267,7 +283,8 @@ async def stage_project_url(
     try:
         async with asyncio.timeout(180):
             await _stage_dependencies(tree, root, repository, archive, headers,
-                                      scope=build_root if location.directory else None, archive_directory=archive_directory)
+                                      scope=build_root if location.directory else None, archive_directory=archive_directory,
+                                      github_folder=github_folder)
     except (aiohttp.ClientError, DownloadError, TimeoutError) as exc:
         raise BuildError("Could not download the project's pinned dependencies over HTTPS.") from exc
     except (zipfile.BadZipFile, EOFError, RuntimeError, NotImplementedError) as exc:
@@ -341,9 +358,10 @@ async def _stage_lfs(
 async def _stage_dependencies(
     tree: SourceTree, root: Path, repository: Repository, archive: Path, headers: dict[str, str] | None,
     *, scope: Path | None = None, archive_directory: Path | None = None,
+    github_folder: github_snapshot.FolderSnapshot | None = None,
 ) -> None:
-    remaining_bytes = source.MAX_SOURCE_BYTES - archive.stat().st_size
-    root_commit = ""
+    remaining_bytes = source.MAX_SOURCE_BYTES - (tree.size if github_folder else archive.stat().st_size)
+    root_commit = github_folder.commit if github_folder else ""
     if archive_directory is not None:
         root_commit = await asyncio.to_thread(_commit_from_archive, archive)
         remaining_bytes = await _stage_gitlab_metadata(tree, root, archive_directory, repository, root_commit,
@@ -359,6 +377,9 @@ async def _stage_dependencies(
             modules = {name: remote for name, remote in modules.items()
                        if (path := directory.joinpath(*name.split("/"))).is_relative_to(descendant)
                        or descendant.is_relative_to(path)}
+        scoped_pins = github_folder.pins if github_folder and depth == 0 else None
+        if scoped_pins is not None and scoped_pins.keys() - modules.keys():
+            raise BuildError("The selected GitHub folder contains a submodule missing from .gitmodules.")
         pointers = await asyncio.to_thread(git_lfs.pointers, directory, descendant)
         if not modules and not pointers:
             continue
@@ -371,7 +392,7 @@ async def _stage_dependencies(
             )
         if not modules:
             continue
-        pins = await _pinned_submodules(parent, revision, set(modules), parent_headers)
+        pins = scoped_pins if scoped_pins is not None else await _pinned_submodules(parent, revision, set(modules), parent_headers)
         if pins and (depth >= MAX_SUBMODULE_DEPTH or count + len(pins) > MAX_SUBMODULES):
             raise BuildError("The project exceeds the pinned submodule count or nesting limit.")
         count += len(pins)

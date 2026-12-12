@@ -19,6 +19,7 @@ For a source repair, include `edits` in the revised plan. Each edit supplies a p
 For a published Linux image, use `stack: "container"`, `mode: "web"`, the documented internal HTTP `port`, and a `container` object with the public `reference`. The object can include private absolute data `mounts`, literal `environment` values, a non-root numeric `user`, and a `command` argument array. Use `generate_secrets` inside that object for supported app variables such as `APP_SECRET`. App Builder can read these settings from a Compose file or a README `docker run` quick start. Compose can declare managed SQL and Redis dependencies. On restart, App Builder reuses the verified digest and the app's private data and secrets.
 
 For a GitHub or GitLab folder link, use paths relative to the linked folder. When that folder is part of a recognized Node or uv workspace or a Maven reactor, use paths relative to its workspace root and select the app with `workdir`.
+If the full repository exceeds the import limits, App Builder retries the linked folder. That folder needs to contain the app's required source and build files.
 
 For JavaScript commands using pnpm, Yarn, or Bun, set `package_manager` to the repository's exact pin, such as `pnpm@10.33.0`. Include the pin's checksum when the repository declares one. For a workspace, set `install_workdir` to the dependency installation directory when it differs from `workdir`. For example, use `"."` for installation at the repository root and `"apps/web"` to build and run the app.
 
