@@ -1,5 +1,5 @@
 # Optional local LLM runtime integrations.
-ollama==0.6.3
+ollama==0.6.5
 # CPU-only local intent routing; independent of Ollama and Apple frameworks.
 onnxruntime>=1.32.0,<2
 huggingface_hub>=0.34.0,<2.0.0
