@@ -518,12 +518,19 @@ class AppBuilds:
                 if plan.frontend and plan.frontend.api_prefix:
                     runner.frontend_archive = cache.get("frontend", "")
                 status("verifying", "Restarting the app and checking that it responds.")
-                endpoint = await asyncio.to_thread(runner.restart, plan, workspace)
+                try:
+                    endpoint = await asyncio.to_thread(runner.restart, plan, workspace)
+                except RuntimeUnavailable:
+                    raise
+                except (BuildError, OSError):
+                    LOGGER.info("App Builder could not restart the existing workload for %s", job_id)
                 if endpoint is None and cache:
                     status("preparing", "Restoring the verified build from this computer.")
                     clean_on_failure = True
                     try:
                         endpoint = await asyncio.to_thread(runner.restore, plan, workspace, cache)
+                    except RuntimeUnavailable:
+                        raise
                     except (BuildError, OSError):
                         if plan.container:
                             raise

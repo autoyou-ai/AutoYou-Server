@@ -63,7 +63,7 @@ When a web project uses static assets from supported CDNs, App Builder saves eli
 
 HTMX pages can swap HTML fragments and receive app events and navigation instructions through the protected preview. App Builder stages version-pinned HTMX and Hyperscript scripts referenced by their unpkg package URLs. App navigation stays under the current preview, and the app receives its own request URL.
 
-Projects that run commands use unprivileged containers with resource limits. The build can reach the supported package registries through a restricted relay. The running app has its own isolated network. After Docker stops the workload, opening the app restores its verified build and installed dependencies when the saved archive and images are available. App Builder falls back to the saved source when it needs to rebuild.
+Projects that run commands use unprivileged containers with resource limits. The build can reach the supported package registries through a restricted relay. The running app has its own isolated network. When the workload has stopped or cannot restart, App Builder restores its verified build and installed dependencies from the saved archive and images. It can rebuild from the saved source if restoration is unavailable. Both recovery paths retain the app's persistent data volumes.
 
 A ready-to-serve site keeps its protected preview across AutoYou restarts. App Builder reads the published directory from the saved project snapshot and uses the same browser sandbox and cache for its public dependencies.
 

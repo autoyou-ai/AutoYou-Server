@@ -3052,11 +3052,13 @@ def test_initial_login_is_available_to_the_owner_of_a_ready_fastapi_app(tmp_path
         assert generated["signing_key"] not in response.text
 
 
-def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recover_from_snapshot", [False, True], ids=["warm-restart", "snapshot-restore"])
+def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkeypatch, recover_from_snapshot):
     from autoyou_page_service import AutoYouPageService
 
     operations = []
     engine_checks = []
+    snapshot = {"archive": "prepared-0123456789abcdef.tar.gz"}
 
     class Runner:
         def __init__(self, _job_id, *, start_engine=False):
@@ -3068,7 +3070,7 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
             assert plan.mode == "static"
 
         def cache_build(self, _workspace):
-            return None
+            return snapshot.copy()
 
         def launch(self, _plan, workspace):
             (workspace / "relay.pem").touch()
@@ -3076,6 +3078,13 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
 
         def restart(self, plan, workspace):
             operations.append("restart")
+            if recover_from_snapshot:
+                raise source.BuildError("The running fixture lost one of its startup files.")
+            return self.launch(plan, workspace)
+
+        def restore(self, plan, workspace, cache):
+            operations.append("restore")
+            assert cache == snapshot
             return self.launch(plan, workspace)
 
         def clean(self, *, remove_data=False):
@@ -3147,7 +3156,7 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
         assert manager.preview_target(job_id, token)[0] == 12345
         assert client.post(f"{path}/restart").status_code == 202
         wait_ready(client, path)
-        assert operations == ["prepare", "restart"]
+        assert operations == (["prepare", "restart", "restore"] if recover_from_snapshot else ["prepare", "restart"])
         assert client.get(f"/runtime/{job_id}/{token}/").status_code == 404
         assert client.delete(path).json() == {"removed": True}
         assert builds.catalog_entries() == []
@@ -5193,7 +5202,8 @@ server.listen(Number(process.env.PORT), '0.0.0.0');
 
 
 @pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
-def test_app_live_connections_and_restart_keep_runtime_data(tmp_path, monkeypatch):
+@pytest.mark.parametrize("damage_workload", [False, True], ids=["stopped-workload", "failed-warm-restart"])
+def test_app_live_connections_and_restart_keep_runtime_data(tmp_path, monkeypatch, damage_workload):
     from autoyou_page_service import AutoYouPageService
     from autoyou_agents.shared_tools import scheduler_mission_control
 
@@ -5258,13 +5268,17 @@ def test_app_live_connections_and_restart_keep_runtime_data(tmp_path, monkeypatc
                 assert client.get(preview + "state").json() == {"starts": 2, "seed": "updated by the app"}
                 assert runner.docker("container", "inspect", "--format", "{{.Id}}", runner.name) == original
 
-                # Force a cold recovery of this test workload. Opening the launch
-                # URL should restore its npm output and verify without installing.
+                # Opening the launch URL should restore the verified npm build
+                # when the container is gone or its local command no longer starts.
                 assert manager.read(job["id"])["prepared_build"]
-                runner.docker("stop", "--time", "2", runner.name)
+                if damage_workload:
+                    runner.docker("exec", runner.name, "mv", "/work/app.js", "/work/displaced-app.js")
+                    runner.docker("stop", "--time", "2", runner.relay)
+                else:
+                    runner.docker("stop", "--time", "2", runner.name)
                 with monkeypatch.context() as cold:
                     def fail_install(*_args):
-                        raise source.BuildError("Cold recovery attempted a fresh installation")
+                        raise source.BuildError("Snapshot recovery attempted a fresh installation")
 
                     cold.setattr(DockerRunner, "prepare", fail_install)
                     recovering = client.get(job["launch_path"], follow_redirects=False)
