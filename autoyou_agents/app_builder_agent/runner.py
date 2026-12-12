@@ -38,8 +38,8 @@ from .container_plan import (SECRET_NAMES, data_mounts, image_repository, public
                              published_app_secrets, runtime_user)
 from .fastapi_project import ADAPT_FRONTEND, INITIAL_EMAIL, credentials
 from .php_runtime import LARAVEL_APP_KEY, LARAVEL_INITIALIZE, PHP_RECIPE_LABEL, php_image_recipe
-from .plan import (BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, DEFAULT_IMAGE_VERSIONS, IMAGES, MAVEN_APP, NATIVE_APP,
-                   PYTHON_ENV_DIR, RUNNER_USER_BIN, BuildPlan, FrontendPlan)
+from .plan import (BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, DEFAULT_IMAGE_VERSIONS, DOTNET_PUBLISH_DIR, IMAGES, MAVEN_APP,
+                   NATIVE_APP, PYTHON_ENV_DIR, RUNNER_USER_BIN, BuildPlan, FrontendPlan)
 from .project_edits import ProjectEdit, edited_files
 from .services import MYSQL_SERVICES, SERVICE_VERSIONS, CompanionService, service_password
 from .source import MAX_SOURCE_BYTES, BuildError, extract_archive, project_tar
@@ -1513,10 +1513,15 @@ class DockerRunner:
                 self.invoke(plan, ["--help"])
                 return AppEndpoint(None, view="cli")
             command = plan.run
+            options = ["-d"]
             if plan.mode == "static":
                 static = ["python", "-c", PYTHON_STATIC] if plan.stack == "python" else ["node", "-e", NODE_STATIC]
                 command = ["sh", "-c", 'cd "$1" && shift && exec "$@"', "serve-static", plan.directory, *static]
-            self._exec(plan, ["/usr/bin/setsid", "/bin/sh", "-c", SERVE, "serve-project", *command], "-d")
+            elif (plan.stack == "dotnet" and len(command) > 1 and command[0] == "dotnet"
+                  and PurePosixPath(command[1]).parent == PurePosixPath(DOTNET_PUBLISH_DIR)):
+                # ASP.NET resolves published static assets relative to its content root.
+                options.extend(("--env", f"ASPNETCORE_CONTENTROOT={DOTNET_PUBLISH_DIR}"))
+            self._exec(plan, ["/usr/bin/setsid", "/bin/sh", "-c", SERVE, "serve-project", *command], *options)
         deadline = time.monotonic() + STARTUP_TIMEOUT
         project_port, address = (self._wait_for_listener(plan, deadline)
                                  if plan.mode == "web" and not plan.container else (plan.port, ""))

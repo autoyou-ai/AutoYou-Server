@@ -5903,10 +5903,26 @@ app.MapGet("/message", () => new { message = "ASP.NET fixture" });
 app.Run();
 '''
         elif web:
-            code = '''using Newtonsoft.Json;
-var builder = WebApplication.CreateBuilder(args);
+            pages = app / "Pages"
+            pages.mkdir()
+            (pages / "Index.cshtml").write_text(
+                '''@page
+@addTagHelper *, Microsoft.AspNetCore.Mvc.TagHelpers
+@inject Microsoft.AspNetCore.Hosting.IWebHostEnvironment HostEnvironment
+@using Newtonsoft.Json
+<meta name="fixture-root" content="@HostEnvironment.ContentRootPath" />
+<link rel="stylesheet" href="~/fixture.css" asp-append-version="true" />
+<h1>.NET fixture @Html.Raw(JsonConvert.ToString("NuGet"))</h1>
+''', encoding="ascii",
+            )
+            webroot = app / "wwwroot"
+            webroot.mkdir()
+            (webroot / "fixture.css").write_bytes(b"h1{color:blue}\n")
+            code = '''var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddRazorPages();
 var app = builder.Build();
-app.MapGet("/", () => Results.Content("<h1>.NET fixture " + JsonConvert.ToString("NuGet") + "</h1>", "text/html"));
+app.MapStaticAssets();
+app.MapRazorPages();
 app.Run();
 '''
         else:
@@ -5936,9 +5952,17 @@ else {
         launched = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent"))
         assert launched.status_code == 200
         if stack in {"go", "dotnet-web"}:
-            preview = re.search(r'<iframe[^>]+src="([^"]+)"', launched.text)[1].removeprefix("/agent/app_builder_agent")
+            prefix = "/agent/app_builder_agent"
+            preview = re.search(r'<iframe[^>]+src="([^"]+)"', launched.text)[1].removeprefix(prefix)
             expected = 'Go fixture 00000000-0000-0000-0000-000000000000' if stack == "go" else '.NET fixture "NuGet"'
-            assert expected in client.get(preview).text
+            page = client.get(preview)
+            assert expected in page.text
+            if stack == "dotnet-web":
+                assert f'<meta name="fixture-root" content="{DOTNET_PUBLISH_DIR}"' in page.text
+                stylesheet = re.search(r'<link rel="stylesheet" href="([^"]+)"', page.text)[1]
+                assert stylesheet.startswith(prefix + preview)
+                asset = client.get(stylesheet.removeprefix(prefix))
+                assert asset.status_code == 200 and asset.text == "h1{color:blue}\n"
         elif stack in {"dotnet-api", "java-api"}:
             schema_path, label = ("/v3/api-docs", "Spring Boot fixture") if stack == "java-api" else (
                 "/openapi/v1.json", "ASP.NET fixture",

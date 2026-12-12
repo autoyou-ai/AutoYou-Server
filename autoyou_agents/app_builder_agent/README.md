@@ -79,7 +79,7 @@ Web and command-line apps have a private Docker data volume at `/data`, availabl
 
 Go builds use the public Go module proxy and checksum database. Rust builds use crates.io. Go and Rust builds save the compiled executable in the prepared snapshot and use a separate compiler cache during the build. Dependencies from private module registries can be included in the submitted checkout as vendored dependencies.
 
-.NET builds use Microsoft's Linux SDK images and the public NuGet package endpoints. Applications run from their published DLL and restart from the saved publish output. An imported project can define local package sources for dependencies included in the checkout. For apps with no homepage, App Builder checks the standard ASP.NET Core and Swashbuckle OpenAPI routes to generate the operation form.
+.NET builds use Microsoft's Linux SDK images and the public NuGet package endpoints. Applications run from their published DLL and restart from the saved publish output. ASP.NET Core apps launched from the App Builder publish directory load configuration and generated static assets from that directory. An imported project can define local package sources for dependencies included in the checkout. For apps with no homepage, App Builder checks the standard ASP.NET Core and Swashbuckle OpenAPI routes to generate the operation form.
 
 Maven builds use the official Maven image with Eclipse Temurin and reach Maven Central through the build relay. App Builder looks for an executable archive in the selected project's `target` directory and prefers a single repackaged Spring Boot archive when the project also produces a thin JAR. The protected preview starts from the saved archive after a restart.
 
