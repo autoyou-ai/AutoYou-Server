@@ -19,7 +19,8 @@ param(
     [string]$Version,
     [int]$JobCount = 0,  # 0 = auto-detect CPU cores
     # A PyAV wheel from scripts/build_codec_clean_av.py, or preinstall a qualified wheel.
-    [string]$AvWheel = $env:AUTOYOU_AV_WHEEL
+    [string]$AvWheel = $env:AUTOYOU_AV_WHEEL,
+    [string]$FfmpegZip = $env:AUTOYOU_FFMPEG_ZIP
 )
 
 $ErrorActionPreference = "Stop"
@@ -1669,7 +1670,8 @@ if (-not [string]::IsNullOrWhiteSpace($AvWheel)) {
 }
 # A missing -AvWheel must not silently package PyPI's GPL FFmpeg libraries.
 # This also accepts a qualified wheel already installed in the build environment.
-$codecCheckArguments = @((Join-Path $repoRoot "scripts\build_codec_clean_av.py"), "--check-installed")
+$codecBuildScript = Join-Path $repoRoot "scripts\build_codec_clean_av.py"
+$codecCheckArguments = @($codecBuildScript, "--check-installed")
 if ($AllowUnresolvedCodecLicenses) {
     Write-Warning "Allowing unresolved x264/x265 licensing for internal testing only. Do not distribute this build."
     $codecCheckArguments += "--allow-unresolved-codecs"
@@ -2097,21 +2099,12 @@ $runtimePlaywrightRoot = Join-Path $runtimeRoot "playwright"
 $runtimeWhisperRoot = Join-Path $runtimeRoot "whisper"
 $runtimeFfmpegRoot = Join-Path $runtimeRoot "ffmpeg"
 
-New-Item -ItemType Directory -Force -Path $runtimeRoot, $runtimeNodeRoot, $runtimePlaywrightRoot, $runtimeWhisperRoot, $runtimeFfmpegRoot | Out-Null
-$ffmpegCandidates = @(
-    $env:AUTOYOU_TV_FFMPEG,
-    $(if (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue) { (Get-Command ffmpeg.exe).Source }),
-    $(Get-ChildItem -Path "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter "ffmpeg.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName)
-)
-$discoveredFFmpeg = $ffmpegCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-if ($discoveredFFmpeg) {
-    $ffmpegDir = Split-Path -Parent $discoveredFFmpeg
-    $destBin = Join-Path $runtimeFfmpegRoot "bin"
-    New-Item -ItemType Directory -Force -Path $destBin | Out-Null
-    Copy-Item (Join-Path $ffmpegDir "ffmpeg.exe") $destBin -Force -ErrorAction SilentlyContinue
-    Copy-Item (Join-Path $ffmpegDir "ffprobe.exe") $destBin -Force -ErrorAction SilentlyContinue
-    Write-Host "Bundled FFmpeg and FFprobe into packaged runtime: $destBin"
+New-Item -ItemType Directory -Force -Path $runtimeRoot, $runtimeNodeRoot, $runtimePlaywrightRoot, $runtimeWhisperRoot | Out-Null
+$ffmpegStageArguments = @($codecBuildScript, "--stage-ffmpeg", $runtimeFfmpegRoot)
+if (-not [string]::IsNullOrWhiteSpace($FfmpegZip)) {
+    $ffmpegStageArguments += @("--ffmpeg-zip", (Resolve-Path -LiteralPath $FfmpegZip).Path)
 }
+Invoke-CheckedCommand -FilePath $pythonExe -Arguments $ffmpegStageArguments
 Copy-Item (Join-Path $nodeRuntimeRoot "*") $runtimeNodeRoot -Recurse -Force
 Copy-Item (Join-Path $playwrightRoot "*") $runtimePlaywrightRoot -Recurse -Force
 Install-WhisperCppRuntime -RuntimeRoot $runtimeWhisperRoot -PythonExe $pythonExe

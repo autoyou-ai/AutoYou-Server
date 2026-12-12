@@ -9,7 +9,7 @@ import pytest
 
 from autoyou_agents.media_agent.website.backend.app import create_app
 from autoyou_agents.media_agent.website.backend import playback
-from autoyou_agents.media_agent.website.backend.jobs import executable, Jobs
+from autoyou_agents.media_agent.website.backend.jobs import executable, Jobs, probe
 
 
 def seed(client):
@@ -69,7 +69,7 @@ async def test_real_hls_encoding_publishes_only_complete_versions(tmp_path):
     from autoyou_agents.media_agent.website.backend.store import Store
     store = Store(tmp_path); source = store.media_dir / "Synthetic.mp4"
     subprocess.run([executable("ffmpeg"), "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "5", "-c:v", "libx264", "-c:a", "aac", str(source)], check=True, timeout=30)
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "5", "-c:v", "mpeg4", "-c:a", "aac", str(source)], check=True, timeout=30)
     item, _ = store.add_item(source_key="synthetic", title="Synthetic film", file_path=str(source))
     jobs = Jobs(store); job = store.add_job("streaming", {"item_id": item["id"]})
     await jobs.streaming(job)
@@ -79,6 +79,12 @@ async def test_real_hls_encoding_publishes_only_complete_versions(tmp_path):
     assert "#EXT-X-ENDLIST" in playlist and playlist.count("#EXTINF:") == 3
     assert len(list((root / "360p").glob("*.ts"))) == 3
     assert source.is_file() and not list(root.rglob("*.tmp"))
+
+    browser_job = store.add_job("transcode", {"item_id": item["id"]})
+    await jobs.transcode(browser_job)
+    item = store.item(item["id"])
+    assert playback.browser_ready(store, item)
+    assert probe(Path(item["technical"]["browser_path"]))["video_codec"] == "h264"
 
 
 @pytest.mark.asyncio

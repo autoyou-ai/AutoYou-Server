@@ -17,6 +17,7 @@ from urllib.parse import urlencode, urlsplit
 
 from fastapi import HTTPException
 from shared import content_files
+from shared.media_generation_runtime import ffmpeg_h264_encoder, ffmpeg_h264_file_args
 from shared.secure_storage import write_secure_file
 
 from .media import MEDIA_EXTENSIONS, VIDEO_EXTENSIONS, fetch_response, http_session, media_kind, parse_name, permitted_path, public_url, subtitles, subtitle_content
@@ -37,21 +38,23 @@ def executable(name: str) -> str | None:
     if configured and Path(configured).is_file():
         return configured
 
-    found = shutil.which(name)
-    if found:
-        return found
-
     import sys
     exe_name = name + (".exe" if sys.platform == "win32" else "")
     candidates: list[Path] = []
 
     res_root = os.getenv("AUTOYOU_PACKAGED_RESOURCES_ROOT")
     if res_root:
-        candidates.extend([
+        for candidate in (
             Path(res_root) / "runtime" / "ffmpeg" / "bin" / exe_name,
             Path(res_root) / "runtime" / "ffmpeg" / exe_name,
             Path(res_root) / "bin" / exe_name,
-        ])
+        ):
+            if candidate.is_file():
+                return str(candidate)
+
+    found = shutil.which(name)
+    if found:
+        return found
 
     py_dir = Path(sys.executable).resolve().parent
     candidates.extend([
@@ -529,12 +532,13 @@ class Jobs:
             root.mkdir(parents=True, exist_ok=True)
             published = False
             try:
+                encoder = await asyncio.to_thread(ffmpeg_h264_encoder, ffmpeg)
                 variants = []
                 for height, bitrate in playback.profiles(info.get("height")):
                     destination = root / f"{height}p"
                     destination.mkdir(exist_ok=True)
-                    await self.run_process(job, playback.ffmpeg_args(ffmpeg, source, destination, height, bitrate),
-                                           duration=info.get("duration", 0))
+                    args = playback.ffmpeg_args(ffmpeg, source, destination, height, bitrate, encoder=encoder)
+                    await self.run_process(job, args, duration=info.get("duration", 0))
                     if not (destination / "index.m3u8").is_file():
                         raise ValueError("The host did not produce a streaming playlist")
                     segment = next(iter(sorted(destination.glob("segment-*.ts"))), None)
@@ -589,8 +593,11 @@ class Jobs:
         duration = info.get("duration", 0)
         # Only convert what the browser cannot play: an 8-bit H.264 picture is kept as it is
         # (an HDTV .mkv usually needs just its AC-3 sound converted, seconds instead of minutes).
-        codecs = (["-c:v", "copy"] if info.get("video_codec") == "h264" and info.get("pixel_format") in BROWSER_PIXEL_FORMATS
-                  else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"])
+        if info.get("video_codec") == "h264" and info.get("pixel_format") in BROWSER_PIXEL_FORMATS:
+            codecs = ["-c:v", "copy"]
+        else:
+            codecs = await asyncio.to_thread(ffmpeg_h264_file_args, ffmpeg, crf=21,
+                                             width=info.get("width") or 1920, height=info.get("height") or 1080)
         codecs += ["-c:a", "copy"] if info.get("audio_codec") in {None, "aac", "mp3"} else ["-c:a", "aac", "-b:a", "192k"]
         for leftover in (partial_path, partial_path.with_name(partial_path.name + ".sealed")):
             if leftover.exists():

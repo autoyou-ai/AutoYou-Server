@@ -177,6 +177,8 @@ def test_restart_resumes_local_preparation_and_clears_half_written_versions(live
 
 
 def test_hdtv_episode_keeps_its_picture_and_converts_only_the_sound(live_layout, monkeypatch):
+    from shared.media_generation_runtime import ffmpeg_h264_file_args
+
     ffmpeg, ffprobe = executable("ffmpeg"), executable("ffprobe")
     if not ffmpeg or not ffprobe:
         pytest.skip("Requires optional host FFmpeg and FFprobe")
@@ -193,7 +195,7 @@ def test_hdtv_episode_keeps_its_picture_and_converts_only_the_sound(live_layout,
         item, source = episode(store, content=None)
         subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24",
                         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "1",
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "ac3", str(source)],
+                        *ffmpeg_h264_file_args(ffmpeg, crf=20, width=160, height=90, fps=24), "-c:a", "ac3", str(source)],
                        check=True, capture_output=True, timeout=30)
         store.update_item(item["id"], {"technical": {"extension": ".mkv", "probe_error": True}})
         failed_attempt(store, item, source, INTERRUPTED)

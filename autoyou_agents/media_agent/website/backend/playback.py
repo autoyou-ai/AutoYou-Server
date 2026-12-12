@@ -85,12 +85,15 @@ def profiles(height: int | None) -> list[tuple[int, int]]:
     return list(result.items())
 
 
-def ffmpeg_args(ffmpeg: str, source: Path, destination: Path, height: int, bitrate: int) -> list[str]:
+def ffmpeg_args(ffmpeg: str, source: Path, destination: Path, height: int, bitrate: int, *, encoder: str) -> list[str]:
+    encoder_options = []
+    if encoder == "libx264":
+        encoder_options = ["-preset", "veryfast", "-profile:v", "main", "-maxrate", str(bitrate),
+                           "-bufsize", str(bitrate * 2), "-keyint_min", "60", "-sc_threshold", "0"]
     return [ffmpeg, "-nostdin", "-hide_banner", "-y", "-i", str(source),
             "-map", "0:v:0", "-map", "0:a:0?", "-vf", f"scale=-2:min(ih\\,{height}),fps=30",
-            "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "main", "-pix_fmt", "yuv420p",
-            "-threads", "2", "-b:v", str(bitrate), "-maxrate", str(bitrate), "-bufsize", str(bitrate * 2),
-            "-g", "60", "-keyint_min", "60", "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*2)",
+            "-c:v", encoder, "-pix_fmt", "yuv420p", "-threads", "2", "-b:v", str(bitrate), *encoder_options,
+            "-g", "60", "-force_key_frames", "expr:gte(t,n_forced*2)",
             "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-f", "hls", "-hls_time", "2",
             "-hls_playlist_type", "vod", "-hls_flags", "independent_segments+temp_file",
             "-hls_segment_filename", str(destination / "segment-%05d.ts"),

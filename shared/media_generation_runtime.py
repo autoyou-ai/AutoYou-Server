@@ -22,10 +22,11 @@ import sys
 import tempfile
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from shared.platform_runtime import get_application_root
+from shared.platform_runtime import PACKAGED_RESOURCES_ROOT_ENV, get_application_root
 from shared.process_lifecycle import OwnedProcessJob, process_spawn_kwargs
 from shared.secure_storage import append_secure_file, write_secure_file
 
@@ -677,7 +678,7 @@ def find_ffmpeg_executables(app_dir: Path | None = None) -> dict[str, str]:
     except Exception:
         pass
     exe_dir = Path(sys.executable).resolve().parent
-    search_dirs.extend([exe_dir / "ffmpeg", exe_dir.parent / "runtime" / "ffmpeg"])
+    search_dirs.extend([exe_dir / "runtime" / "ffmpeg", exe_dir / "ffmpeg", exe_dir.parent / "runtime" / "ffmpeg"])
     if os.name != "nt":
         search_dirs.extend([Path("/usr/bin"), Path("/opt/homebrew/bin"), Path("/usr/local/bin")])
 
@@ -686,17 +687,54 @@ def find_ffmpeg_executables(app_dir: Path | None = None) -> dict[str, str]:
         env_val = str(os.getenv(env_key) or "").strip()
         if env_val:
             candidates.append(env_val)
+        executable_name = f"{tool_name}{suffix}"
+        resources_root = os.getenv(PACKAGED_RESOURCES_ROOT_ENV)
+        if resources_root:
+            packaged_ffmpeg = Path(resources_root) / "runtime" / "ffmpeg"
+            candidates.extend(str(path / executable_name) for path in (packaged_ffmpeg / "bin", packaged_ffmpeg))
         on_path = shutil.which(tool_name)
         if on_path:
             candidates.append(on_path)
         for directory in search_dirs:
-            candidates.append(str(directory / f"{tool_name}{suffix}"))
+            candidates.append(str(directory / executable_name))
+            candidates.append(str(directory / "bin" / executable_name))
         for candidate in candidates:
             path = Path(candidate).expanduser()
             if path.is_file():
                 found[tool_name] = str(path)
                 break
     return found
+
+
+@lru_cache(maxsize=16)
+def _ffmpeg_h264_encoder(executable: Path, _modified_ns: int, _size: int) -> str:
+    result = subprocess.run(
+        [str(executable), "-hide_banner", "-encoders"], capture_output=True, check=True,
+        stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace", timeout=10,
+        **process_spawn_kwargs(hide_window=True),
+    )
+    available = set(re.findall(r"^\s*V[A-Z.]{5}\s+(\S+)", result.stdout, re.MULTILINE))
+    for encoder in ("libx264", "libopenh264"):
+        if encoder in available:
+            return encoder
+    raise RuntimeError("FFmpeg needs a software H.264 encoder (libx264 or libopenh264).")
+
+
+def ffmpeg_h264_encoder(ffmpeg: str) -> str:
+    """Pick an encoder from the CLI build, which can differ from PyAV's libraries."""
+    executable = Path(ffmpeg).resolve()
+    stat = executable.stat()
+    return _ffmpeg_h264_encoder(executable, stat.st_mtime_ns, stat.st_size)
+
+
+def ffmpeg_h264_file_args(ffmpeg: str, *, crf: int, width: int, height: int, fps: int = 30) -> list[str]:
+    encoder = ffmpeg_h264_encoder(ffmpeg)
+    if encoder == "libx264":
+        quality = ["-preset", "veryfast", "-crf", str(crf)]
+    else:
+        bitrate = max(500_000, width * height * fps // 10)
+        quality = ["-b:v", str(bitrate), "-g", "250"]
+    return ["-c:v", encoder, "-pix_fmt", "yuv420p", *quality]
 
 
 def _materialize_media_path(stack: Any, path: Path) -> Path:
@@ -909,6 +947,7 @@ def assemble_video_clips(
     target_w += target_w % 2
     target_h += target_h % 2
     target_fps = max(8, min(60, int(fps or 24)))
+    normalize_video = ffmpeg_h264_file_args(ffmpeg, crf=20, width=target_w, height=target_h, fps=target_fps)
 
     import contextlib
 
@@ -932,7 +971,7 @@ def assemble_video_clips(
                 cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
             cmd += [
                 "-vf", vf,
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                *normalize_video,
                 "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
             ]
             if not has_audio:
@@ -983,7 +1022,7 @@ def assemble_video_clips(
             cmd += [
                 "-filter_complex", filter_complex,
                 "-map", "[vout]", "-map", "[aout]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                *ffmpeg_h264_file_args(ffmpeg, crf=19, width=target_w, height=target_h, fps=target_fps),
                 "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k",
                 "-movflags", "+faststart", str(stitched_path),
             ]

@@ -9,9 +9,13 @@
 __copyright__ = "Copyright (c) 2026 OpenStorey LLC. All rights reserved."
 __license__ = "AutoYou Source-Available License (see LICENSE)"
 
-from scripts import build_codec_clean_av as build
+import hashlib
+import json
+from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
+from scripts import build_codec_clean_av as build
 
 __debug_trace_y__ = "AUTOYOU-PROVENANCE-Y-000000000000000000000000-b622c59e874c726387d7e5cf"
 
@@ -63,6 +67,36 @@ def test_downloads_are_checked_against_the_pinned_hash(tmp_path):
     else:
         raise AssertionError("a file with the wrong hash was accepted")
     assert build.verified(archive, build.sha256(archive)) == archive
+
+
+def test_stage_and_verify_exact_ffmpeg_runtime(tmp_path, monkeypatch, capsys):
+    payload = {"LICENSE.txt": b"synthetic license", "bin/ffmpeg.exe": b"synthetic ffmpeg",
+               "bin/ffprobe.exe": b"synthetic ffprobe", "bin/avcodec-62.dll": b"synthetic shared codec"}
+    manifest = tmp_path / "sha256.json"
+    manifest.write_text(json.dumps({name: hashlib.sha256(data).hexdigest() for name, data in payload.items()}))
+    monkeypatch.setattr(build, "FFMPEG_RUNTIME_HASHES", manifest)
+    archive_name = Path(build.FFMPEG_URL).name
+    archive = tmp_path / archive_name
+    with ZipFile(archive, "w") as bundle:
+        for name, data in payload.items():
+            bundle.writestr(f"{archive.stem}/{name}", data)
+        bundle.writestr(f"{archive.stem}/bin/ffplay.exe", b"unused executable")
+    destination = tmp_path / "stage" / "ffmpeg"
+    args = ["--ffmpeg-zip", str(archive), "--stage-ffmpeg", str(destination)]
+    assert build.main(args) == 1
+    assert not destination.exists()
+    monkeypatch.setattr(build, "FFMPEG_SHA256", build.sha256(archive))
+    assert build.main(args) == 0
+    assert build.main(["--check-ffmpeg", str(destination)]) == 0
+    assert not (destination / "bin/ffplay.exe").exists()
+
+    (destination / "bin/ffmpeg.exe").write_bytes(b"synthetic host replacement")
+    (destination / "bin/avcodec-62.dll").unlink()
+    assert build.main(["--check-ffmpeg", str(destination)]) == 1
+    assert build.main(args) == 1
+    message = capsys.readouterr().err
+    assert "bin/ffmpeg.exe does not match the pinned FFmpeg build" in message
+    assert "missing bin/avcodec-62.dll" in message
 
 
 @pytest.fixture

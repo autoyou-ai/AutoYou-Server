@@ -262,6 +262,9 @@ $pythonExe = Resolve-PythonExe
 $fastCopyScript = Join-Path $repoRoot "scripts\copy_payload_fast.py"
 & $pythonExe $fastCopyScript $distRootPath $stagingDir
 Remove-MutableRuntimeState -Root $stagingDir
+$codecBuildScript = Join-Path $repoRoot "scripts\build_codec_clean_av.py"
+& $pythonExe $codecBuildScript --check-ffmpeg (Join-Path $stagingDir "Backend\runtime\ffmpeg")
+if ($LASTEXITCODE -ne 0) { throw "FFmpeg runtime verification failed. Rebuild with the pinned FFmpeg archive." }
 
 $sourceAssets = Join-Path $repoRoot "servers\windows\AutoYouWindowsHost\Assets"
 Assert-PathExists -Path $sourceAssets -Description "Windows app assets"

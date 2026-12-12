@@ -5,7 +5,7 @@
 # AI/ML training use prohibited without written authorization; see LICENSE.
 # AUTOYOU-PROVENANCE-N-6d656e7473206f6e6c792077-c7af28a2d674da13684ef69e
 
-"""Build a Windows PyAV wheel without the GPL x264 and x265 libraries.
+"""Build a Windows PyAV wheel and stage FFmpeg without x264 and x265.
 
 PyAV's Windows wheels link FFmpeg against x264 and x265 (GPL-2.0), which a
 Microsoft Store package cannot redistribute without commercial licenses, and
@@ -29,12 +29,15 @@ __license__ = "AutoYou Source-Available License (see LICENSE)"
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -44,10 +47,10 @@ __debug_trace_n__ = "AUTOYOU-PROVENANCE-N-6d656e7473206f6e6c792077-c7af28a2d674d
 PYAV_VERSION = "16.1.0"
 PYAV_SDIST_SHA256 = "a094b4fd87a3721dacf02794d3d2c82b8d712c85b9534437e82a8a978c175ffd"
 FFMPEG_URL = (
-    "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-07-12-47/"
-    "ffmpeg-n8.1.3-34-ga35157abb9-win64-lgpl-shared-8.1.zip"
+    "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-11-12-45/"
+    "ffmpeg-n8.1.4-18-g22b33bc196-win64-lgpl-shared-8.1.zip"
 )
-FFMPEG_SHA256 = "1ae156959395f0f0b3ad97674de02dc21fb3bbee01142a0d8f744467b5cd5886"
+FFMPEG_SHA256 = "b1f3e1db6c559c6af2848ff727dbb719cf0a5b91a8b0c62e307ddf89851ef7c5"
 BUILD_TOOLS = ("setuptools==84.2.1", "cython==3.3.0", "wheel==0.48.0", "delvewheel==1.13.1")
 # AutoYou's calls need these in FFmpeg: aiortc's VP8 and Opus, and H.264
 # encoders that are not x264.
@@ -55,6 +58,7 @@ REQUIRED_FFMPEG_OPTIONS = ("--enable-libvpx", "--enable-libopus", "--enable-libo
 FORBIDDEN_FFMPEG_OPTIONS = ("--enable-gpl", "--enable-nonfree", "--enable-libx264", "--enable-libx265")
 GPL_LIBRARY_NAMES = ("libx264", "libx265")
 REPO_ROOT = Path(__file__).resolve().parents[1]
+FFMPEG_RUNTIME_HASHES = REPO_ROOT / "docs" / "legal" / "licenses" / "windows-ffmpeg-runtime-sha256.json"
 
 
 class BuildError(RuntimeError):
@@ -80,12 +84,25 @@ def download(url: str, destination: Path, expected: str) -> Path:
     if destination.is_file() and sha256(destination) == expected:
         return destination
     destination.parent.mkdir(parents=True, exist_ok=True)
-    partial = destination.with_name(destination.name + ".part")
     print(f"Downloading {url}")
-    with urllib.request.urlopen(url, timeout=120) as response, partial.open("wb") as handle:
-        shutil.copyfileobj(response, handle)
-    os.replace(partial, destination)
-    return verified(destination, expected)
+    with tempfile.TemporaryDirectory(prefix="download-", dir=destination.parent) as temp_dir:
+        partial = Path(temp_dir) / destination.name
+        with urllib.request.urlopen(url, timeout=120) as response, partial.open("wb") as handle:
+            shutil.copyfileobj(response, handle)
+        verified(partial, expected)
+        os.replace(partial, destination)
+    return destination
+
+
+def ffmpeg_archive(work_dir: Path, local_archive: Path | None) -> Path:
+    if local_archive is not None:
+        return verified(local_archive, FFMPEG_SHA256)
+    archive_name = FFMPEG_URL.rsplit("/", 1)[1]
+    try:
+        return download(FFMPEG_URL, work_dir / "downloads" / archive_name, FFMPEG_SHA256)
+    except urllib.error.HTTPError as exc:
+        raise BuildError(f"Could not download {archive_name} (HTTP {exc.code}). "
+                         "Pass the retained archive with --ffmpeg-zip.") from exc
 
 
 def ffmpeg_configuration_problems(configuration: str, required: tuple[str, ...] = REQUIRED_FFMPEG_OPTIONS) -> list[str]:
@@ -117,6 +134,41 @@ def extract_ffmpeg(archive: Path, work_dir: Path) -> Path:
     return root
 
 
+def ffmpeg_runtime_problems(root: Path, hashes: dict[str, str]) -> list[str]:
+    files = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
+    problems = [f"{root}: unexpected file {name}" for name in sorted(files - hashes.keys())]
+    for name, expected in hashes.items():
+        if name not in files:
+            problems.append(f"{root}: missing {name}")
+        elif sha256(root / name) != expected:
+            problems.append(f"{root}: {name} does not match the pinned FFmpeg build")
+    return problems
+
+
+def stage_ffmpeg(work_dir: Path, local_archive: Path | None, destination: Path) -> None:
+    hashes = json.loads(FFMPEG_RUNTIME_HASHES.read_text(encoding="utf-8"))
+    if destination.exists():
+        problems = ffmpeg_runtime_problems(destination, hashes)
+        if problems:
+            raise BuildError("Existing FFmpeg payload is invalid. Stage into a clean build output.\n" + "\n".join(problems))
+        return
+
+    archive = ffmpeg_archive(work_dir, local_archive)
+    archive_root = Path(FFMPEG_URL.rsplit("/", 1)[1]).stem
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ffmpeg-", dir=destination.parent) as temp_dir:
+        staging = Path(temp_dir) / "runtime"
+        (staging / "bin").mkdir(parents=True)
+        with zipfile.ZipFile(archive) as bundle:
+            for name in hashes:
+                with bundle.open(f"{archive_root}/{name}") as source, (staging / name).open("wb") as target:
+                    shutil.copyfileobj(source, target)
+        problems = ffmpeg_runtime_problems(staging, hashes)
+        if problems:
+            raise BuildError("\n".join(problems))
+        staging.rename(destination)
+
+
 def wheel_problems(names: list[str]) -> list[str]:
     problems = [f"{name} is GPL" for name in names if any(lib in name.lower() for lib in GPL_LIBRARY_NAMES)]
     if not any(name.startswith("av.libs/avcodec-") for name in names):
@@ -130,9 +182,7 @@ def run(command: list[str], **kwargs) -> None:
 
 
 def build(python: Path, work_dir: Path, ffmpeg_zip: Path | None, output_dir: Path) -> Path:
-    archive = verified(ffmpeg_zip, FFMPEG_SHA256) if ffmpeg_zip else download(
-        FFMPEG_URL, work_dir / "downloads" / FFMPEG_URL.rsplit("/", 1)[1], FFMPEG_SHA256
-    )
+    archive = ffmpeg_archive(work_dir, ffmpeg_zip)
     ffmpeg = extract_ffmpeg(archive, work_dir)
 
     venv = work_dir / "build-venv"
@@ -224,8 +274,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--python", type=Path, default=Path(sys.executable),
                         help="Python 3.11 or newer to build with (the wheel is abi3)")
     parser.add_argument("--output-dir", type=Path, help="default: <work-dir>/dist")
-    parser.add_argument("--check-installed", action="store_true",
-                        help="only check the PyAV installed for this interpreter, then exit")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-installed", action="store_true",
+                      help="only check the PyAV installed for this interpreter, then exit")
+    mode.add_argument("--stage-ffmpeg", type=Path, help="stage the pinned FFmpeg and FFprobe runtime here")
+    mode.add_argument("--check-ffmpeg", type=Path, help="verify every file in a staged FFmpeg runtime")
     parser.add_argument("--allow-unresolved-codecs", action="store_true",
                         help="allow x264/x265 only for an internal, non-distribution build")
     args = parser.parse_args(argv)
@@ -250,9 +303,26 @@ def main(argv: list[str] | None = None) -> int:
                 h264 = "VideoToolbox" if sys.platform == "darwin" else "OpenH264"
                 print(f"PyAV uses LGPL FFmpeg with VP8, Opus, and {h264}; no x264 or x265.")
         return 1 if problems else 0
+    if args.check_ffmpeg:
+        hashes = json.loads(FFMPEG_RUNTIME_HASHES.read_text(encoding="utf-8"))
+        problems = ffmpeg_runtime_problems(args.check_ffmpeg, hashes)
+        for problem in problems:
+            print(f"ERROR: {problem}", file=sys.stderr)
+        if not problems:
+            print(f"Pinned FFmpeg runtime verified: {args.check_ffmpeg}")
+        return 1 if problems else 0
+    work_dir = args.work_dir.resolve()
+    if args.stage_ffmpeg:
+        try:
+            destination = args.stage_ffmpeg.resolve()
+            stage_ffmpeg(work_dir, args.ffmpeg_zip, destination)
+        except (BuildError, KeyError, OSError, zipfile.BadZipFile) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(f"Pinned FFmpeg runtime staged: {destination}")
+        return 0
     if os.name != "nt":
         parser.error("this builds the Windows wheel; run it on Windows")
-    work_dir = args.work_dir.resolve()
     try:
         wheel = build(args.python, work_dir, args.ffmpeg_zip, (args.output_dir or work_dir / "dist").resolve())
     except (BuildError, subprocess.CalledProcessError, OSError) as exc:

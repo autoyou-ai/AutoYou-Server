@@ -26,7 +26,7 @@
         }
       ],
       "type": "library",
-      "version": "n8.1.3-34-ga35157abb9 LGPL shared runtime via codec-clean PyAV 16.1.0; FFmpeg-Builds autobuild 2026-11-07-12-47; archive SHA-256 1ae156959395f0f0b3ad97674de02dc21fb3bbee01142a0d8f744467b5cd5886"
+      "version": "n8.1.4-18-g22b33bc196 LGPL shared runtime and codec-clean PyAV 16.1.0; FFmpeg-Builds autobuild 2026-12-11-12-45; archive SHA-256 b1f3e1db6c559c6af2848ff727dbb719cf0a5b91a8b0c62e307ddf89851ef7c5"
     },
     {
       "licenses": [
@@ -3241,7 +3241,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-12-08T04:59:51+00:00",
+    "timestamp": "2026-12-12T00:27:07+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -3250,7 +3250,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:d4d25f38-b458-4c57-9e72-1d65d2945e33",
+  "serialNumber": "urn:uuid:f80345da-8876-4610-9063-79c381eb81af",
   "specVersion": "1.5",
   "version": 1
 }

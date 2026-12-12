@@ -1,5 +1,5 @@
 FFmpeg LGPL shared libraries
-Upstream commit: a35157abb96167fd7308edc92b55408d5bb084b0
+Upstream commit: 22b33bc19642b4bb46470fb06dd78706c07d8eb9
 
 This software is based in part on the work of the Independent JPEG Group.
 AutoYou makes no changes to FFmpeg source files in this archive.
