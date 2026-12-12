@@ -29,6 +29,7 @@ REMOTE_UPLOAD_CHUNK_BYTES = 32 * 1024
 OMIT_DIRS = {".git", ".hg", ".svn", "node_modules", ".venv", "__pycache__"}
 REPO_COMPONENT = r"(?:[A-Za-z0-9_-]|\.(?=[A-Za-z0-9_-]))[A-Za-z0-9_.-]{0,99}"
 ARCHIVE_EXTENSIONS = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")
+DEFAULT_PROJECT_TITLE = "Imported project"
 GITHUB_TOKEN_ENV = "AUTOYOU_APP_BUILDER_GITHUB_TOKEN"
 GITLAB_TOKEN_ENV = "AUTOYOU_APP_BUILDER_GITLAB_TOKEN"
 
@@ -160,14 +161,14 @@ def project_archives(value: str) -> tuple[tuple[ArchiveLocation, ...], str]:
                 if ref_type not in {"heads", "tags"}:
                     ref_type = ""
                 return _tree_archives(ref, lambda branch: _gitlab_archive(project, branch, ref_type)), repo
-            if action == "releases" and ref and ref != "permalink/latest":
+            if action == "releases" and ref and ref != "permalink/latest" and "/downloads/" not in ref:
                 return (ArchiveLocation(_gitlab_archive(project, _git_ref(ref), "tags")),), repo
             if action == "commit" and ref:
                 return (ArchiveLocation(_gitlab_archive(project, _commit_ref(ref))),), repo
     for extension in ARCHIVE_EXTENSIONS:
         if parsed.path.lower().endswith(extension):
-            return (ArchiveLocation(value),), parts[-1][:-len(extension)][:100] or "Imported project"
-    raise BuildError("Use a GitHub or GitLab repository, branch, tag, or commit URL, or an HTTPS ZIP or TAR link.")
+            return (ArchiveLocation(value),), parts[-1][:-len(extension)][:100] or DEFAULT_PROJECT_TITLE
+    return (ArchiveLocation(value),), DEFAULT_PROJECT_TITLE
 
 
 def project_url(value: str) -> tuple[str, str]:
@@ -369,7 +370,7 @@ def extract_archive(archive: Path, destination: Path) -> SourceTree:
                     else:
                         raise BuildError("The archive contains a link or a special file.")
     except (tarfile.TarError, zipfile.BadZipFile, EOFError, RuntimeError, NotImplementedError) as exc:
-        raise BuildError("Could not extract the project archive.") from exc
+        raise BuildError("Could not extract the project archive. Use a readable ZIP or TAR file.") from exc
     return tree
 
 

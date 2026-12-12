@@ -37,9 +37,8 @@ from .repository import stage_project_url
 from .runner import (DJANGO_SIGNING_KEY, FRONTEND_NAME, LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, START_COMMAND_EXITED,
                      AppEndpoint, DockerCommandError, DockerRunner, FrontendBuildError, RuntimeUnavailable, relay_name, verify_http)
 from .services import SERVICE_SECRET, discover_services
-from .source import (MAX_SOURCE_BYTES, ArchiveLocation, BuildError, copy_folder, extract_archive, project_archives,
-                     project_root, relative_parts,
-                     unpack_browser_folder)
+from .source import (DEFAULT_PROJECT_TITLE, MAX_SOURCE_BYTES, ArchiveLocation, BuildError, copy_folder,
+                     extract_archive, project_archives, project_root, relative_parts, unpack_browser_folder)
 from .static_site import static_directory, verify_static_site
 
 LOGGER = logging.getLogger(__name__)
@@ -106,6 +105,10 @@ def builds_root() -> Path:
         # Source and compiled Compose images mount the per-user state directory.
         return get_user_data_dir() / "app_builder"
     return get_mutable_data_dir(anchor=Path(__file__).resolve().parents[2]) / "app_builder"
+
+
+def _project_title(value: str) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]", "", value)[:100] or DEFAULT_PROJECT_TITLE
 
 
 def load_records(root: Path) -> list[dict]:
@@ -323,7 +326,7 @@ class AppBuilds:
             raise BuildError("Choose a repository URL, server folder, or upload.")
 
         pending = kind in {"upload", "archive"}
-        job = {"id": secrets.token_hex(12), "title": re.sub(r"[\x00-\x1f\x7f]", "", title)[:100] or "Imported project",
+        job = {"id": secrets.token_hex(12), "title": _project_title(title),
                "kind": kind, "source": value, "created": time.time(), "phase": "uploading" if pending else "queued",
                "message": "Waiting for files." if pending else "Queued for build.", "model_calls": 0,
                "size": length if pending else 0, "uploaded": 0}
@@ -434,7 +437,11 @@ class AppBuilds:
                 project, member = await stage_project_url(locations, download, source)
             finally:
                 download.unlink(missing_ok=True)
-            job = self.update(job["id"], source_directory=project.relative_to(source).as_posix(), workspace_member=member)
+            title = job["title"]
+            if title == DEFAULT_PROJECT_TITLE and project != source:
+                title = _project_title(project.name)
+            job = self.update(job["id"], source_directory=project.relative_to(source).as_posix(),
+                              workspace_member=member, title=title)
         (workspace / "snapshot.complete").touch()
         payload.unlink(missing_ok=True)
         if job["kind"] == "url":

@@ -843,6 +843,13 @@ def test_archive_rejects_unsafe_names(tmp_path, archive_name):
     assert not (tmp_path / "escape.html").exists()
 
 
+def test_archive_reports_when_the_download_is_not_an_archive(tmp_path):
+    path = tmp_path / "download.bin"
+    path.write_text("<!doctype html><h1>Sign in to download</h1>", encoding="utf-8")
+    with pytest.raises(source.BuildError, match="Use a readable ZIP or TAR file"):
+        source.extract_archive(path, tmp_path / "source")
+
+
 @pytest.mark.parametrize("archive_type", ["zip", "tar"])
 @pytest.mark.parametrize("target", ["../../.venv/cache/skill", "../../../.venv/cache/skill"])
 def test_archive_ignores_generated_skill_links_inside_the_workspace(tmp_path, archive_type, target):
@@ -1023,6 +1030,8 @@ async def test_browser_assets_cache_versioned_cdn_redirects(tmp_path, monkeypatc
      "https://gitlab.com/api/v4/projects/group%2Fsubgroup%2Fdemo/repository/archive.zip?sha=feature%2Fui&ref_type=heads"),
     ("https://gitlab.com/group/demo/-/releases/v1",
      "https://gitlab.com/api/v4/projects/group%2Fdemo/repository/archive.zip?sha=v1&ref_type=tags"),
+    ("https://gitlab.com/group/demo/-/releases/feature%2Fdownloads%2Fv1",
+     "https://gitlab.com/api/v4/projects/group%2Fdemo/repository/archive.zip?sha=feature%2Fdownloads%2Fv1&ref_type=tags"),
     ("https://gitlab.com/api/v4/projects/123/repository/archive.zip?sha=main",
      "https://gitlab.com/api/v4/projects/123/repository/archive.zip?sha=main"),
     ("https://archive.example/demo.tar.gz?signature=one%2Btwo",
@@ -1030,6 +1039,15 @@ async def test_browser_assets_cache_versioned_cdn_redirects(tmp_path, monkeypatc
 ])
 def test_project_url_retains_requested_version(url, archive):
     assert source.project_url(url)[0] == archive
+
+
+@pytest.mark.parametrize(("url", "title"), [
+    ("https://codeload.github.com/example/demo/zip/main", source.DEFAULT_PROJECT_TITLE),
+    ("https://gitlab.com/group/demo/-/releases/v1/downloads/bundle.zip", "bundle"),
+    ("https://gitlab.com/group/demo/-/releases/permalink/latest/downloads/bundle", source.DEFAULT_PROJECT_TITLE),
+])
+def test_direct_archive_links_are_preserved(url, title):
+    assert source.project_url(url) == (url, title)
 
 
 @pytest.mark.parametrize("suffix", ["tree/%2e%2e/main", "tree/branch%0A", "commit/branch"])
@@ -3263,6 +3281,66 @@ def repository_archive(wrapper, commit, files):
 def lfs_pointer(payload):
     return ("version https://git-lfs.github.com/spec/v1\n"
             f"oid sha256:{hashlib.sha256(payload).hexdigest()}\nsize {len(payload)}\n").encode("ascii")
+
+
+@pytest.mark.parametrize("archive_type", ["zip", "tar.gz"])
+def test_extensionless_download_redirect_saves_and_launches_an_app(tmp_path, monkeypatch, archive_type):
+    content = b"<!doctype html><main>App from a download link</main>"
+    if archive_type == "zip":
+        archive = repository_archive("downloaded-site", "", {"index.html": content})
+        expected_title = "downloaded-site"
+    else:
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as package:
+            entry = tarfile.TarInfo("index.html")
+            entry.size = len(content)
+            package.addfile(entry, io.BytesIO(content))
+        archive = output.getvalue()
+        expected_title = source.DEFAULT_PROJECT_TITLE
+    link = "https://archives.example/fetch/sample-id?signature=one%2Btwo"
+    target = "https://cdn.example/files/archive-key"
+    calls = []
+
+    @asynccontextmanager
+    async def https(**_options):
+        @asynccontextmanager
+        async def get(url, headers=None):
+            assert not headers
+            calls.append(url)
+
+            async def chunks(_limit):
+                yield archive
+
+            if url == link:
+                yield public_https.Response(302, {"Location": target}, 0, chunks)
+            else:
+                assert url == target
+                yield public_https.Response(200, {"Content-Type": "application/octet-stream"}, len(archive), chunks)
+
+        yield get
+
+    monkeypatch.setattr(source, "open_public_https", https)
+    monkeypatch.setenv(source.GITHUB_TOKEN_ENV, "test-github-download-token")
+    monkeypatch.setenv(source.GITLAB_TOKEN_ENV, "test-gitlab-download-token")
+    monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    manager = builds.AppBuilds(tmp_path / "builds")
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        response = client.post("/api/builds", json={"kind": "url", "source": link})
+        assert response.status_code == 202
+        assert response.json()["title"] == source.DEFAULT_PROJECT_TITLE
+        job_id = response.json()["id"]
+        path = f"/api/builds/{job_id}"
+        job = wait_ready(client, path)
+        assert job["title"] == expected_title and job["model_calls"] == 0
+        assert client.get(path + "/verify").json() == {"ready": True}
+        document = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent")).text
+        preview = re.search(r'<iframe[^>]+src="([^"]+)"', document)[1].removeprefix("/agent/app_builder_agent")
+        assert b"App from a download link" in client.get(preview).content
+        assert client.get(preview, headers=SHARED_REMOTE).status_code == 404
+    record = manager.read(job_id)
+    assert not record["source"] and not record["archive_locations"]
+    assert calls == [link, target]
 
 
 @pytest.mark.parametrize("first_status", [404, 403])

@@ -272,8 +272,8 @@ if (form) {
     let delay = 4500;
     try {
       const {builds: jobs, upload_chunk_bytes: limit} = await refresh();
-      await resumeUpload(jobs, limit);
-      if (jobs.some((job) => !["ready", "failed", "uploading"].includes(job.phase))) delay = 1400;
+      const resumed = await resumeUpload(jobs, limit);
+      if (resumed || jobs.some((job) => !["ready", "failed", "uploading"].includes(job.phase))) delay = 1400;
     } catch (error) {
       notice(error.message, true);
       byId("builds").textContent = "Builds are unavailable.";
@@ -417,25 +417,26 @@ if (form) {
   }
 
   async function resumeUpload(jobs, limit) {
-    if (busy || Date.now() < resumeAfter) return;
+    if (busy || Date.now() < resumeAfter) return false;
     if (pendingUpload === undefined) pendingUpload = await uploadCache();
-    if (busy || !pendingUpload) return;
+    if (busy || !pendingUpload) return false;
     const {id, receipt, kind, expires} = pendingUpload;
     const source = uploadSource(pendingUpload);
     if (expires <= Date.now() || !(source instanceof Blob || (nativeFolderPicker && isNativeArchive(source)))) {
       await forgetUpload(id);
-      return;
+      return false;
     }
     // A paired browser can reuse its origin for a different computer. Match the
     // receipt from the authenticated build list before sending any saved files.
     const job = jobs.find((entry) => entry.id === id);
-    if (!job) return;
+    if (!job) return false;
     if (job.phase !== "uploading") {
       await forgetUpload(id);
-      return;
+      return false;
     }
-    if (job.upload_receipt !== receipt || job.kind !== kind || job.size !== source.size || !validOffset(job.uploaded, source)) return;
+    if (job.upload_receipt !== receipt || job.kind !== kind || job.size !== source.size || !validOffset(job.uploaded, source)) return false;
     await submit(() => uploadFrom(job, source, limit, true));
+    return true;
   }
 
   async function uploadFrom(job, source, limit, resumed = false) {
