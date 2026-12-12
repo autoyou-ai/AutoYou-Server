@@ -443,6 +443,43 @@ CMD ["worker"]
     assert plan.auto_port
 
 
+@pytest.mark.parametrize(("packages", "native"), [
+    ("gcc pkg-config libpq-dev", True),
+    ("gcc ffmpeg", False),
+    ("gcc && echo fixture", False),
+])
+def test_dockerfile_native_packages_preserve_the_recognized_framework(tmp_path, packages, native):
+    (tmp_path / "app.py").write_text("from flask import Flask\napp = Flask(__name__)\n", encoding="ascii")
+    (tmp_path / "requirements.txt").write_text("Flask\npsycopg2\n", encoding="ascii")
+    (tmp_path / "Dockerfile").write_text(f'''FROM python:3.13-slim-bookworm
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {packages} && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY . .
+RUN pip install -r requirements.txt
+EXPOSE 8000
+CMD ["gunicorn", "app:app"]
+''', encoding="ascii")
+
+    plan = detect_plan(tmp_path)
+    assert plan.native_toolchain is native
+    assert plan.image == ("python:3.13-bookworm" if native else "python:3.12-slim-bookworm")
+    assert plan.run[:3] == ["python", "-m", "flask"]
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).image == plan.image
+
+
+def test_native_toolchain_diagnostic_can_precede_the_displayed_error_tail(monkeypatch):
+    output = "Error: pg_config executable not found.\n" + "Build output.\n" * 200
+    engine = object.__new__(DockerRunner)
+    engine.cli = ["docker"]
+    monkeypatch.setattr(runtime, "run_command", lambda *_args, **_options: (1, output))
+
+    with pytest.raises(runtime.DockerCommandError) as failure:
+        engine.docker("exec", "fixture", "python", "-m", "pip", "install", "-r", "requirements.txt")
+    assert len(str(failure.value)) == 2000
+    assert not builds.NATIVE_TOOLCHAIN_ERROR.search(str(failure.value))
+    assert builds.NATIVE_TOOLCHAIN_ERROR.search(failure.value.output)
+
+
 def test_compose_selects_a_nested_dockerfile_and_a_private_dependency(tmp_path):
     backend = tmp_path / "backend"
     recipe = backend / "deploy"
@@ -2980,6 +3017,135 @@ cache.connect().then(() => {
             assert client.delete(path).json() == {"removed": True}
         assert runner.docker("volume", "ls", "--filter", f"label=com.autoyou.app-builder={runner.name}",
                              "--format", "{{.Name}}") == ""
+
+
+def native_toolchain_project_files(stack):
+    if stack == "python":
+        return {
+            "requirements.txt": "Flask==3.1.2\n--no-binary psycopg2\npsycopg2==2.9.11\n",
+            "compose.yaml": """services:
+  app:
+    build: .
+    depends_on: [db]
+  db:
+    image: postgres:16
+""",
+            "app.py": '''import os
+import psycopg2
+from flask import Flask
+
+app = Flask(__name__)
+
+@app.get("/")
+def hello():
+    with psycopg2.connect(os.environ["DATABASE_URL"]) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 42")
+            result = cursor.fetchone()[0]
+    return f"<main>Native PostgreSQL fixture {result}</main>"
+''',
+        }
+    if stack == "node":
+        return {
+            "package.json": json.dumps({"name": "native-fixture", "scripts": {
+                "install": "node-gyp rebuild --nodedir=/usr/local", "start": "node server.cjs",
+            }}),
+            "binding.gyp": '{"targets":[{"target_name":"fixture","sources":["fixture.cc"]}]}',
+            "fixture.cc": '''#include <node_api.h>
+
+napi_value init(napi_env env, napi_value exports) {
+    napi_value value;
+    napi_create_int32(env, 42, &value);
+    napi_set_named_property(env, exports, "number", value);
+    return exports;
+}
+
+NAPI_MODULE(NODE_GYP_MODULE_NAME, init)
+''',
+            "server.cjs": '''const http = require("node:http");
+const fixture = require("./build/Release/fixture.node");
+
+http.createServer((_request, response) => {
+  response.setHeader("Content-Type", "text/html");
+  response.end(`<main>Native Node fixture ${fixture.number}</main>`);
+}).listen(Number(process.env.PORT), process.env.HOST);
+''',
+        }
+    return {
+        "Cargo.toml": '[package]\nname="native-fixture"\nversion="0.1.0"\nedition="2024"\n'
+                      '[dependencies]\nopenssl="=0.10.75"\n',
+        "src/main.rs": '''use openssl::sha::sha256;
+
+fn main() {
+    let input = std::env::args().nth(1).unwrap_or_default();
+    if input == "--help" {
+        println!("Provide a message to hash.");
+    } else {
+        for byte in sha256(input.as_bytes()) {
+            print!("{byte:02x}");
+        }
+        println!();
+    }
+}
+''',
+    }
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+@pytest.mark.parametrize(("stack", "version", "slim", "marker"), [
+    ("python", "3.12", "3.12-slim-bookworm", "Native PostgreSQL fixture 42"),
+    ("node", "22", "22-bookworm-slim", "Native Node fixture 42"),
+    ("rust", "1.100.1", "1.100.1-slim-bookworm", ""),
+])
+def test_recovers_missing_native_tools_before_ollama_and_restores_the_prepared_build(tmp_path, monkeypatch, stack, version, slim, marker):
+    project = tmp_path / "toolchain-fixture"
+    for name, text in native_toolchain_project_files(stack).items():
+        path = project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="ascii")
+    original_prepare = DockerRunner.prepare
+    attempts = []
+
+    def track_prepare(self, source_path, plan, workspace, update):
+        attempts.append(plan.image)
+        return original_prepare(self, source_path, plan, workspace, update)
+
+    monkeypatch.setattr(DockerRunner, "prepare", track_prepare)
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    manager = builds.AppBuilds(tmp_path / "builds")
+    payload = {"kind": "folder", "source": str(project)}
+    if stack == "node":
+        # An external harness can send its commands and use the same deterministic recovery.
+        payload["plan"] = detect_plan(project).to_dict()
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        created = client.post("/api/builds", json=payload)
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        path = f"/api/builds/{job_id}"
+        try:
+            job = wait_ready(client, path, seconds=240)
+            assert attempts == [f"{stack}:{slim}", f"{stack}:{version}-bookworm"]
+            record = manager.read(job_id)
+            assert record["plan"]["native_toolchain"] is True and record["prepared_build"]
+            runner = DockerRunner(job_id)
+            assert runner.docker("container", "inspect", "--format", "{{.Image}}", runner.name) == record["prepared_build"]["image"]
+            for cold_restart in (False, True):
+                if cold_restart:
+                    runner.docker("stop", "--time", "2", runner.name)
+                    assert client.post(path + "/restart").status_code == 202
+                    job = wait_ready(client, path)
+                assert client.get(path + "/verify").json() == {"ready": True} and job["model_calls"] == 0
+                shell = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent"))
+                if stack == "rust":
+                    assert 'id="run-form"' in shell.text
+                    reply = client.post(path + "/invoke", json={"arguments": '"fixture message"'})
+                    assert reply.json() == {"output": hashlib.sha256(b"fixture message").hexdigest()}
+                else:
+                    preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
+                    assert marker in client.get(preview).text
+            assert len(attempts) == 2 and manager.read(job_id)["prepared_build"] == record["prepared_build"]
+        finally:
+            assert client.delete(path).json() == {"removed": True}
 
 
 @pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")

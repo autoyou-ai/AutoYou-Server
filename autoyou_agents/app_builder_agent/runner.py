@@ -281,6 +281,12 @@ class RuntimeUnavailable(BuildError):
     """The container engine cannot start an isolated job."""
 
 
+class DockerCommandError(BuildError):
+    def __init__(self, command: str, code: int, output: str):
+        super().__init__(output[-2000:] or f"Docker {command} exited with code {code}.")
+        self.output = output
+
+
 @dataclass(frozen=True)
 class AppEndpoint:
     port: int | None
@@ -543,7 +549,7 @@ class DockerRunner:
         options = {"env": env} if env else {}
         code, output = run_command(self.cli + list(args), timeout=timeout, stdin=stdin, archive=archive, **options)
         if code:
-            raise BuildError(output[-2000:] or f"Docker {args[0]} exited with code {code}.")
+            raise DockerCommandError(args[0], code, output)
         return output
 
     def _inspect(self, kind: str, name: str, template: str) -> str | None:

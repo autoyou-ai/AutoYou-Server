@@ -28,10 +28,11 @@ from shared.platform_runtime import get_mutable_data_dir, get_user_data_dir
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .browser_assets import MAX_DOCUMENT_BYTES, prepare_browser_assets
-from .plan import MAX_ARGUMENTS, MAX_MODEL_CALLS, BuildPlan, InvalidModelPlan, detect_plan, read_text, suggested_plan
+from .plan import (MAX_ARGUMENTS, MAX_MODEL_CALLS, NATIVE_IMAGE_PATTERNS, BuildPlan, InvalidModelPlan, detect_plan,
+                   read_text, suggested_plan)
 from .repository import stage_project_url
 from .runner import (DJANGO_SIGNING_KEY, LOOPBACK, PREPARED_NAME, PREVIEW_NETWORK_ENV, RELAY_PORT, START_COMMAND_EXITED,
-                     AppEndpoint, DockerRunner, RuntimeUnavailable, relay_name, verify_http)
+                     AppEndpoint, DockerCommandError, DockerRunner, RuntimeUnavailable, relay_name, verify_http)
 from .services import SERVICE_SECRET, discover_services
 from .source import (MAX_SOURCE_BYTES, ArchiveLocation, BuildError, copy_folder, extract_archive, project_archives,
                      project_root, relative_parts,
@@ -44,6 +45,19 @@ MAX_PENDING = 4
 MAX_UPLOAD_BYTES = MAX_SOURCE_BYTES + 4 * 1024 * 1024 + 4
 PUBLIC_FIELDS = {"id", "title", "kind", "phase", "message", "updated", "created", "model_calls", "size", "uploaded"}
 ACTIVE_PHASES = {"queued", "importing", "planning", "preparing", "installing", "building", "configuring", "verifying", "repairing"}
+NATIVE_TOOLCHAIN_ERROR = re.compile(
+    r"(?:\b(?:gcc|g\+\+|cc|c\+\+|make|pkg-config|pg_config|mysql_config|mariadb_config|python3): (?:command )?not found\b"
+    r"|\bpg_config executable not found\b"
+    r"|\bpkg-config command could not be found\b"
+    r"|\bCould not find any Python installation to use\b"
+    r"|\bCould not find directory of OpenSSL installation\b"
+    r"|\blinker [\x60'\"](?:cc|gcc|g\+\+)[\x60'\"] not found\b"
+    r"|\bspawn (?:gcc|g\+\+|cc|make|pkg-config|python3) ENOENT\b"
+    r"|\bcommand ['\"](?:/usr/bin/)?(?:gcc|g\+\+|cc|c\+\+|make|pkg-config)['\"] failed: "
+    r"(?:\[Errno 2\] )?No such file or directory\b"
+    r"|\bfatal error: (?:libpq-fe\.h|openssl/ssl\.h|zlib\.h|ffi\.h|jpeglib\.h|png\.h|yaml\.h): "
+    r"No such file or directory\b)", re.IGNORECASE,
+)
 
 
 class AppCookieJar(aiohttp.CookieJar):
@@ -458,6 +472,7 @@ class AppBuilds:
                     except (BuildError, OSError):
                         LOGGER.info("App Builder will rebuild %s after its prepared restore failed", job_id)
             refreshed_dependencies = False
+            retried_native_toolchain = False
             retried_start = False
             retrying_start = False
             while endpoint is None:
@@ -478,6 +493,14 @@ class AppBuilds:
                 except RuntimeUnavailable:
                     raise
                 except BuildError as exc:
+                    progress = self.read(job_id)
+                    diagnostic = exc.output if isinstance(exc, DockerCommandError) else str(exc)
+                    if (not retried_native_toolchain and not plan.native_toolchain and plan.stack in NATIVE_IMAGE_PATTERNS
+                            and progress["phase"] in {"installing", "building"} and NATIVE_TOOLCHAIN_ERROR.search(diagnostic)):
+                        status("repairing", "Retrying with Linux compilers and development libraries.")
+                        retried_native_toolchain = True
+                        plan = replace(plan, native_toolchain=True)
+                        continue
                     if job.get("use_saved_plan") or requested_plan is not None:
                         raise
                     error = _safe_diagnostic(exc)
@@ -501,10 +524,10 @@ class AppBuilds:
                         go_options = [arg for arg in plan.build[2:] if arg != "-mod=readonly"]
                         plan = replace(plan, build=["go", "build", "-mod=mod", *go_options])
                         continue
-                    if self.read(job_id)["model_calls"] >= MAX_MODEL_CALLS:
+                    if progress["model_calls"] >= MAX_MODEL_CALLS:
                         raise
                     status("repairing", "Checking setup errors and asking Ollama for a revised plan.")
-                    research = await research_failure(plan, error) if not self.read(job_id).get("researched") else ""
+                    research = await research_failure(plan, error) if not progress.get("researched") else ""
                     self.update(job_id, researched=True)
                     try:
                         revised = await self._ask(job_id, source, plan, error, research)

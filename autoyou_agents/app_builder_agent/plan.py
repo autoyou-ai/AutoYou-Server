@@ -40,9 +40,10 @@ IMAGE_PATTERNS = {
     "go": "golang:{}-bookworm", "rust": "rust:{}-slim-bookworm",
     "dotnet": "mcr.microsoft.com/dotnet/sdk:{}", "java": "maven:3-eclipse-temurin-{}-noble",
 }
-IMAGES = {stack: IMAGE_PATTERNS[stack].format(version) for stack, version in
-          {"python": "3.12", "node": "22", "go": "1.27", "rust": RUST_TOOLCHAINS["1.100"],
-           "dotnet": "10.0", "java": "21"}.items()}
+NATIVE_IMAGE_PATTERNS = {stack: f"{stack}:{{}}-bookworm" for stack in ("python", "node", "rust")}
+DEFAULT_IMAGE_VERSIONS = {"python": "3.12", "node": "22", "go": "1.27", "rust": RUST_TOOLCHAINS["1.100"],
+                          "dotnet": "10.0", "java": "21"}
+IMAGES = {stack: IMAGE_PATTERNS[stack].format(version) for stack, version in DEFAULT_IMAGE_VERSIONS.items()}
 VERSIONS = {"python": {"3.11", "3.12", "3.13"}, "node": {"22", "24", "26"},
             "go": {"1.26", "1.27"}, "rust": set(RUST_TOOLCHAINS), "dotnet": {"10.0", "11.0"},
             "java": set(JAVA_VERSIONS)}
@@ -90,6 +91,7 @@ PLAN_FORMAT = {
         "openapi_path": {"type": "string"},
         "directory": {"type": "string"},
         "runtime_version": {"type": "string"},
+        "native_toolchain": {"type": "boolean"},
         "environment": {
             "type": "object",
             "properties": {name: {"type": "string", "enum": list(values)} for name, values in RECIPE_ENVIRONMENT.items()},
@@ -194,6 +196,7 @@ class BuildPlan:
     auto_port: bool = False
     openapi_path: str = ""
     environment: dict[str, str] | None = None
+    native_toolchain: bool = False
 
     @classmethod
     def parse(cls, payload: Any, source: Path | None = None) -> BuildPlan:
@@ -211,6 +214,8 @@ class BuildPlan:
             and not (plan.stack == "dotnet" and DOTNET_SDK_VERSION.fullmatch(version))
         ):
             raise BuildError("The project requested an unsupported container runtime version.")
+        if type(plan.native_toolchain) is not bool or (plan.native_toolchain and plan.stack not in NATIVE_IMAGE_PATTERNS):
+            raise BuildError("The native_toolchain option is a boolean for Python, Node, or Rust plans.")
         if plan.environment is not None and (
             not isinstance(plan.environment, dict) or any(
                 value not in RECIPE_ENVIRONMENT.get(name, ()) for name, value in plan.environment.items()
@@ -292,10 +297,9 @@ class BuildPlan:
 
     @property
     def image(self) -> str:
-        if not self.runtime_version:
-            return IMAGES[self.stack]
-        version = self.rust_toolchain if self.stack == "rust" else self.runtime_version
-        return IMAGE_PATTERNS[self.stack].format(version)
+        version = self.rust_toolchain if self.stack == "rust" else self.runtime_version or DEFAULT_IMAGE_VERSIONS[self.stack]
+        patterns = NATIVE_IMAGE_PATTERNS if self.native_toolchain else IMAGE_PATTERNS
+        return patterns[self.stack].format(version)
 
     @property
     def rust_toolchain(self) -> str:
@@ -1062,6 +1066,14 @@ def _gitlab_pages_plan(source: Path) -> BuildPlan | None:
     return None
 
 
+def _with_native_tools(plan: BuildPlan, deployment: BuildPlan | None) -> BuildPlan:
+    if (deployment is not None and deployment.native_toolchain
+            and (plan.stack, plan.workdir) == (deployment.stack, deployment.workdir)):
+        plan.native_toolchain = True
+        plan.runtime_version = plan.runtime_version or deployment.runtime_version
+    return plan
+
+
 def _detect_plan(source: Path) -> BuildPlan | None:
     explicit = source / "autoyou.app.json"
     if explicit.is_file():
@@ -1079,14 +1091,14 @@ def _detect_plan(source: Path) -> BuildPlan | None:
     package = _json_file(source / "package.json")
     if isinstance(package, dict):
         if plan := _node_plan(source, package):
-            return plan
+            return _with_native_tools(plan, deployment)
 
     metadata = _python_metadata(source)
     install = _python_install(source, metadata)
     if plan := _django_plan(source, install):
-        return plan
+        return _with_native_tools(plan, deployment)
     if plan := _documented_asgi_plan(source, metadata):
-        return plan
+        return _with_native_tools(plan, deployment)
     for basename in ("app.py", "main.py", "server.py"):
         entry = source / basename
         framework = _python_framework(entry)
@@ -1099,8 +1111,9 @@ def _detect_plan(source: Path) -> BuildPlan | None:
             else:
                 run = ["python", "-m", "uvicorn", f"{module}:{variable}", "--host", "0.0.0.0", "--port", "8000"]
                 default_install = ["python", "-m", "pip", "install", "uvicorn", kind.lower()]
-            return BuildPlan("python", "web", install=install or default_install, run=run,
+            plan = BuildPlan("python", "web", install=install or default_install, run=run,
                              runtime_version=_python_runtime(source, metadata), openapi_path=schema_path)
+            return _with_native_tools(plan, deployment)
     for detect_native in (_go_plan, _rust_plan, _dotnet_plan, _maven_plan):
         if plan := detect_native(source):
             return plan
@@ -1198,6 +1211,8 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
     )
     if prior is not None:
         prompt += " Return only the fields that need to change. Omit commands that should stay the same."
+    if prior is not None and prior.stack in NATIVE_IMAGE_PATTERNS:
+        prompt += " For Python, Node, and Rust, native_toolchain selects the Linux runtime with compilers and development libraries."
     if "pom.xml" in context or (prior and prior.stack == "java"):
         prompt += (f" For Maven use stack java, mvn package, and java -jar {MAVEN_APP} to launch a single "
                    "executable archive from target. An explicit archive path can select another output. "
@@ -1273,6 +1288,8 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
                 if mode != "web":
                     payload.setdefault("auto_port", False)
                     payload.setdefault("openapi_path", "")
+                if payload.get("stack", prior.stack) != prior.stack:
+                    payload.setdefault("native_toolchain", False)
                 payload = {**prior.to_dict(), **payload}
         plan = BuildPlan.parse(payload, source)
         if plan.mode == "static" and not (plan.install or plan.build or plan.setup or plan.package_manager):

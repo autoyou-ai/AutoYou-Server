@@ -41,6 +41,8 @@ App Builder can start an app with one PostgreSQL database and one Redis service 
 
 Node projects use their declared npm, pnpm, or Yarn version when the manifest pins it. App Builder also recognizes lockfiles and npm, pnpm, or Yarn workspaces with one runnable app. It installs workspace dependencies from the root and runs the app from its directory. If the package manager reports a stale lockfile, App Builder retries once in its private build container. The original checkout keeps its lockfile.
 
+When a Python, Node, or Rust build reports a missing compiler or a supported development library, App Builder retries once with the matching full Bookworm image before considering an Ollama repair. This covers common requirements such as `make`, `pg_config`, Python for node-gyp, and OpenSSL headers. For supported Python and Node Dockerfiles, App Builder also recognizes standard `apt-get install` declarations for packages included in that image. The selected image and compiled files are saved for restart.
+
 App Builder recognizes standalone Node README commands such as `pnpm run db:migrate` when the repository defines the script. It runs setup after dependency installation and compilation. The verified snapshot carries the selected package manager, installed dependencies, and setup outputs into ordinary restarts. When a managed data volume needs rebuilding, App Builder restores the setup from the saved project.
 
 When a web project uses static assets from supported CDNs, App Builder saves eligible scripts, stylesheets, fonts, and images it finds in the entry page and project templates. The protected preview serves those copies, including supported relative URLs in stylesheets. Downloads use public HTTPS and are bounded by time, file count, and size. The preview uses the saved copies after a restart.
@@ -108,6 +110,8 @@ Use `data_dirs` to specify different persistent folders for an app. Each entry i
 Use `services` to declare database dependencies. Each entry has a `kind` of `postgres` or `redis` and may set its local `name` and major `version`. PostgreSQL also accepts a `database` and a `user`. Supported major versions are PostgreSQL 14 through 18 and Redis 7 and 8. Use an empty list to override discovery.
 
 Use `runtime_version` to select Python 3.11, 3.12, or 3.13, Node 22, 24, or 26, Go 1.26 or 1.27, Rust 1.99 or 1.100, or Java 17, 21, or 25. App Builder recognizes supported versions in `.python-version`, `.nvmrc`, `.node-version`, `go.mod`, Rust toolchain files, and Maven compiler properties. It also recognizes simple Node engine requirements such as `26.x`.
+
+Set `native_toolchain` to `true` on a Python, Node, or Rust plan when the build requires the compiler and development libraries in the full Bookworm image. App Builder can also select this image automatically when it recognizes a missing native build tool.
 
 Use `package_manager` to pin a Node package manager in a supplied plan, such as `pnpm@10.33.0`. pnpm and Yarn commands require this field. An integrity hash in the pin is verified during installation. Use `install_workdir` when a workspace needs dependency installation from a different directory. Both paths are relative to the project root.
 

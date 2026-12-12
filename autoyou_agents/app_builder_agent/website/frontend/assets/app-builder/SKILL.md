@@ -18,6 +18,8 @@ For a GitHub or GitLab folder link, use paths relative to the linked folder. Whe
 
 For Node commands using pnpm or Yarn, set `package_manager` to the repository's exact pin, such as `pnpm@10.33.0`. Include the pin's checksum when the repository declares one. For a workspace, set `install_workdir` to the dependency installation directory when it differs from `workdir`. For example, use `"."` for installation at the repository root and `"apps/web"` to build and run the app.
 
+Set `native_toolchain` to `true` for a Python, Node, or Rust plan that needs Linux compilers or the development libraries bundled in the full Bookworm image. App Builder can also retry automatically when an install or build reports a missing native tool.
+
 Set `auto_port` to `true` in a web plan when the app chooses its own listener. App Builder prefers the configured `port` and can verify one other port inside the app container.
 
 Set `openapi_path` to the app's local schema endpoint when its published JSON schema uses a custom path. App Builder builds an operation form from a published schema when the app has an API entry point.

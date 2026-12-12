@@ -13,8 +13,8 @@ from .source import BuildError, MAX_METADATA_BYTES, relative_parts
 
 
 BASE_IMAGE = re.compile(
-    r"(?:docker\.io/library/)?(?:(?P<python>python):(?P<py_version>3\.\d+)(?:-slim(?:-bookworm)?|-bookworm)?"
-    r"|(?P<node>node):(?P<node_version>\d+)(?:-slim|-bookworm(?:-slim)?)?)"
+    r"(?:docker\.io/library/)?(?:(?P<python>python):(?P<py_version>3\.\d+)(?P<py_variant>-slim(?:-bookworm)?|-bookworm)?"
+    r"|(?P<node>node):(?P<node_version>\d+)(?P<node_variant>-slim|-bookworm(?:-slim)?)?)"
     r"(?:\s+[Aa][Ss]\s+(?P<alias>[A-Za-z0-9_-]+))?"
 )
 NGINX_IMAGE = re.compile(
@@ -29,6 +29,15 @@ APP_SERVICE_FIELDS = {
 }
 PYTHON_SERVERS = {"flask", "gunicorn", "hypercorn", "uvicorn"}
 NGINX_SERVICE_FIELDS = {"build", "image", "ports", "expose", "restart", "init", "container_name"}
+# These dependencies are available in the full official Bookworm images.
+NATIVE_BUILD_PACKAGES = {
+    "autoconf", "automake", "build-essential", "bzip2", "ca-certificates", "curl", "default-libmysqlclient-dev",
+    "dpkg-dev", "g++", "gcc", "git", "libbz2-dev", "libc6-dev", "libevent-dev", "libffi-dev", "libgdbm-dev",
+    "libglib2.0-dev", "libjpeg-dev", "liblzma-dev", "libpng-dev", "libpq-dev", "libpq5", "libsqlite3-dev", "libssl-dev",
+    "libtool", "libwebp-dev", "libxml2-dev", "libxslt1-dev", "libyaml-dev", "make", "patch", "pkg-config", "python3",
+    "unzip", "xz-utils", "zlib1g-dev",
+}
+APT_INSTALL_FLAGS = {"-y", "--yes", "-q", "-qq", "--no-install-recommends"}
 
 
 @dataclass
@@ -43,6 +52,7 @@ class Recipe:
     command: list[str] = field(default_factory=list)
     ports: set[int] = field(default_factory=set)
     environment: dict[str, str] = field(default_factory=dict)
+    native_toolchain: bool = False
 
 
 def _relative(value: object) -> str:
@@ -174,6 +184,24 @@ def _build_command(recipe: Recipe, command: list[str]) -> None:
         raise ValueError("Docker recipe requires an unsupported build step")
 
 
+def _native_packages(recipe: Recipe, value: str) -> bool:
+    if not re.match(r"(?:DEBIAN_FRONTEND=noninteractive\s+)?apt-get\s", value):
+        return False
+    for part in value.split("&&"):
+        command = shlex.split(part)
+        if command[:1] == ["DEBIAN_FRONTEND=noninteractive"]:
+            command = command[1:]
+        if command == ["apt-get", "clean"] or command == ["rm", "-rf", "/var/lib/apt/lists/*"]:
+            continue
+        if command[:2] == ["apt-get", "update"] and set(command[2:]) <= {"-q", "-qq"}:
+            continue
+        packages = set(command[2:]) - APT_INSTALL_FLAGS
+        if command[:2] != ["apt-get", "install"] or not packages or not packages <= NATIVE_BUILD_PACKAGES:
+            raise ValueError("Docker recipe requires unsupported system packages or installation options")
+        recipe.native_toolchain = True
+    return True
+
+
 def _read_recipe(instructions: list[tuple[str, str]], context: Path, versions: dict[str, set[str]]) -> Recipe:
     if not instructions or instructions[0][0] != "FROM":
         raise ValueError("Docker recipe needs one supported base image")
@@ -184,7 +212,8 @@ def _read_recipe(instructions: list[tuple[str, str]], context: Path, versions: d
     version = image["py_version"] or image["node_version"]
     if version not in versions[stack]:
         raise ValueError("Docker recipe runtime version is unsupported")
-    recipe = Recipe(stack, version, alias=image["alias"] or "")
+    variant = image["py_variant"] or image["node_variant"]
+    recipe = Recipe(stack, version, alias=image["alias"] or "", native_toolchain=variant in {None, "-bookworm"})
     work_started = False
     for instruction, value in instructions[1:]:
         if instruction == "WORKDIR" and not work_started:
@@ -197,8 +226,9 @@ def _read_recipe(instructions: list[tuple[str, str]], context: Path, versions: d
         elif instruction == "COPY" and _copy_preserves_layout(context, recipe.workdir, _arguments(value)):
             work_started = True
         elif instruction == "RUN":
-            work_started = True
-            _build_command(recipe, _arguments(value))
+            if not _native_packages(recipe, value):
+                work_started = True
+                _build_command(recipe, _arguments(value))
         elif instruction == "EXPOSE":
             recipe.ports.update(_tcp_port(port) for port in value.split())
         elif instruction == "ENV":
@@ -279,6 +309,7 @@ def dockerfile_plan(source: Path, versions: dict[str, set[str]]) -> dict | None:
             directory = _nginx_document_root(recipe, instructions[runtime_stage:])
             return {"stack": recipe.stack, "mode": "static", "workdir": base, "directory": directory,
                     "runtime_version": recipe.runtime_version, "install": recipe.install, "build": recipe.build,
+                    "native_toolchain": recipe.native_toolchain,
                     "port": _tcp_port(recipe.environment.get("PORT", "8000")),
                     "environment": {key: value for key, value in recipe.environment.items() if key in RECIPE_ENVIRONMENT}}
         recipe = _read_recipe(instructions, context, versions)
@@ -301,6 +332,7 @@ def dockerfile_plan(source: Path, versions: dict[str, set[str]]) -> dict | None:
 
         plan = {"stack": recipe.stack, "mode": "web", "workdir": base, "runtime_version": recipe.runtime_version,
                 "install": recipe.install, "build": recipe.build, "run": run, "port": port,
+                "native_toolchain": recipe.native_toolchain,
                 "environment": {key: value for key, value in recipe.environment.items() if key in RECIPE_ENVIRONMENT}}
         if apps:
             dependencies = service.get("depends_on", [])
