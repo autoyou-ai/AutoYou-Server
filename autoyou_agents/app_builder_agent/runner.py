@@ -34,6 +34,7 @@ from autoyou_agents.shared_tools._subprocess_env import scrubbed_subprocess_env
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .broker import BROKER
+from .container_plan import data_mounts, image_repository, public_image, runtime_user
 from .fastapi_project import ADAPT_FRONTEND, INITIAL_EMAIL, credentials
 from .php_runtime import LARAVEL_APP_KEY, LARAVEL_INITIALIZE, PHP_RECIPE_LABEL, php_image_recipe
 from .plan import (BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, DEFAULT_IMAGE_VERSIONS, IMAGES, MAVEN_APP, NATIVE_APP,
@@ -481,6 +482,7 @@ class DockerRunner:
         self.loopback_bridge = f"{self.name}-loopback"
         self.frontend_name = f"{self.name}-frontend"
         self.frontend_archive = ""
+        self.container_cache: dict[str, str] = {}
         self.prepared_frontend: FrontendPlan | None = None
         self.network = f"{self.name}-net"
         self.data_volume = f"{self.name}-data"
@@ -506,7 +508,8 @@ class DockerRunner:
         self.cli = [docker]
         transport = configured_host or ""
         if dedicated_socket:
-            self.cli.extend(["--host", f"unix://{dedicated_socket}"])
+            transport = f"unix://{dedicated_socket}"
+            self.cli.extend(["--host", transport])
         elif configured_host and not configured_context:
             self._require_local_transport(configured_host)
             self.cli.extend(["--host", configured_host])
@@ -520,6 +523,7 @@ class DockerRunner:
                     self.wsl_windows_cli = True
                     context, transport = self._current_context()
             self.cli.extend(["--context", context])
+        self.transport = transport
         version = ["version", "--format", "{{.Server.Os}} {{.Server.Version}}"]
         try:
             details = self._engine_command(version)
@@ -768,6 +772,61 @@ class DockerRunner:
                 except BuildError as exc:
                     raise RuntimeUnavailable(f"Docker could not fetch {image}. Check access to the container registry.") from exc
 
+    def _docker_path(self, path: Path) -> str:
+        if not self.wsl_windows_cli:
+            return str(path)
+        code, translated = run_command(["wslpath", "-w", str(path)], timeout=5)
+        if code or not translated:
+            raise RuntimeUnavailable("Docker Desktop could not access App Builder's temporary files.")
+        return translated
+
+    def _pull_public_image(self, reference: str) -> str:
+        with tempfile.TemporaryDirectory(prefix="autoyou-container-pull-") as directory:
+            config = Path(directory)
+            # A nonempty auth map prevents the CLI from discovering the owner's
+            # default credential helper. This pull is deliberately anonymous.
+            (config / "config.json").write_text('{"auths":{"example.invalid":{}}}', encoding="utf-8")
+            code, output = run_command(
+                [self.cli[0], "--host", self.transport, "--config", self._docker_path(config),
+                 "image", "pull", reference], timeout=360, env={"DOCKER_AUTH_CONFIG": "{}"},
+            )
+        if code:
+            raise RuntimeUnavailable(f"Docker could not pull {reference} anonymously. Check that the image and tag are public.")
+        if "@" in reference:
+            return reference
+        digest = re.search(r"(?m)^Digest: (sha256:[a-f0-9]{64})\r?$", output)
+        if not digest:
+            raise RuntimeUnavailable("Docker did not report a verified digest for the published app.")
+        return image_repository(reference) + "@" + digest[1]
+
+    def _published_image(self, reference: str, cache: dict | None) -> tuple[dict, str]:
+        template = ('{"id":{{json .Id}},"os":{{json .Os}},'
+                    '"user":{{json (index .Config "User")}},"volumes":{{json (index .Config "Volumes")}}}')
+        expected_id = ""
+        if cache is not None:
+            candidate = public_image(cache.get("container_reference"))
+            expected_id = cache.get("container_image", "")
+            if ("@" not in candidate or image_repository(candidate) != image_repository(reference)
+                    or not isinstance(expected_id, str) or not IMAGE_ID.fullmatch(expected_id)
+                    or ("@" in reference and candidate != reference)):
+                raise BuildError("The app's saved image digest is invalid.")
+            metadata = self._inspect("image", candidate, template)
+            if metadata is None:
+                self._pull_public_image(candidate)
+                metadata = self._inspect("image", candidate, template)
+        else:
+            candidate = self._pull_public_image(reference)
+            metadata = self._inspect("image", candidate, template)
+        try:
+            image = json.loads(metadata or "")
+        except ValueError as exc:
+            raise BuildError("Docker could not verify the published app image.") from exc
+        if (not isinstance(image, dict) or image.get("os") != "linux"
+                or not isinstance(image.get("id"), str) or not IMAGE_ID.fullmatch(image["id"])
+                or (expected_id and image["id"] != expected_id)):
+            raise BuildError("Docker did not return the expected Linux image for the app.")
+        return image, candidate
+
     def _ensure_php_image(self, plan: BuildPlan) -> None:
         version = plan.runtime_version or DEFAULT_IMAGE_VERSIONS["php"]
         recipe = php_image_recipe(version, node_assets=plan.php_node_assets).encode("ascii")
@@ -812,6 +871,23 @@ class DockerRunner:
     def _data_mount_options(self, image: str) -> list[str]:
         mount = self._local_data_mount(image, self.data_volume, "/data", RUNNER_USER)
         return [*mount, "--env", "AUTOYOU_APP_DATA_DIR=/data", "--env", "DATA_DIR=/data"]
+
+    def _published_data(self, targets: list[str], owner: str) -> list[str]:
+        if not targets:
+            return []
+        helper = IMAGES["python"]
+        base = self._local_data_mount(helper, self.data_volume, "/data", owner)
+        directories = {target: hashlib.sha256(target.encode("ascii")).hexdigest()[:24] for target in targets}
+        self.docker("run", "--rm", "--pull", "never", "--network", "none", "--read-only",
+                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                    "--user", owner, "--memory", "32m", "--pids-limit", "16", *base,
+                    "--entrypoint", "/bin/sh", helper, "-eu", "-c",
+                    'for name do test ! -L "/data/$name"; mkdir -m 700 -p "/data/$name"; done',
+                    "app-data-mounts", *directories.values())
+        options = []
+        for target, directory in directories.items():
+            options.extend(["--mount", f"type=volume,source={self.data_volume},target={target},volume-subpath={directory},volume-nocopy"])
+        return options
 
     def _service_state(self, kind: str) -> str | None:
         template = (f'{{{{index .Config.Labels "{DOCKER_LABEL}"}}}} {{{{.State.Running}}}} '
@@ -896,12 +972,48 @@ class DockerRunner:
             app_env.update(service.app_environment(password))
         return app_env
 
-    def _create_workload(self, plan: BuildPlan, image: str, workspace: Path) -> None:
-        self.clean()
-        data_options = self._data_mount_options(image) if plan.mode != "static" else []
+    def _create_network(self) -> None:
         self.docker("network", "create", "--internal", "--driver", "bridge",
                     "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated",
                     "--label", f"{DOCKER_LABEL}={self.name}", self.network)
+
+    def _create_published(self, plan: BuildPlan, workspace: Path, cache: dict | None = None) -> None:
+        container = plan.container
+        self._ensure_images(IMAGES["python"])
+        image, reference = self._published_image(container.reference, cache)
+        volumes = image.get("volumes") or {}
+        if not isinstance(volumes, dict):
+            raise BuildError("Docker did not report valid image data directories.")
+        targets = data_mounts(list(dict.fromkeys([*container.mounts, *volumes])))
+        if cache is not None and targets and self._inspect("volume", self.data_volume, "{{.Name}}") is None:
+            raise BuildError("The published app's saved data volume is missing.")
+        owner = container.user
+        environment = {}
+        if not owner:
+            try:
+                owner = runtime_user(image.get("user"))
+            except BuildError:
+                owner = RUNNER_USER
+                environment["HOME"] = "/tmp"
+        self.clean()
+        mounts = self._published_data(targets, owner)
+        self._create_network()
+        environment.update(container.environment)
+        environment.update(self._ensure_services(plan, workspace))
+        with tempfile.TemporaryDirectory(prefix="autoyou-container-env-") as directory:
+            env_file = Path(directory) / "container.env"
+            env_file.write_text("".join(f"{name}={value}\n" for name, value in environment.items()), encoding="utf-8")
+            self.docker("run", "-d", "--name", self.name, "--label", f"{DOCKER_LABEL}={self.name}",
+                        "--network", self.network, "--pull", "never", "--no-healthcheck", *CONTAINER_LIMITS,
+                        "--user", owner, "--memory", "2g", "--memory-swap", "2g", "--pids-limit", "160", "--cpus", "2",
+                        "--tmpfs", f"/tmp:rw,nosuid,nodev,size=256m,uid={owner.split(':')[0]},gid={owner.split(':')[1]},mode=0700",
+                        "--env-file", self._docker_path(env_file), *mounts, image["id"], *container.command)
+        self.container_cache = {"container_image": image["id"], "container_reference": reference}
+
+    def _create_workload(self, plan: BuildPlan, image: str, workspace: Path) -> None:
+        self.clean()
+        data_options = self._data_mount_options(image) if plan.mode != "static" else []
+        self._create_network()
         app_env = self._ensure_services(plan, workspace)
         app_env.update(self._framework_environment(plan, workspace, app_env))
         paths = [RUNNER_USER_BIN, "/usr/local/bin", "/usr/bin", "/bin"]
@@ -1048,6 +1160,11 @@ class DockerRunner:
             raise RuntimeUnavailable(f"Could not prepare {manager} {version}. {exc}") from exc
 
     def prepare(self, source: Path, plan: BuildPlan, workspace: Path, update) -> None:
+        self.container_cache = {}
+        if plan.container:
+            update("preparing", "Pulling and preparing the project's published container.")
+            self._create_published(plan, workspace)
+            return
         if not plan.frontend:
             self.frontend_archive = ""
             self.prepared_frontend = None
@@ -1213,6 +1330,8 @@ class DockerRunner:
 
     def cache_build(self, workspace: Path) -> dict[str, str] | None:
         """Save the prepared files as an opaque archive. Only a container restores it."""
+        if self.container_cache:
+            return self.container_cache.copy()
         cache = {"frontend": self.frontend_archive} if self.frontend_archive else {}
         name = f"prepared-{secrets.token_hex(8)}.tar.gz"
         path = workspace / name
@@ -1230,6 +1349,9 @@ class DockerRunner:
             return cache or None
 
     def restore(self, plan: BuildPlan, workspace: Path, cache: dict) -> AppEndpoint | None:
+        if plan.container:
+            self._create_published(plan, workspace, cache)
+            return self.launch(plan, workspace)
         self.frontend_archive = cache.get("frontend", "") if plan.frontend else ""
         if plan.frontend and plan.frontend.api_prefix and self._frontend_artifact(workspace) is None:
             return None
@@ -1254,7 +1376,7 @@ class DockerRunner:
 
     def restart(self, plan: BuildPlan, workspace: Path) -> AppEndpoint | None:
         """Start the app in a surviving workload and retain its writable files."""
-        if ((plan.frontend and plan.frontend.api_prefix and self._frontend_artifact(workspace) is None)
+        if (plan.container or (plan.frontend and plan.frontend.api_prefix and self._frontend_artifact(workspace) is None)
                 or not self._workload_running() or not self._setup_data_available(plan)):
             return None
         prepared = self.docker("exec", self.name, "sh", "-c", "if test -f /tmp/autoyou-prepared; then echo ready; fi")
@@ -1295,23 +1417,29 @@ class DockerRunner:
 
     def _serve_failure(self, plan: BuildPlan, port: int, hint: str = "") -> BuildError:
         try:
-            detail = self._exec(plan, ["tail", "-c", "2000", "/tmp/autoyou-serve.log"])
+            detail = (self.docker("logs", "--tail", "20", self.name)[-2000:] if plan.container else
+                      self._exec(plan, ["tail", "-c", "2000", "/tmp/autoyou-serve.log"]))
         except BuildError:
             detail = ""
         return BuildError(f"The project did not serve a healthy HTTP response on port {port}. {hint} {detail}".strip())
 
     def launch(self, plan: BuildPlan, workspace: Path, *, relay_image: str = IMAGES["python"]) -> AppEndpoint:
-        self._link_data_dirs(plan)
-        if plan.mode == "cli":
-            self.invoke(plan, ["--help"])
-            return AppEndpoint(None, view="cli")
-        command = plan.run
-        if plan.mode == "static":
-            static = ["python", "-c", PYTHON_STATIC] if plan.stack == "python" else ["node", "-e", NODE_STATIC]
-            command = ["sh", "-c", 'cd "$1" && shift && exec "$@"', "serve-static", plan.directory, *static]
-        self._exec(plan, ["/usr/bin/setsid", "/bin/sh", "-c", SERVE, "serve-project", *command], "-d")
+        if plan.container:
+            if not self._workload_running():
+                raise self._serve_failure(plan, plan.port, START_COMMAND_EXITED)
+        else:
+            self._link_data_dirs(plan)
+            if plan.mode == "cli":
+                self.invoke(plan, ["--help"])
+                return AppEndpoint(None, view="cli")
+            command = plan.run
+            if plan.mode == "static":
+                static = ["python", "-c", PYTHON_STATIC] if plan.stack == "python" else ["node", "-e", NODE_STATIC]
+                command = ["sh", "-c", 'cd "$1" && shift && exec "$@"', "serve-static", plan.directory, *static]
+            self._exec(plan, ["/usr/bin/setsid", "/bin/sh", "-c", SERVE, "serve-project", *command], "-d")
         deadline = time.monotonic() + STARTUP_TIMEOUT
-        project_port, address = self._wait_for_listener(plan, deadline) if plan.mode == "web" else (plan.port, "")
+        project_port, address = (self._wait_for_listener(plan, deadline)
+                                 if plan.mode == "web" and not plan.container else (plan.port, ""))
         relay_port = self._bridge_loopback(project_port, address, relay_image) if address else project_port
         target = self.name
         frontend_health = ()
@@ -1360,7 +1488,9 @@ class DockerRunner:
                 if health_type and plan.health_path != "/":
                     return AppEndpoint(port, fingerprint, path=plan.health_path,
                                        view="web" if health_type == "text/html" else "api", host=host)
-            if self._exec(plan, ["sh", "-c", "test ! -f /tmp/autoyou-serve.exit || cat /tmp/autoyou-serve.exit"], timeout=5):
+            exited = (not self._workload_running() if plan.container else
+                      self._exec(plan, ["sh", "-c", "test ! -f /tmp/autoyou-serve.exit || cat /tmp/autoyou-serve.exit"], timeout=5))
+            if exited:
                 raise self._serve_failure(plan, project_port, START_COMMAND_EXITED)
             time.sleep(0.7)
         hint = f"The frontend and the API health check at {frontend_health[0]} must both respond." if frontend_health else ""

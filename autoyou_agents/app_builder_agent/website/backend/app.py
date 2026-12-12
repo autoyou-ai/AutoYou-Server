@@ -53,6 +53,7 @@ APP_AUTHORIZATION_HEADER = "x-autoyou-app-authorization"
 APP_BEARER = re.compile(r"Bearer [A-Za-z0-9._~+/-]{1,4096}={0,2}", re.I)
 SAFE_REQUEST_HEADERS = {
     "accept", "accept-language", "content-type", "if-none-match", "if-modified-since", "last-event-id", "range",
+    "connect-protocol-version", "connect-timeout-ms",
     "x-requested-with", "x-csrf-token", "x-csrftoken", "hx-boosted", "hx-current-url", "hx-history-restore-request",
     "hx-prompt", "hx-request", "hx-target", "hx-trigger", "hx-trigger-name",
 }
@@ -146,6 +147,7 @@ def _preview_html(source: str, prefix: str, path: str, upstream_authority: str =
     shim = """<script>(function(){
 const base=PREFIX;
 const upstream=UPSTREAM_AUTHORITY;
+const browserOrigin=new URL(location.href).origin;
 const authorizationHeader=AUTHORIZATION_HEADER;
 const storageValues=JSON.parse(STORAGE_DATA);
 Object.defineProperty(window, "__autoyouPreviewPath", {value: base});
@@ -156,12 +158,14 @@ try { void document.cookie; } catch (error) {
 const inside=(url)=>{
   if(typeof url!=='string') return url;
   if(url.startsWith('/') && !url.startsWith('//')) return url.startsWith(base)?url:base.slice(0,-1)+url;
-  if(upstream && (url.startsWith('http') || url.startsWith('//'))){
+  if(url.startsWith('http') || url.startsWith('//')){
     try {
       const absolute=new URL(url,document.baseURI);
-      if((absolute.protocol==='http:' || absolute.protocol==='https:') && absolute.host===upstream
+      if((absolute.protocol==='http:' || absolute.protocol==='https:')
+          && (absolute.origin===browserOrigin || absolute.host===upstream)
           && !absolute.username && !absolute.password){
-        return base.slice(0,-1)+absolute.pathname+absolute.search+absolute.hash;
+        const path=absolute.pathname;
+        return (path.startsWith(base)?path:base.slice(0,-1)+path)+absolute.search+absolute.hash;
       }
     } catch (_) {}
   }
@@ -171,19 +175,29 @@ const fetchOriginal=window.fetch;
 const inPreview=(value)=>{
   try {
     const target=new URL(value,document.baseURI);
-    return target.origin===new URL(location.href).origin && target.pathname.startsWith(base);
+    return target.origin===browserOrigin && target.pathname.startsWith(base);
   } catch (_) { return false; }
 };
-window.fetch=(input,options)=>{
+window.fetch=async (input,options)=>{
   const request=input instanceof Request;
   const url=inside(request?input.url:input instanceof URL?input.href:input);
-  const actual=request?(url===input.url?input:new Request(new URL(url,document.baseURI),input)):url;
-  if(!inPreview(url)) return fetchOriginal.call(window,actual,options);
+  if(!inPreview(url)) return fetchOriginal.call(window,request?input:url,options);
+  let target=request?input:url;
+  if(request && new URL(url,document.baseURI).href!==input.url){
+    // Reusing Request.body as a stream would require an HTTP/2 upload.
+    const body=options?.body===undefined && input.body?await input.arrayBuffer():undefined;
+    options={method:input.method,cache:input.cache,mode:input.mode,redirect:input.redirect,
+      referrer:input.referrer,referrerPolicy:input.referrerPolicy,integrity:input.integrity,
+      keepalive:input.keepalive,signal:input.signal,body,...options};
+    target=url;
+  }
   const headers=new Headers(options?.headers ?? (request?input.headers:undefined));
-  if(!headers.has("authorization")) return fetchOriginal.call(window,actual,options);
-  headers.set(authorizationHeader,headers.get("authorization"));
-  headers.delete("authorization");
-  return fetchOriginal.call(window,actual,{...options,headers});
+  if(headers.has("authorization")){
+    headers.set(authorizationHeader,headers.get("authorization"));
+    headers.delete("authorization");
+  }
+  // The protected proxy keeps the upstream cookie jar for each preview.
+  return fetchOriginal.call(window,target,{...options,headers,credentials:"omit"});
 };
 const appRequests=new WeakSet();
 const open=XMLHttpRequest.prototype.open;
@@ -198,6 +212,11 @@ const setHeader=XMLHttpRequest.prototype.setRequestHeader;
 XMLHttpRequest.prototype.setRequestHeader=function(name,value){
   const header=appRequests.has(this) && String(name).toLowerCase()==="authorization"?authorizationHeader:name;
   return setHeader.call(this,header,value);
+};
+const send=XMLHttpRequest.prototype.send;
+XMLHttpRequest.prototype.send=function(...args){
+  if(appRequests.has(this)) this.withCredentials=false;
+  return send.apply(this,args);
 };
 let storageWrite=Promise.resolve();
 for(const name of ["localStorage","sessionStorage"]){
@@ -233,6 +252,13 @@ for(const key of ['pushState','replaceState']){
   const original=history[key];
   history[key]=function(state,title,url){return original.call(this,state,title,inside(url));};
 }
+// A router may store its initial browser location in a sign-in redirect.
+// The app router needs the path within the preview when it reads that value.
+const searchValue=URLSearchParams.prototype.get;
+URLSearchParams.prototype.get=function(name){
+  const value=searchValue.call(this,name);
+  return name==="redirect" && value?.startsWith(base)?value.slice(base.length-1):value;
+};
 for(const key of ['WebSocket','EventSource']){
   const original=window[key];
   if(!original) continue;

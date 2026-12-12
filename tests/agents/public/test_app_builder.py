@@ -24,6 +24,7 @@ from starlette.websockets import WebSocketDisconnect
 from yarl import URL
 
 from autoyou_agents.app_builder_agent import broker, browser_assets, builds, public_https, runner as runtime, source
+from autoyou_agents.app_builder_agent.container_plan import ContainerPlan
 from autoyou_agents.app_builder_agent.fastapi_project import credentials as fastapi_credentials
 from autoyou_agents.app_builder_agent.php_runtime import PHP_RUN
 from autoyou_agents.app_builder_agent.plan import (
@@ -88,6 +89,153 @@ def test_docker_jobs_use_the_mounted_user_data_directory(tmp_path, monkeypatch):
     assert builds.builds_root() == tmp_path / "test" / "AutoYou" / "app_builder"
     monkeypatch.delenv("AUTOYOU_TEST_ROOT")
     assert builds.builds_root() == tmp_path / "volume" / "AutoYou" / "app_builder"
+
+
+def test_readme_published_app_uses_container_port_and_private_data(tmp_path):
+    (tmp_path / "README.md").write_text(
+        "# Example notes\n\n## Quick start\n\n"
+        "    docker run -d --name synthetic-notes \\\n"
+        "      -p 8090:80 -v ~/.synthetic-notes:/var/opt/notes \\\n"
+        "      -e NOTES_THEME=light ghcr.io/example/notes:stable serve\n",
+        encoding="utf-8",
+    )
+    plan = detect_plan(tmp_path)
+    assert plan and plan.stack == "container" and plan.port == 80 and not plan.auto_port
+    assert plan.container == ContainerPlan("ghcr.io/example/notes:stable", ["/var/opt/notes"], {"NOTES_THEME": "light"}, command=["serve"])
+    assert BuildPlan.parse(plan.to_dict(), tmp_path) == BuildPlan.parse(plan.to_dict())
+
+
+def test_compose_uses_published_app_with_private_named_volumes(tmp_path):
+    (tmp_path / "compose.yaml").write_text(
+        """services:
+  notes:
+    image: example/notes:stable
+    ports:
+      - target: 8080
+        published: 8443
+    volumes:
+      - journal:/var/opt/journal
+      - ./data:/var/opt/notes
+    environment:
+      SITE_TITLE: Synthetic notes
+      DEBUG: false
+    user: '1200:1201'
+    command: [serve, '--no-telemetry']
+  demo:
+    profiles: [demo]
+    build: ./demo
+volumes:
+  journal:
+""", encoding="utf-8",
+    )
+    plan = detect_plan(tmp_path)
+    assert plan and plan.port == 8080
+    assert plan.container == ContainerPlan("docker.io/example/notes:stable", ["/var/opt/journal", "/var/opt/notes"],
+                                           {"SITE_TITLE": "Synthetic notes", "DEBUG": "false"}, "1200:1201", ["serve", "--no-telemetry"])
+    (tmp_path / "data").mkdir()
+    assert detect_plan(tmp_path) is None
+
+
+@pytest.mark.parametrize("arguments", [
+    "--privileged -p 8000:8000 example/notes:stable",
+    "-p 8000:8000 -v /var/run/docker.sock:/var/run/docker.sock example/notes:stable",
+    "-p 8000:8000 -v ./data:/etc example/notes:stable",
+    "-p 8000:8000 --env AUTOYOU_SECRET example/notes:stable",
+    "-p 8000:8000 --user 0:0 example/notes:stable",
+    "-p 8000:8000 local.example.test/team/notes:stable",
+    "-p 8000:8000 -p 9000:9000 example/notes:stable",
+])
+def test_published_container_ignores_unsupported_docker_run_commands(tmp_path, arguments):
+    (tmp_path / "README.md").write_text(f"# Example notes\n\n    docker run {arguments}\n", encoding="utf-8")
+    assert detect_plan(tmp_path) is None
+
+
+def test_published_image_pull_and_restore_use_anonymous_digest(monkeypatch):
+    runner = object.__new__(DockerRunner)
+    runner.cli = ["docker", "--context", "default"]
+    runner.transport = "unix:///var/run/docker.sock"
+    runner.wsl_windows_cli = False
+    reference = "docker.io/example/notes:stable"
+    digest = "sha256:" + "1" * 64
+    pinned = "docker.io/example/notes@" + digest
+    image_id = "sha256:" + "2" * 64
+    calls, available = [], set()
+
+    def pull(argv, *, timeout, env):
+        assert argv[:4] == ["docker", "--host", runner.transport, "--config"]
+        assert json.loads((Path(argv[4]) / "config.json").read_text()) == {"auths": {"example.invalid": {}}}
+        assert argv[5:7] == ["image", "pull"] and env == {"DOCKER_AUTH_CONFIG": "{}"}
+        calls.append(argv[7])
+        available.add(pinned)
+        return 0, f"Digest: {digest}\nStatus: Downloaded newer image"
+
+    def inspect(kind, target, template):
+        assert kind == "image" and target == pinned
+        if target in available:
+            return json.dumps({"id": image_id, "os": "linux", "volumes": None, "user": "1000"})
+
+    monkeypatch.setattr(runtime, "run_command", pull)
+    monkeypatch.setattr(runner, "_inspect", inspect)
+    metadata, selected = runner._published_image(reference, None)
+    assert selected == pinned and metadata["id"] == image_id
+    cache = {"container_reference": pinned, "container_image": image_id}
+    assert runner._published_image(reference, cache) == (metadata, pinned)
+    assert calls == [reference]
+    available.clear()
+    assert runner._published_image(reference, cache) == (metadata, pinned)
+    assert calls == [reference, pinned]
+    with pytest.raises(source.BuildError, match="expected Linux image"):
+        runner._published_image(reference, {**cache, "container_image": digest})
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+def test_published_app_restores_private_volumes_and_exact_image(tmp_path, monkeypatch):
+    project = tmp_path / "published-app"
+    project.mkdir()
+    (project / "README.md").write_text(
+        "# Synthetic server\n\n"
+        "    docker run -d -p 8080:8000 -v content:/var/opt/content -v logs:/var/opt/logs "
+        "python:3.12-slim-bookworm python -m http.server 8000 --bind 0.0.0.0 --directory /var/opt/content\n",
+        encoding="ascii",
+    )
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        response = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+        path = f"/api/builds/{job_id}"
+        runner = DockerRunner(job_id)
+        try:
+            job = wait_ready(client, path, seconds=120)
+            assert job["model_calls"] == 0
+            cache = manager.read(job_id)["prepared_build"]
+            assert cache["container_reference"].startswith("docker.io/library/python@sha256:")
+            isolation = runner.docker("container", "inspect", "--format",
+                                      "{{.Config.User}} {{.HostConfig.Privileged}} {{json .HostConfig.PortBindings}}", runner.name)
+            owner, privileged, ports = isolation.split(maxsplit=2)
+            assert owner == "1000:1000" and privileged == "false" and not json.loads(ports)
+            runner.docker("exec", runner.name, "python", "-c",
+                          "from pathlib import Path; Path('/var/opt/content/index.html').write_text('<h1>Synthetic saved page</h1>')")
+
+            def check_preview():
+                launch = client.get(job["launch_path"].removeprefix(website.BASE.rstrip("/")))
+                preview = re.search(r'<iframe[^>]+src="([^"]+)"', launch.text)[1].removeprefix(website.BASE.rstrip("/"))
+                assert "Synthetic saved page" in client.get(preview).text
+                assert client.get(preview, headers=SHARED_REMOTE).status_code == 404
+
+            check_preview()
+            runner.clean()
+            with monkeypatch.context() as offline:
+                offline.setattr(DockerRunner, "_pull_public_image", lambda *_: pytest.fail("Restore must use the local digest"))
+                assert client.post(path + "/restart").status_code == 202
+                job = wait_ready(client, path)
+            assert manager.read(job_id)["prepared_build"] == cache
+            assert job["model_calls"] == 0 and client.get(path + "/verify").json() == {"ready": True}
+            check_preview()
+        finally:
+            assert client.delete(path).status_code == 200
+        assert runner._inspect("volume", runner.data_volume, "{{.Name}}") is None
 
 
 def folder_upload(files: dict[str, bytes]) -> bytes:
@@ -2239,6 +2387,7 @@ def test_htmx_preview_relays_fragments_events_and_app_scoped_navigation(tmp_path
         assert preflight.status_code == 204
         permitted = set(preflight.headers["access-control-allow-headers"].split(", "))
         assert {"hx-request", "hx-current-url", "hx-target", "x-csrftoken"} <= permitted
+        assert {"connect-protocol-version", "connect-timeout-ms"} <= permitted
         assert not permitted & {"authorization", "cookie", "origin"}
         assert "access-control-allow-credentials" not in preflight.headers
         response = client.put(route + "save", headers=request_headers)
@@ -2267,6 +2416,57 @@ def test_htmx_preview_relays_fragments_events_and_app_scoped_navigation(tmp_path
         page = client.get(route)
         assert f'<base href="{prefix}">' in page.text
         assert "hx-trigger" not in page.headers
+
+
+def test_preview_rebases_credentialed_absolute_rpc_requests(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+
+    playwright_api = pytest.importorskip("playwright.sync_api")
+    manager = builds.AppBuilds(tmp_path / "builds")
+    job_id = manager.create("upload", "Fixture", 64)["id"]
+    ready = manager.update(job_id, phase="ready", port=12345, fingerprint="00" * 32)
+    token = manager.grant(ready)
+    forwarded = []
+    document = b"""<!doctype html><head><title>Fixture</title></head><div id="result"></div><script>
+    const redirect = new URLSearchParams({redirect: location.pathname + "notes?show=recent#test"}).get("redirect");
+    const url = location.origin + "/rpc";
+    const headers = {"connect-protocol-version": "1", "content-type": "application/json"};
+    fetch(new Request(url, {method: "POST", credentials: "include", headers, body: "{}"}))
+      .then(reply => reply.text()).then(first => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", url);
+        xhr.withCredentials = true;
+        for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
+        xhr.onload = () => result.textContent = first + " " + xhr.responseText + " " + redirect;
+        xhr.onerror = () => result.textContent = "XHR failed";
+        xhr.send("{}");
+      }).catch(error => result.textContent = error.message);
+    </script>"""
+
+    @asynccontextmanager
+    async def upstream(_session, method, target, *, headers, **_options):
+        async def chunks(_size):
+            yield document if method == "GET" else b"saved"
+
+        if method == "POST":
+            forwarded.append((target, headers))
+        media = "text/html" if method == "GET" else "text/plain"
+        yield SimpleNamespace(status=200, content_type=media, content=SimpleNamespace(iter_chunked=chunks),
+                              headers={"content-type": media})
+
+    monkeypatch.setattr(website.aiohttp.ClientSession, "request", upstream)
+    mounted = FastAPI()
+    mounted.mount(website.BASE.rstrip("/"), website.create_app(manager))
+    with playwright_api.sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("requires the optional Playwright Chromium browser")
+        with serve(mounted) as port, playwright.chromium.launch() as browser:
+            browser_page = browser.new_page()
+            browser_page.goto(f"http://127.0.0.1:{port}{website.BASE}runtime/{job_id}/{token}/")
+            playwright_api.expect(browser_page.locator("#result")).to_have_text("saved saved /notes?show=recent#test")
+    assert len(forwarded) == 2
+    assert all(target == "https://127.0.0.1:12345/rpc" for target, _ in forwarded)
+    assert all(headers["connect-protocol-version"] == "1" and "cookie" not in headers for _, headers in forwarded)
 
 
 def test_browser_storage_is_bounded_and_scoped_to_one_launch(tmp_path):

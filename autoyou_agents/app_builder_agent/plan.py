@@ -15,6 +15,7 @@ from typing import Any
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
+from .container_plan import CONTAINER_FORMAT, ContainerPlan, container_deployment
 from .dockerfile_plan import FRONTEND_API_PREFIX, RECIPE_ENVIRONMENT, dockerfile_plan
 from .php_runtime import PHP_RUN, PHP_VERSION, PHP_VERSIONS
 from .services import COMPOSE_FILES, SERVICES_FORMAT, CompanionService, compose_manifest, discover_services, parse_services, render_blueprint
@@ -51,11 +52,11 @@ DEFAULT_IMAGE_VERSIONS = {"python": "3.12", "node": "22", "go": "1.27", "rust": 
 IMAGES = {stack: IMAGE_PATTERNS[stack].format(version) for stack, version in DEFAULT_IMAGE_VERSIONS.items()}
 VERSIONS = {"python": {"3.11", "3.12", "3.13", "3.14"}, "node": {"22", "24", "26"},
             "go": {"1.26", "1.27"}, "rust": set(RUST_TOOLCHAINS), "dotnet": {"10.0", "11.0"},
-            "java": set(JAVA_VERSIONS), "php": set(PHP_VERSIONS)}
+            "java": set(JAVA_VERSIONS), "php": set(PHP_VERSIONS), "container": set()}
 EXECUTABLES = {
     "python": {"python", "python3", "pip", "pip3", "uv"}, "node": {"node", "npm", "npx", "pnpm", "yarn", "bun"},
     "go": {"go", NATIVE_APP}, "rust": {"cargo", NATIVE_APP},
-    "dotnet": {"dotnet"}, "java": {"mvn", "java"}, "php": {"php", "composer", "apache2", "npm"},
+    "dotnet": {"dotnet"}, "java": {"mvn", "java"}, "php": {"php", "composer", "apache2", "npm"}, "container": set(),
 }
 MAX_MODEL_CALLS = 2
 MODES = ("web", "static", "cli")
@@ -82,7 +83,7 @@ COMMAND_FORMAT = {"anyOf": [{"type": "null"}, COMMAND_OBJECT]}
 PLAN_FORMAT = {
     "type": "object",
     "properties": {
-        "stack": {"type": "string", "enum": list(IMAGES)},
+        "stack": {"type": "string", "enum": list(EXECUTABLES)},
         "mode": {"type": "string", "enum": list(MODES)},
         "workdir": {"type": "string"},
         "install_workdir": {"type": "string"},
@@ -91,7 +92,7 @@ PLAN_FORMAT = {
         "run": COMMAND_FORMAT,
         "setup": {"type": "array", "maxItems": MAX_SETUP_COMMANDS, "items": COMMAND_OBJECT},
         "framework": {"type": "string", "enum": list(FRAMEWORKS)},
-        "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "auto_port": {"type": "boolean"},
         "health_path": {"type": "string"},
         "openapi_path": {"type": "string"},
@@ -107,6 +108,7 @@ PLAN_FORMAT = {
         "data_dirs": {"type": "array", "maxItems": MAX_DATA_DIRS, "uniqueItems": True,
                       "items": {"type": "string", "pattern": f"^{DATA_DIR_NAME}$"}},
         "services": SERVICES_FORMAT,
+        "container": CONTAINER_FORMAT,
     },
     "required": ["stack", "mode", "install", "build", "run", "setup", "port"],
     "additionalProperties": False,
@@ -282,6 +284,7 @@ class BuildPlan:
     environment: dict[str, str] | None = None
     native_toolchain: bool = False
     frontend: FrontendPlan | None = None
+    container: ContainerPlan | None = None
 
     @classmethod
     def parse(cls, payload: Any, source: Path | None = None) -> BuildPlan:
@@ -291,8 +294,16 @@ class BuildPlan:
             plan = cls(**payload)
         except TypeError as exc:
             raise BuildError("The build plan must specify its stack and app mode.") from exc
-        if not isinstance(plan.stack, str) or plan.stack not in IMAGES or plan.mode not in MODES:
+        if not isinstance(plan.stack, str) or plan.stack not in EXECUTABLES or plan.mode not in MODES:
             raise BuildError("The build plan uses an unsupported stack or app mode.")
+        if (plan.stack == "container") != (plan.container is not None):
+            raise BuildError("A published container plan needs its container settings.")
+        if plan.container is not None:
+            if (plan.mode != "web" or plan.workdir != "." or plan.directory != "." or plan.install_workdir
+                    or any(getattr(plan, field) for field in (*COMMAND_FIELDS, "setup", "data_dirs", "environment"))
+                    or plan.frontend is not None or plan.auto_port):
+                raise BuildError("A published container uses its own documented command, data, and HTTP port.")
+            plan.container = ContainerPlan.parse(plan.container)
         version = plan.runtime_version
         if not isinstance(version, str) or (
             version not in VERSIONS[plan.stack] | {""}
@@ -343,7 +354,7 @@ class BuildPlan:
             plan.framework and (plan.stack != FRAMEWORK_STACKS[plan.framework] or plan.mode != "web")
         ):
             raise BuildError("The selected framework settings require a matching web runtime.")
-        if plan.mode in ("web", "cli") and not plan.run:
+        if plan.mode in ("web", "cli") and not plan.run and plan.container is None:
             raise BuildError("Web and CLI apps require a non-empty run argument array.")
         if plan.mode == "static" and plan.run:
             raise BuildError("Static apps use an empty run argument array.")
@@ -383,8 +394,9 @@ class BuildPlan:
             or any(arg == "--release" or arg.startswith(("--bin", "--profile", "--target")) for arg in plan.build[4:])
         ):
             raise BuildError("Rust plans must build a single native debug executable with cargo build --bin NAME.")
-        if type(plan.port) is not int or not 1024 <= plan.port <= 65535:
-            raise BuildError("The build plan must use a port between 1024 and 65535.")
+        minimum_port = 1 if plan.container else 1024
+        if type(plan.port) is not int or not minimum_port <= plan.port <= 65535:
+            raise BuildError(f"The build plan must use a port between {minimum_port} and 65535.")
         if type(plan.auto_port) is not bool or (plan.auto_port and plan.mode != "web"):
             raise BuildError("Automatic port detection is available for web apps.")
         if not isinstance(plan.health_path, str) or not HTTP_PATH.fullmatch(plan.health_path):
@@ -399,6 +411,8 @@ class BuildPlan:
         payload = asdict(self)
         if self.frontend is None:
             payload.pop("frontend")
+        if self.container is None:
+            payload.pop("container")
         return payload
 
     @property
@@ -415,6 +429,8 @@ class BuildPlan:
 
     @property
     def image(self) -> str:
+        if self.container:
+            return self.container.reference
         version = self.rust_toolchain if self.stack == "rust" else self.runtime_version or DEFAULT_IMAGE_VERSIONS[self.stack]
         patterns = NATIVE_IMAGE_PATTERNS if self.native_toolchain else IMAGE_PATTERNS
         return patterns[self.stack].format(version) + ("-node22" if self.php_node_assets else "")
@@ -1198,7 +1214,7 @@ def detect_plan(source: Path, *, workspace_member: str = "") -> BuildPlan | None
     else:
         plan = _detect_plan(source)
     if plan:
-        if plan.mode == "web" and plan.stack != "php" and (workspace_member or not (source / "autoyou.app.json").is_file()):
+        if plan.mode == "web" and plan.stack not in {"php", "container"} and (workspace_member or not (source / "autoyou.app.json").is_file()):
             plan.auto_port = True
         if plan.mode != "static" and plan.services is None:
             plan.services = discover_services(source)
@@ -1425,6 +1441,10 @@ def _detect_plan(source: Path) -> BuildPlan | None:
             pass
     if deployment and (deployment.mode == "static" or deployment.frontend):
         return deployment
+    readme = _readme(source)
+    if published := container_deployment(source, _readme_setup(readme) if readme else ""):
+        container, port = published
+        return BuildPlan("container", "web", port=port, services=[], container=container)
 
     package = _json_file(source / "package.json")
     php = _php_plan(source, package)

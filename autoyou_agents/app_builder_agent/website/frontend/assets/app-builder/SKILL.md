@@ -14,6 +14,8 @@ Use the owner's existing AutoYou connection. Open **Website Apps > App Builder**
 
 Use the same plan fields for the API or an `autoyou.app.json` file in the project. Supply `stack` (`python`, `node`, `go`, `rust`, `dotnet`, `java`, or `php`), `mode` (`web`, `static`, or `cli`), and the relevant `workdir`, `install`, `build`, `run`, `port`, `health_path`, `directory`, or `runtime_version`. Use argument arrays for commands and relative paths for directories. For web apps, use the documented server start command. Keep project execution inside App Builder.
 
+For a published Linux image, use `stack: "container"`, `mode: "web"`, the documented internal HTTP `port`, and a `container` object with the public `reference`. The object can include private absolute data `mounts`, literal `environment` values, a non-root numeric `user`, and a `command` argument array. App Builder can read these settings from a single-app Compose file or a README `docker run` quick start and saves the verified image digest for restart.
+
 For a GitHub or GitLab folder link, use paths relative to the linked folder. When that folder is part of a recognized Node or uv workspace or a Maven reactor, use paths relative to its workspace root and select the app with `workdir`.
 
 For JavaScript commands using pnpm, Yarn, or Bun, set `package_manager` to the repository's exact pin, such as `pnpm@10.33.0`. Include the pin's checksum when the repository declares one. For a workspace, set `install_workdir` to the dependency installation directory when it differs from `workdir`. For example, use `"."` for installation at the repository root and `"apps/web"` to build and run the app.

@@ -568,6 +568,7 @@ def test_runtime_module_plan_ships_app_builder_code_and_website():
     assets = {path.as_posix() for path in plan.asset_files}
     assert {
         "autoyou_agents/agent_builder_agent/imported_app.py",
+        "autoyou_agents/app_builder_agent/container_plan.py",
         "autoyou_agents/app_builder_agent/dockerfile_plan.py",
         "autoyou_agents/app_builder_agent/runner.py",
         "autoyou_agents/app_builder_agent/static_site.py",

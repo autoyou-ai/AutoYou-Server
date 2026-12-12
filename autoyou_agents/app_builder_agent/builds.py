@@ -476,6 +476,8 @@ class AppBuilds:
             endpoint = None
             cache = job.get("prepared_build") or {}
             if job.get("use_saved_plan"):
+                if plan.container and not cache:
+                    raise BuildError("The published app's saved image digest is missing. Submit the project again to reinstall it.")
                 if plan.frontend and plan.frontend.api_prefix:
                     runner.frontend_archive = cache.get("frontend", "")
                 status("verifying", "Restarting the app and checking that it responds.")
@@ -486,6 +488,8 @@ class AppBuilds:
                     try:
                         endpoint = await asyncio.to_thread(runner.restore, plan, workspace, cache)
                     except (BuildError, OSError):
+                        if plan.container:
+                            raise
                         LOGGER.info("App Builder will rebuild %s after its prepared restore failed", job_id)
             refreshed_dependencies = set()
             retried_native_toolchain = set()
@@ -511,6 +515,8 @@ class AppBuilds:
                 except RuntimeUnavailable:
                     raise
                 except BuildError as exc:
+                    if plan.container:
+                        raise
                     progress = self.read(job_id)
                     frontend_failed = isinstance(exc, FrontendBuildError)
                     failed_plan = plan.frontend.node_plan() if frontend_failed else plan
