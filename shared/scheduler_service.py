@@ -1680,13 +1680,27 @@ def _notification_thread_id(notification: Dict[str, Any]) -> Optional[int]:
     return parsed if parsed > 1 else None
 
 
+def _notification_source(notification: Dict[str, Any]) -> str:
+    """Who the delivered message says it is from.
+
+    Reminders, scheduled tasks and plain follow-ups are labelled "scheduler", which
+    the clients match on (the iOS reminder alarm requires it). An agent that names
+    itself in its own metadata, as the media agent does for a finished result,
+    keeps that name, as it did when it posted to /api/webrtc/send.
+    """
+    own = str((notification.get("metadata") or {}).get("source") or "").strip()
+    if own and own != "scheduler" and not own.startswith(("scheduled-task", "reminder")):
+        return own
+    return "scheduler"
+
+
 def _build_webrtc_notification_metadata(
     notification: Dict[str, Any],
     reply_target: Dict[str, Any],
 ) -> Dict[str, Any]:
     metadata: Dict[str, Any] = {
         **(notification.get("metadata") or {}),
-        "source": "scheduler",
+        "source": _notification_source(notification),
         "is_notification": True,
         "notification_delivery_mode": "scheduled_notification",
         "notification_delivery_label": "scheduled_notification",

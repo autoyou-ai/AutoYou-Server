@@ -221,12 +221,17 @@ def _ask_the_media_agent(monkeypatch, tool_context):
             "media_type": kwargs["media_type"],
         },
     )
-    monkeypatch.setattr(admin_agent, "_get_internal_ai_agent_api_token", lambda: "synthetic-token")
-    monkeypatch.setattr(
-        admin_agent,
-        "_http",
-        lambda method, path, payload=None, **kwargs: posted.append((method, path, payload)) or {"success": True},
-    )
+    # Results go through the server's outbox (shared_tools.outbox), which reads admin_tool's helpers.
+    from autoyou_agents.admin_agent import admin_tool
+
+    for module in (admin_agent, admin_tool):
+        monkeypatch.setattr(module, "_get_internal_ai_agent_api_token", lambda: "synthetic-token")
+        monkeypatch.setattr(
+            module,
+            "_http",
+            lambda method, path, payload=None, **kwargs: posted.append((method, path, payload))
+            or {"status": "success", "data": {"success": True}},
+        )
     media_agent.generate_media("synthetic prompt", media_type="image", tool_context=tool_context)
     return posted
 
@@ -245,6 +250,30 @@ async def _as_the_webrtc_send_route_does(webrtc, payload):
         context=payload.get("context") or None,
         user_id=SERVER_NAME,
     )
+
+
+async def _as_the_outbox_route_does(payload):
+    """What POST /api/outbox/follow-up (routers/webrtc.py) does with a follow-up: live, or queued."""
+
+    def text(key):
+        return str(payload.get(key) or "").strip() or None
+
+    extras = {}
+    if isinstance(payload.get("metadata"), dict):
+        extras["metadata"] = payload["metadata"]
+    if isinstance(payload.get("context"), list):
+        extras["context"] = payload["context"]
+    result = await scheduler_service._queue_notification_for_delivery(
+        str(payload.get("message") or "").strip(),
+        owner_key=text("owner_key"),
+        canonical_user_id=text("canonical_user_id"),
+        external_session_id=text("external_session_id"),
+        conversation_session_id=text("conversation_session_id"),
+        reply_target=payload.get("reply_target") if isinstance(payload.get("reply_target"), dict) else None,
+        source=text("source") or "follow_up",
+        **extras,
+    )
+    return str(result.get("status") or "") == "success" or bool(result.get("queued"))
 
 
 async def _when_the_reminder_is_due(reminder):
@@ -327,13 +356,14 @@ async def test_media_result_of_such_a_turn_reaches_the_conversation_the_device_i
 
     [(_, path, payload)] = _ask_the_media_agent(monkeypatch, turn)
 
-    assert path == "/api/webrtc/send"
+    assert path == "/api/outbox/follow-up"
     assert payload["owner_key"] == paired.owner_key
     # The agent names no conversation for the engine to take on trust.
+    assert not payload.get("conversation_session_id")
     assert "conversation_session_id" not in payload["metadata"]
     assert "conversation_force_target" not in payload["metadata"]
     assert payload["metadata"]["ai_agent_session_id"] == "scheduled-task::synthetic-task::run::1"
-    assert await _as_the_webrtc_send_route_does(webrtc, payload)
+    assert await _as_the_outbox_route_does(payload)
     [message] = channel.sent
     metadata = message.payload["metadata"]
     now = _in_conversation_now(webrtc)
@@ -384,7 +414,7 @@ async def test_ai_turn_of_a_task_with_a_saved_conversation_keeps_what_it_starts_
     assert turn.state["autoyou_conversation_session_id"] == asked_here
 
     [(_, _, payload)] = _ask_the_media_agent(monkeypatch, turn)
-    assert await _as_the_webrtc_send_route_does(webrtc, payload)
+    assert await _as_the_outbox_route_does(payload)
     reminders_agent.create_reminder("synthetic reminder", relative_minutes_from_now=5, tool_context=turn)
     created = tasks_agent.create_cron_task("synthetic follow-up", run_once=True, tool_context=turn)
     [reminder] = scheduler_service.load_json(str(sandbox.reminders))

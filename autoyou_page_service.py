@@ -1023,10 +1023,13 @@ class AutoYouPageService:
                 for task in pending:
                     task.cancel()
                 if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                    # Let the cancelled side finish; asyncio.wait, unlike gather, leaves this
+                    # handler's own cancellation (server shutdown, client gone) to propagate cleanly.
+                    await asyncio.wait(pending)
                 for task in done:
-                    with suppress(Exception):
-                        task.result()
+                    if not task.cancelled():
+                        with suppress(Exception):
+                            task.result()
                 if imported_app and upstream.close_code and upstream.close_code != 1006:
                     with suppress(RuntimeError, WebSocketDisconnect):
                         await websocket.close(code=upstream.close_code)

@@ -1723,3 +1723,21 @@ async def test_failed_scheduler_send_is_queued_only_once_by_scheduler(monkeypatc
     assert queued[0]["message"] == "synthetic reminder"
     # The engine has NOT enqueued the message into its offline queue.
     assert not webrtc._offline_pending_messages.get("synthetic-live")
+
+
+@pytest.mark.parametrize(
+    ("notification", "expected"),
+    [
+        ({"source": "scheduler"}, "scheduler"),
+        ({"source": "send_follow_up"}, "scheduler"),
+        ({"source": "fine_tuning_result", "metadata": {"job": "synthetic"}}, "scheduler"),
+        ({"source": "scheduled-task:synthetic", "metadata": {"source": "scheduled-task:synthetic"}}, "scheduler"),
+        ({"source": "scheduler", "metadata": {"source": "reminder:synthetic"}}, "scheduler"),
+        ({"source": "media_generation_agent", "metadata": {"source": "media_generation_agent"}}, "media_generation_agent"),
+    ],
+)
+def test_delivered_notification_keeps_only_an_agent_named_source(notification, expected):
+    """Clients match "scheduler" for reminders; an agent's own result keeps its name."""
+    metadata = scheduler_service._build_webrtc_notification_metadata(notification, {"transport": "webrtc"})
+    assert metadata["source"] == expected
+    assert metadata["is_notification"] is True

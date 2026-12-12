@@ -211,7 +211,9 @@ def install_agent_recovery(agent: Any, seen: set[int] | None = None) -> Any:
             # small model ignores the diagnostic instruction and claims success.
             summary = "Unresolved tool failure: " + "; ".join(dict.fromkeys(f"{item['tool']}: {item['message']}" for item in unresolved))
             content.parts = [types.Part.from_text(text=summary + " A successful retry has not been verified.")]
-            return llm_response
+            # Changed in place and not returned: ADK stops at the first callback that
+            # returns a response, and later ones (the model-fallback notice) still apply.
+            return None
 
         for attribute, callback in (("after_tool_callback", after_tool), ("on_tool_error_callback", on_tool_error), ("before_model_callback", before_model), ("after_model_callback", after_model)):
             marker = f"agent_recovery:{attribute}"
@@ -219,7 +221,8 @@ def install_agent_recovery(agent: Any, seen: set[int] | None = None) -> Any:
             existing = getattr(agent, attribute, None)
             callbacks = list(existing) if isinstance(existing, list) else ([existing] if existing else [])
             if not any(getattr(item, "_autoyou_callback_marker", None) == marker for item in callbacks):
-                setattr(agent, attribute, [*callbacks, callback] if attribute == "after_model_callback" else [callback, *callbacks])
+                # First, so no earlier callback's returned response can skip the check.
+                setattr(agent, attribute, [callback, *callbacks])
     for child in getattr(agent, "sub_agents", []) or []:
         install_agent_recovery(child, seen)
     for tool in getattr(agent, "tools", []) or []:

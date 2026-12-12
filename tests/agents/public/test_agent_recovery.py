@@ -123,9 +123,10 @@ def test_unverified_failure_overrides_a_models_invented_success_and_clears_after
     tool = SimpleNamespace(name="render")
     asyncio.run(recovery._record_failure(agent.name, tool, {}, context, {"status": "error", "message": "Synthetic renderer missing"}))
     response = LlmResponse(content=types.Content(role="model", parts=[types.Part.from_text(text="Successfully processed!")]))
-    fixed = asyncio.run(agent.after_model_callback[0](context, response))
-    assert "Synthetic renderer missing" in fixed.content.parts[0].text
-    assert "Successfully processed!" not in fixed.content.parts[0].text
+    # Rewritten in place and not returned, so later after-model callbacks still run.
+    assert asyncio.run(agent.after_model_callback[0](context, response)) is None
+    assert "Synthetic renderer missing" in response.content.parts[0].text
+    assert "Successfully processed!" not in response.content.parts[0].text
     asyncio.run(recovery._record_failure(agent.name, tool, {}, context, {"status": "success"}))
     assert asyncio.run(agent.after_model_callback[0](context, response)) is None
 

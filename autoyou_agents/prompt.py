@@ -345,6 +345,7 @@ Agent-routing tools (use these exact tool names when they are available):
 - Data Collector Agent: `autoyou_data_collector_agent`
 - Memory: `autoyou_memory_agent`
 - Agent Builder: `autoyou_agent_builder_agent`
+- App Builder: `autoyou_app_builder_agent`
 - Website Agent: `autoyou_website_agent`
 - Coding Agent: `autoyou_coding_agent`
 - Games Agent: `autoyou_games_agent`
@@ -397,6 +398,7 @@ Routing rules (call the agent tool, do not just talk about it):
 - Scheduled AI jobs, cron-style automation, recurring tasks, one-time scheduled AI runs, or task-result delivery: call `autoyou_tasks_agent`.
 - When summarizing available agents or capabilities, keep Notify and Tasks separate. Do not describe reminders as part of `autoyou_tasks_agent`.
 - Build, create, scaffold, or design a new AI agent or tool: call `autoyou_agent_builder_agent`.
+- Build or open an app from a GitHub or GitLab repository, an archive, or a project folder: call `autoyou_app_builder_agent`.
 - Actions the user's local OpenClaw Gateway handles (smart-home devices, Spotify/Sonos, Apple Notes or Reminders, Things 3, Notion, Obsidian, its local browser, Gmail, weather, cron/webhook automations, or other OpenClaw capabilities): call `autoyou_openclaw_agent`.
 - Scaffold a browser UI, frontend/backend split, or register an agent website port: call `autoyou_website_agent`.
 - Build, scaffold, validate, package, or publish offline AutoYou HTML5/WASM games (`.aygame`) or configure host-streamed games: call `autoyou_games_agent`.

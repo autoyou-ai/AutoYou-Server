@@ -38,6 +38,7 @@ Keep specialist checkpoints in the owning conversation during long runs.
 
 | Public name | Kind | Summary |
 | :--- | :--- | :--- |
+| `execution_invocation_id` | function | Use one incident owner across disposable nested specialist sessions. |
 | `bound_session_event_cache` | function | Bound the working event list; the owning session service retains history. |
 | `checkpoint_agent_state` | function | Flush a specialist's checkpoint before it asks the model for more work. |
 | `CheckpointedAgentTool` | class | An ADK AgentTool with a durable checkpoint owner and bounded child cache. |
@@ -81,6 +82,15 @@ Disk-backed install state for AutoYou sub-agents.
 | `set_agent_installed` | function | &nbsp; |
 | `get_installed_agent_names` | function | &nbsp; |
 | `is_agent_installed` | function | &nbsp; |
+
+## `agent_recovery.py`
+
+Report tool failures and use the existing specialist handoff for recovery.
+
+| Public name | Kind | Summary |
+| :--- | :--- | :--- |
+| `tool_failure` | function | Recognize explicit failures, without classifying ordinary prose as one. |
+| `install_agent_recovery` | function | Cover built-ins, overlays, native child agents, and nested AgentTools. |
 
 ## `agent_web_proxy.py`
 
@@ -373,6 +383,7 @@ One way for any agent to send the user another message.
 | `follow_up_target` | function | Where a follow-up from this turn goes, read from the turn's session state. |
 | `post_follow_up` | function | Hand a message to the server's outbox for this conversation. |
 | `send_follow_up` | function | Send the user another message in this conversation, separate from your reply. |
+| `watch_background_operation` | function | Return a background tool's terminal outcome to its originating chat. |
 
 ## `scheduler_mission_control.py`
 
