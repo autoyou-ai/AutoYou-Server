@@ -586,6 +586,7 @@ def test_runtime_module_plan_ships_app_builder_code_and_website():
         "autoyou_agents/app_builder_agent/website/manifest.json",
         "autoyou_agents/app_builder_agent/website/frontend/index.html",
         "autoyou_agents/app_builder_agent/website/frontend/assets/app-builder/SKILL.md",
+        "autoyou_agents/app_builder_agent/website/frontend/assets/app-builder/UPLOAD.md",
     } <= assets
 
 

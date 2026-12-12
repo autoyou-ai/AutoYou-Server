@@ -728,6 +728,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
             result: dict[str, object] = {"builds": builds.list(include_upload_receipt=capabilities)}
             if capabilities:
                 result["idempotent_uploads"] = True
+                result["upload_sha256"] = True
                 result["upload_chunk_bytes"] = _upload_chunk_bytes(request)
             return _api(result)
 
@@ -739,7 +740,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
             if not isinstance(kind, str) or not isinstance(value, str):
                 raise HTTPException(400, "Supply a project source.")
             created = builds.create(kind, value.strip(), payload.get("size", 0), plan=payload.get("plan"),
-                                    upload_key=payload.get("upload_key"))
+                                    upload_key=payload.get("upload_key"), sha256=payload.get("sha256"))
             if kind in {"upload", "archive"}:
                 created["upload_chunk_bytes"] = _upload_chunk_bytes(request)
             return _api(created, 202)
@@ -758,7 +759,7 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
         @app.post("/api/builds/{job_id}/finish")
         async def finish(request: Request, job_id: str):
             _authorize(request)
-            return _api(builds.finish_upload(job_id), 202)
+            return _api(await asyncio.to_thread(builds.finish_upload, job_id), 202)
 
         @app.post("/api/builds/{job_id}/restart")
         async def restart(request: Request, job_id: str):

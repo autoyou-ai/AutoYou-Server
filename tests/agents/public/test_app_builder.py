@@ -3263,6 +3263,73 @@ def test_upload_retry_publishes_and_restart_invalidates_preview(tmp_path, monkey
         assert False in engine_checks
 
 
+def test_harness_archive_resume_checks_the_bytes_and_keeps_the_initial_plan(tmp_path, monkeypatch):
+    archive = io.BytesIO()
+    content = hashlib.shake_256(b"harness transfer fixture").digest(70 * 1024)
+    with zipfile.ZipFile(archive, "w") as package:
+        package.writestr("Harness Fixture/README.md", "Serve the files in the public directory.")
+        package.writestr("Harness Fixture/public/index.html", "<!doctype html><main>Harness fixture</main>")
+        package.writestr("Harness Fixture/public/sample.bin", content)
+    data = archive.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    plan = {"stack": "python", "mode": "static", "directory": "public"}
+    upload = {"kind": "archive", "source": "Harness Fixture.zip", "size": len(data),
+              "upload_key": "a" * 32, "sha256": digest, "plan": plan}
+    api = "/api/builds"
+    capabilities = api + "?capabilities=true"
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        assert client.get(capabilities).json()["upload_sha256"] is True
+        assert client.post(api, json={**upload, "sha256": "invalid"}).status_code == 422
+        assert client.post(api, json=upload, headers=SHARED_REMOTE).status_code == 403
+        response = client.post(api, json=upload)
+        assert response.status_code == 202
+        created = response.json()
+        assert created["sha256"] == digest
+        job_id = created["id"]
+        path = f"{api}/{job_id}"
+        chunk_size = created["upload_chunk_bytes"]
+        assert chunk_size == source.REMOTE_UPLOAD_CHUNK_BYTES
+        assert client.post(api, json={**upload, "sha256": "0" * 64}).status_code == 422
+        assert client.post(api, json={**upload, "plan": {**plan, "directory": "."}}).status_code == 422
+
+        def transfer(payload, start=0):
+            for offset in range(start, len(payload), chunk_size):
+                reply = client.put(f"{path}/upload?offset={offset}", content=payload[offset:offset + chunk_size])
+                assert reply.status_code == 200
+                assert reply.json() == {"uploaded": min(len(payload), offset + chunk_size)}
+
+        assert client.put(path + "/upload?offset=0", content=data[:chunk_size]).status_code == 200
+        resumed, = client.get(capabilities).json()["builds"]
+        assert resumed["upload_receipt"] == created["upload_receipt"]
+        assert resumed["sha256"] == digest and resumed["uploaded"] == chunk_size
+        replay = client.post(api, json=upload).json()
+        assert replay["id"] == job_id and replay["uploaded"] == chunk_size
+        duplicate = client.put(path + "/upload?offset=0", content=data[:chunk_size])
+        assert duplicate.status_code == 409 and duplicate.json()["uploaded"] == chunk_size
+
+        transfer(data[:-1] + bytes([data[-1] ^ 1]), start=chunk_size)
+        failed = client.post(path + "/finish")
+        assert failed.status_code == 422 and "SHA-256" in failed.json()["detail"]
+        record = client.get(path).json()
+        assert record["phase"] == "uploading" and record["uploaded"] == 0
+        assert not (manager.path(job_id) / "upload.bin").exists()
+        assert not (manager.path(job_id) / "snapshot.complete").exists()
+
+        transfer(data)
+        assert client.post(path + "/finish").status_code == 202
+        job = wait_ready(client, path)
+        assert job["model_calls"] == 0 and client.get(path + "/verify").json() == {"ready": True}
+        assert client.post(api, json=upload).json()["id"] == job_id
+        assert client.post(api, json={**upload, "plan": {**plan, "directory": "."}}).status_code == 422
+        shell = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent")).text
+        preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell)[1].removeprefix("/agent/app_builder_agent")
+        assert "Harness fixture" in client.get(preview).text
+        assert client.get(preview + "sample.bin").content == content
+
+
 @pytest.mark.parametrize("ambiguous", [False, True])
 def test_locally_planned_static_site_does_not_start_docker(tmp_path, monkeypatch, ambiguous):
     from shared import ollama_gateway
@@ -5737,16 +5804,17 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
 
         builds_path = "/agent/app_builder_agent/api/builds"
 
-        async def begin_upload(kind, title, data):
-            code, text = await browser_request("POST", builds_path, {"kind": kind, "source": title, "size": len(data)})
+        async def begin_upload(kind, title, data, **options):
+            code, text = await browser_request("POST", builds_path,
+                                               {"kind": kind, "source": title, "size": len(data), **options})
             assert code == 202, text
             created = json.loads(text)
             return f"{builds_path}/{created['id']}", created
 
-        async def finish_upload(job_path, created, data):
+        async def finish_upload(job_path, created, data, *, start=0):
             chunk_size = created["upload_chunk_bytes"]
             assert chunk_size == source.REMOTE_UPLOAD_CHUNK_BYTES
-            for offset in range(0, len(data), chunk_size):
+            for offset in range(start, len(data), chunk_size):
                 code, text = await browser_request("PUT", f"{job_path}/upload?offset={offset}", data[offset:offset + chunk_size])
                 assert code == 200 and json.loads(text)["uploaded"] == min(len(data), offset + chunk_size), text
             assert (await browser_request("POST", f"{job_path}/finish"))[0] == 202
@@ -5763,17 +5831,35 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
             pytest.fail("The paired browser's import did not become ready")
 
         async def import_project_snapshot():
+            capabilities = builds_path + "?capabilities=true"
+            code, body = await browser_request("GET", capabilities)
+            assert code == 200 and json.loads(body)["upload_sha256"] is True
+            code, guide = await browser_request("GET", "/agent/app_builder_agent/assets/app-builder/UPLOAD.md")
+            assert code == 200 and "upload_receipt" in (guide.decode() if isinstance(guide, bytes) else guide)
             archive = io.BytesIO()
             contents = hashlib.shake_256(b"paired project snapshot").digest(70 * 1024)
             with zipfile.ZipFile(archive, "w") as package:
-                package.writestr("Mobile Fixture/index.html", "<!doctype html><h1>Paired folder snapshot</h1>")
-                package.writestr("Mobile Fixture/sample.bin", contents)
+                package.writestr("Mobile Fixture/public/index.html", "<!doctype html><h1>Paired folder snapshot</h1>")
+                package.writestr("Mobile Fixture/public/sample.bin", contents)
                 package.writestr("__MACOSX/._Mobile Fixture", b"synthetic archive metadata")
             data = archive.getvalue()
-            job_path, created = await begin_upload("archive", "Mobile Fixture.zip", data)
+            digest = hashlib.sha256(data).hexdigest()
+            job_path, created = await begin_upload("archive", "Mobile Fixture.zip", data, sha256=digest,
+                                                   upload_key="b" * 32,
+                                                   plan={"stack": "python", "mode": "static", "directory": "public"})
             try:
-                job = await finish_upload(job_path, created, data)
-                assert (manager.path(job["id"]) / "source/Mobile Fixture/sample.bin").read_bytes() == contents
+                first = created["upload_chunk_bytes"]
+                assert created["sha256"] == digest and len(created["upload_receipt"]) == 64
+                code, progress = await browser_request("PUT", f"{job_path}/upload?offset=0", data[:first])
+                assert code == 200 and json.loads(progress)["uploaded"] == first
+                code, body = await browser_request("GET", capabilities)
+                resumed = next(item for item in json.loads(body)["builds"] if item["id"] == created["id"])
+                assert code == 200 and resumed["uploaded"] == first and resumed["sha256"] == digest
+                assert resumed["upload_receipt"] == created["upload_receipt"]
+                job = await finish_upload(job_path, created, data, start=first)
+                assert (manager.path(job["id"]) / "source/Mobile Fixture/public/sample.bin").read_bytes() == contents
+                code, result = await browser_request("GET", f"{job_path}/verify")
+                assert code == 200 and json.loads(result) == {"ready": True}
                 code, shell = await browser_request("GET", job["launch_path"])
                 assert code == 200
                 preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell)[1]
@@ -5906,7 +5992,7 @@ def test_imported_app_socket_over_a_real_webrtc_datachannel(tmp_path, monkeypatc
 
     with serve(relay, ssl_keyfile=str(key_file), ssl_certfile=str(certificate_file)) as port:
         job = manager._write({"id": job_id, "created": time.time(), "phase": "ready", "port": port,
-                              "fingerprint": fingerprint, "agent": agent})
+                              "fingerprint": fingerprint, "agent": agent, "plan": {"mode": "web"}})
         grant = manager.grant(job)
         path = f"/agent/app_builder_agent/runtime/{job_id}/{grant}/socket"
         with serve(website.create_app(manager)) as backend_port:

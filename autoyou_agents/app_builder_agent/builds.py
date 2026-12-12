@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -281,8 +282,11 @@ class AppBuilds:
             result["launch_path"] = job["agent"]["launch_path"]
             result["agent_name"] = job["agent"]["agent_name"]
             result["mode"] = job["plan"]["mode"]
-        elif include_upload_receipt and job["phase"] == "uploading" and job.get("upload_key"):
-            result["upload_receipt"] = hashlib.sha256(f"upload:{job['id']}:{job['upload_key']}".encode()).hexdigest()
+        elif include_upload_receipt and job["phase"] == "uploading":
+            if job.get("upload_key"):
+                result["upload_receipt"] = hashlib.sha256(f"upload:{job['id']}:{job['upload_key']}".encode()).hexdigest()
+            if job.get("upload_sha256"):
+                result["sha256"] = job["upload_sha256"]
         return result
 
     def list(self, *, include_upload_receipt: bool = False) -> list[dict]:
@@ -301,7 +305,7 @@ class AppBuilds:
             return self._write(job)
 
     def create(self, kind: str, value: str, length: int = 0, *, plan: dict | None = None,
-               upload_key: str | None = None) -> dict:
+               upload_key: str | None = None, sha256: str | None = None) -> dict:
         requested_plan = BuildPlan.parse(plan).to_dict() if plan is not None else None
         locations = ()
         if kind == "url":
@@ -334,17 +338,28 @@ class AppBuilds:
             job["archive_locations"] = locations
         if requested_plan is not None:
             job["requested_plan"] = requested_plan
+        if sha256 is not None:
+            if not pending or not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+                raise BuildError("An upload SHA-256 digest must contain 64 lowercase hexadecimal characters.")
+            job["upload_sha256"] = sha256
         if upload_key is not None:
             if not pending or not isinstance(upload_key, str) or not re.fullmatch(r"[0-9a-f]{32}", upload_key):
                 raise BuildError("The upload request ID is invalid.")
             job["upload_key"] = upload_key
+            request = [kind, job["title"], length, sha256, requested_plan]
+            job["upload_request_hash"] = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
         with self.lock:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
             records = load_records(self.root)
             if upload_key is not None:
                 existing = next((record for record in records if record.get("upload_key") == upload_key), None)
                 if existing is not None:
-                    if any(existing[key] != job[key] for key in ("kind", "title", "size")):
+                    recorded_hash = existing.get("upload_request_hash")
+                    if recorded_hash is None:
+                        matches = sha256 is None and all(existing[key] == job[key] for key in ("kind", "title", "size"))
+                    else:
+                        matches = recorded_hash == job["upload_request_hash"]
+                    if not matches:
                         raise BuildError("This upload request ID belongs to another project.")
                     return self.public(existing, include_upload_receipt=True)
             if len(records) >= MAX_JOBS:
@@ -384,6 +399,13 @@ class AppBuilds:
             path = self.path(job_id) / "upload.bin"
             if not path.is_file() or path.stat().st_size != job["size"]:
                 raise BuildError("Wait for the entire folder or archive to upload.")
+            if expected := job.get("upload_sha256"):
+                with path.open("rb") as stream:
+                    actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                if actual != expected:
+                    self.update(job_id, uploaded=0, message="Upload checksum did not match. Waiting for files.")
+                    path.unlink(missing_ok=True)
+                    raise BuildError("The upload SHA-256 did not match. Upload the same file again from offset zero.")
             queued = self.update(job_id, phase="queued", message="Files saved. Queued for build.", uploaded=job["size"])
         self.schedule(job_id)
         return self.public(queued)

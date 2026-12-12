@@ -18,7 +18,7 @@ To import private repositories by link, set `AUTOYOU_APP_BUILDER_GITHUB_TOKEN` o
 
 The job directory also contains the generated AutoYou agent package under `agent/`. Its launch tool resolves to the protected app on this computer. The generated Python comes from AutoYou's Agent Builder template. Once verified, an app also appears in the chat agent picker on owner devices with admin browser access. Selecting its command opens the app on the requesting paired device without a model call. Website Apps and the chat picker use the same protected launch path in packaged runtimes.
 
-For a harness with access to the same AutoYou origin, import the [portable skill](website/frontend/assets/app-builder/SKILL.md). A running App Builder serves it at `/agent/app_builder_agent/assets/app-builder/SKILL.md`. The skill can request automatic setup on the server or submit a plan prepared by the harness's own model.
+For a harness with access to the same AutoYou origin, import the [portable skill](website/frontend/assets/app-builder/SKILL.md). A running App Builder serves it at `/agent/app_builder_agent/assets/app-builder/SKILL.md`. The skill can request automatic setup or submit a plan prepared by the harness's own model. Its [archive upload guide](website/frontend/assets/app-builder/UPLOAD.md) covers resumable transfers from the harness's computer with an end-to-end SHA-256 check.
 
 ## Supported projects
 
