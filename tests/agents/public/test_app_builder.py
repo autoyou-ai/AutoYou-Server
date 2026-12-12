@@ -1505,6 +1505,51 @@ def test_documented_fastapi_file_takes_precedence_over_a_poetry_script(tmp_path)
                         "--port", "8000", "--app-dir", "src"]
 
 
+def test_streamlit_plan_uses_the_documented_directory_and_root_dependencies(tmp_path):
+    project = tmp_path / "Dashboards"
+    project.mkdir()
+    (project / "Daily Report.py").write_text("import streamlit as st\n", encoding="ascii")
+    (tmp_path / "requirements.txt").write_text("streamlit\n", encoding="ascii")
+    (tmp_path / ".python-version").write_text("3.12\n", encoding="ascii")
+    (tmp_path / "README.md").write_text(
+        '    cd Dashboards && python -m streamlit run "Daily Report.py" --server.port 8501 -- --label "Daily Sales"\n',
+        encoding="ascii",
+    )
+
+    plan = BuildPlan.parse(detect_plan(tmp_path).to_dict(), tmp_path)
+    assert (plan.mode, plan.framework, plan.workdir, plan.install_workdir) == ("web", "streamlit", "Dashboards", ".")
+    assert plan.uses_python_environment and plan.runtime_version == "3.12"
+    assert plan.install == ["python", "-m", "pip", "install", "-r", "requirements.txt"]
+    assert plan.run[:5] == ["python", "-m", "streamlit", "run", "./Daily Report.py"]
+    assert "--server.port=8000" in plan.run and plan.health_path == "/_stcore/health"
+    assert plan.run[-3:] == ["--", "--label", "Daily Sales"]
+
+
+def test_streamlit_plan_uses_the_conventional_entrypoint_and_declared_lock(tmp_path):
+    (tmp_path / "streamlit_app.py").write_text("from streamlit import title\n", encoding="ascii")
+    (tmp_path / "app.py").write_text('import streamlit as st\nst.title("Other app")\n', encoding="ascii")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "dashboard"\nrequires-python = "==3.12.*"\n',
+                                             encoding="ascii")
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="ascii")
+
+    plan = BuildPlan.parse(detect_plan(tmp_path).to_dict(), tmp_path)
+    assert plan.uses_uv and plan.uses_python_environment and plan.framework == "streamlit"
+    assert plan.run[4] == "./streamlit_app.py"
+
+
+@pytest.mark.parametrize("instructions", [
+    "streamlit run one.py\nstreamlit run two.py\n",
+    "streamlit run ../one.py\n",
+    "streamlit run one.py && echo extra\n",
+    "streamlit run https://github.com/example/project/blob/main/one.py\n",
+])
+def test_streamlit_plan_skips_ambiguous_or_nonlocal_commands(tmp_path, instructions):
+    for name in ("one.py", "two.py"):
+        (tmp_path / name).write_text("import streamlit as st\n", encoding="ascii")
+    (tmp_path / "README.md").write_text(instructions, encoding="ascii")
+    assert detect_plan(tmp_path) is None
+
+
 @pytest.mark.parametrize("commands", [
     "uvicorn a:app\nuvicorn b:app\n",
     "uvicorn a:app --app-dir ../other\n",
@@ -4569,6 +4614,71 @@ async def app(scope, receive, send):
             assert (project / "poetry.lock").read_bytes() == original_lock
         finally:
             assert client.delete(path).json() == {"removed": True}
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+def test_streamlit_widget_works_in_the_protected_preview_after_cold_restart(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+
+    playwright_api = pytest.importorskip("playwright.sync_api")
+    project = tmp_path / "dashboard"
+    project.mkdir()
+    (project / "requirements.txt").write_text("streamlit==1.68.0\n", encoding="ascii")
+    (project / "streamlit_app.py").write_text('''import sys
+import streamlit as st
+
+st.title("App Builder dashboard")
+st.text(f"Environment {sys.prefix}")
+if st.button("Increment"):
+    st.session_state.count = st.session_state.get("count", 0) + 1
+st.text(f"Count {st.session_state.get('count', 0)}")
+''', encoding="ascii")
+
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    mounted = FastAPI()
+    mounted.mount(website.BASE.rstrip("/"), website.create_app(manager))
+    identity = [(name.lower().encode("ascii"), value.encode("ascii")) for name, value in OWN_REMOTE.items()]
+
+    async def paired_bridge(scope, receive, send):
+        # The paired-device relay adds identity on the server side.
+        if scope["type"] in {"http", "websocket"}:
+            scope = {**scope, "headers": [*scope["headers"], *identity]}
+        await mounted(scope, receive, send)
+
+    with playwright_api.sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("requires the optional Playwright Chromium browser")
+        with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client, serve(paired_bridge) as port:
+            created = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+            assert created.status_code == 202
+            job_id = created.json()["id"]
+            path = f"/api/builds/{job_id}"
+            try:
+                job = wait_ready(client, path, seconds=240)
+                saved = manager.read(job_id)
+                assert saved["plan"]["framework"] == "streamlit" and saved["prepared_build"]
+                with playwright.chromium.launch() as browser:
+                    for cold in (False, True):
+                        if cold:
+                            runner = DockerRunner(job_id)
+                            runner.docker("stop", "--time", "2", runner.name)
+                            assert client.post(path + "/restart").status_code == 202
+                            job = wait_ready(client, path, seconds=120)
+                        assert job["model_calls"] == 0 and client.get(path + "/verify").json() == {"ready": True}
+                        page = browser.new_page()
+                        page.goto(f"http://127.0.0.1:{port}{job['launch_path']}")
+                        preview = page.frame_locator("iframe")
+                        playwright_api.expect(preview.get_by_role("heading", name="App Builder dashboard")).to_be_visible(
+                            timeout=20_000,
+                        )
+                        playwright_api.expect(preview.get_by_text("Environment /work/.venv")).to_be_visible()
+                        preview.get_by_role("button", name="Increment").click()
+                        playwright_api.expect(preview.get_by_text("Count 1", exact=True)).to_be_visible()
+                        page.close()
+                    assert manager.read(job_id)["prepared_build"] == saved["prepared_build"]
+            finally:
+                assert client.delete(path).json() == {"removed": True}
 
 
 def native_toolchain_project_files(stack):

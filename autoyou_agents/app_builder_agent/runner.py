@@ -1093,7 +1093,7 @@ class DockerRunner:
                     *_docker_env_options(app_env), image, "sleep", "infinity", env=app_env)
 
     def _framework_environment(self, plan: BuildPlan, workspace: Path, services: dict[str, str]) -> dict[str, str]:
-        if plan.framework in {"", "fastapi-project"}:
+        if plan.framework not in {"django", "django-render", "laravel"}:
             return {}
         laravel = plan.framework == "laravel"
         framework = "Laravel" if laravel else "Django"
@@ -1266,6 +1266,10 @@ class DockerRunner:
                 options.extend(["--env", f"UV_PROJECT_ENVIRONMENT={PYTHON_ENV_DIR}", "--env", "UV_PYTHON=/usr/local/bin/python",
                                 "--env", "UV_PYTHON_DOWNLOADS=0", "--env", f"UV_CACHE_DIR={BUILD_CACHE_DIR}/uv",
                                 "--env", "UV_LINK_MODE=copy"])
+            elif plan.framework == "streamlit" and not plan.uses_poetry:
+                self.docker("exec", "--workdir", "/tmp", self.name, "/usr/local/bin/python", "-I", "-m", "venv",
+                            PYTHON_ENV_DIR, timeout=90)
+                options.extend(["--env", "PIP_NO_CACHE_DIR=1", "--env", f"TMPDIR={BUILD_CACHE_DIR}"])
             elif plan.stack == "go":
                 options.extend(["--env", f"GOPROXY=http://{relay_ip}:{GO_MODULE_PORT}"])
             elif plan.stack == "java":

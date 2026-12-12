@@ -68,7 +68,8 @@ DEFAULT_DATA_DIRS = ("data", "uploads", "instance")
 DATA_DIR_NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
 MAX_DATA_DIRS = 8
 MAX_SETUP_COMMANDS = 4
-FRAMEWORK_STACKS = {"django": "python", "django-render": "python", "laravel": "php", "fastapi-project": "python"}
+FRAMEWORK_STACKS = {"django": "python", "django-render": "python", "laravel": "php", "fastapi-project": "python",
+                    "streamlit": "python"}
 FRAMEWORKS = ("", *FRAMEWORK_STACKS)
 COMMAND_FIELDS = ("install", "build", "run")
 COMMAND_OBJECT = {
@@ -165,13 +166,20 @@ README_NODE_RUN = re.compile(
     r"(?m)(?:^[ \t]*(?:\$[ \t]+)?|`)((?:npm[ \t]+run)|pnpm|yarn)[ \t]+(?:run[ \t]+)?"
     r"([A-Za-z0-9_:-]+)[ \t]*(?=\r?$|`)"
 )
-README_ASGI = re.compile(
+README_PYTHON_RUN_PREFIX = (
     r"(?m)(?:^[ \t]*(?:\$[ \t]+)?|(?<=\x60))"
     r"(?:cd[ \t]+(?P<workdir>[^&\x60\r\n]+?)[ \t]*(?:&&[ \t]*|\r?\n[ \t]*(?:\$[ \t]+)?))?"
     r"(?:(?:uv[ \t]+run(?:[ \t]+--(?:locked|no-dev|no-sync))*|poetry[ \t]+run)[ \t]+)?"
     r"(?:python(?:3(?:\.\d+)?)?[ \t]+-m[ \t]+)?"
-    r"(?P<server>uvicorn|fastapi[ \t]+(?:dev|run))[ \t]+(?P<arguments>[^\x60\r\n]+)"
 )
+README_ASGI = re.compile(README_PYTHON_RUN_PREFIX +
+                         r"(?P<server>uvicorn|fastapi[ \t]+(?:dev|run))[ \t]+(?P<arguments>[^\x60\r\n]+)")
+README_STREAMLIT = re.compile(README_PYTHON_RUN_PREFIX +
+                              r"streamlit[ \t]+run(?:[ \t]+(?P<arguments>[^\x60\r\n]*))?(?=\x60|\r?$)")
+STREAMLIT_OPTIONS = {
+    "--server.address": "0.0.0.0", "--server.port": "8000", "--server.baseUrlPath": "",
+    "--server.headless": "true", "--server.fileWatcherType": "none", "--browser.gatherUsageStats": "false",
+}
 UVICORN_FLAGS = {"--factory", "--reload", "--no-server-header", "--no-access-log"}
 UVICORN_OPTIONS = {"--app-dir", "--host", "--port", "--workers", "--reload-dir", "--log-level", "--lifespan"}
 UVICORN_CHOICES = {"--lifespan": {"auto", "on", "off"},
@@ -357,7 +365,7 @@ class BuildPlan:
             raise BuildError("Persistent data directories must be distinct folder names in the app's working directory.")
         for field in COMMAND_FIELDS:
             setattr(plan, field, _argv(getattr(plan, field) or [], plan.stack, field))
-        if source is not None and plan.uses_python_environment:
+        if source is not None and (plan.uses_uv or plan.uses_poetry):
             install_dir = source / (plan.install_workdir or plan.workdir)
             manager = plan.install[0]
             lock = f"{manager}.lock"
@@ -455,7 +463,7 @@ class BuildPlan:
 
     @property
     def uses_python_environment(self) -> bool:
-        return self.uses_uv or self.uses_poetry
+        return self.uses_uv or self.uses_poetry or self.framework == "streamlit"
 
     @property
     def php_node_assets(self) -> bool:
@@ -684,6 +692,23 @@ def _project_directory(name: str) -> str:
     return "/".join(relative_parts(name.removeprefix("./").removesuffix("/")))
 
 
+def _python_web_install(
+    source: Path, metadata: dict, workdir: str, dependency_defaults: list[str],
+) -> tuple[list[str], str, str]:
+    base = source / workdir
+    local_metadata = metadata if workdir == "." else _python_metadata(base)
+    install = _python_install(base, local_metadata)
+    install_dir = workdir
+    if workdir != "." and base in _uv_workspace_directories(source, metadata):
+        if workspace_install := _uv_package_install(local_metadata):
+            install, install_dir = workspace_install, "."
+    if not install:
+        install = _python_install(source, metadata) or ["python", "-m", "pip", "install", *dependency_defaults]
+        install_dir = "."
+    version = _python_runtime(base, local_metadata) or _python_runtime(source, metadata)
+    return install, install_dir if install_dir != workdir else "", version
+
+
 def _asgi_plan(
     source: Path, metadata: dict, target: str, options: dict[str, str], workdir: str = ".", *, fastapi: bool = False,
 ) -> BuildPlan | None:
@@ -711,15 +736,7 @@ def _asgi_plan(
             dependencies.append(selected[0].lower())
         elif fastapi:
             dependencies.append("fastapi")
-        local_metadata = metadata if workdir == "." else _python_metadata(base)
-        install = _python_install(base, local_metadata)
-        install_dir = workdir
-        if workdir != "." and base in _uv_workspace_directories(source, metadata):
-            if workspace_install := _uv_package_install(local_metadata):
-                install, install_dir = workspace_install, "."
-        if not install:
-            install = _python_install(source, metadata) or ["python", "-m", "pip", "install", *dependencies]
-            install_dir = "."
+        install, install_dir, version = _python_web_install(source, metadata, workdir, dependencies)
         run = ["python", "-m", "uvicorn", f"{module}:{attribute}", "--host", "0.0.0.0", "--port", "8000"]
         if directory != ".":
             run.extend(["--app-dir", directory])
@@ -729,8 +746,7 @@ def _asgi_plan(
                 if options[flag]:
                     run.append(options[flag])
         return BuildPlan("python", "web", workdir=workdir, install=install, run=run,
-                         install_workdir=install_dir if install_dir != workdir else "",
-                         runtime_version=_python_runtime(base, local_metadata) or _python_runtime(source, metadata),
+                         install_workdir=install_dir, runtime_version=version,
                          openapi_path=selected[2] if selected else "")
     return None
 
@@ -787,6 +803,86 @@ def _documented_asgi_plan(source: Path, metadata: dict) -> BuildPlan | None:
             if len(plans) > 1:
                 return None
     return next(iter(plans.values()), None)
+
+
+def _streamlit_command(source: Path, command: re.Match[str]) -> tuple[str, tuple[str, ...]] | None:
+    try:
+        directories = shlex.split(command["workdir"]) if command["workdir"] else ["."]
+        if len(directories) != 1:
+            return None
+        workdir = _project_directory(directories[0])
+        arguments = shlex.split(command["arguments"] or "", comments=True)
+        target = _project_directory(arguments.pop(0)) if arguments and not arguments[0].startswith("-") else "."
+    except (BuildError, ValueError):
+        return None
+    if any(re.fullmatch(r"[;&|<>]+", arg) for arg in arguments):
+        return None
+    base = source / workdir
+    script = base / target
+    if script.is_dir():
+        script /= "streamlit_app.py"
+    if script.suffix != ".py" or not script.is_file() or not script.resolve().is_relative_to(source.resolve()):
+        return None
+
+    # Keep binding and background settings consistent with the private relay.
+    while arguments and arguments[0].startswith("--") and arguments[0] != "--":
+        option, equals, _value = arguments.pop(0).partition("=")
+        if option not in STREAMLIT_OPTIONS:
+            return None
+        if not equals:
+            if not arguments or arguments[0].startswith("--"):
+                return None
+            arguments.pop(0)
+    if arguments[:1] == ["--"]:
+        arguments.pop(0)
+    return workdir, (script.relative_to(base).as_posix(), *arguments)
+
+
+def _imports_streamlit(path: Path) -> bool:
+    if path.is_symlink():
+        return False
+    try:
+        tree = ast.parse(read_text(path, 80_000))
+    except (OSError, SyntaxError, ValueError):
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(alias.name.partition(".")[0] == "streamlit" for alias in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and not node.level and (node.module or "").partition(".")[0] == "streamlit":
+            return True
+    return False
+
+
+def _streamlit_plan(source: Path, metadata: dict) -> BuildPlan | None:
+    readme = _readme(source)
+    commands = set()
+    if readme is not None:
+        for match in README_STREAMLIT.finditer(read_text(readme, 128 * 1024)):
+            if command := _streamlit_command(source, match):
+                commands.add(command)
+                if len(commands) > 1:
+                    return None
+    if commands:
+        workdir, (script, *arguments) = commands.pop()
+    else:
+        conventional = "streamlit_app.py"
+        candidates = [conventional] if _imports_streamlit(source / conventional) else [
+            name for name in ("app.py", "main.py") if _imports_streamlit(source / name)
+        ]
+        if len(candidates) != 1:
+            return None
+        workdir, script, arguments = ".", candidates[0], []
+    install, install_dir, version = _python_web_install(source, metadata, workdir, ["streamlit"])
+    run = ["python", "-m", "streamlit", "run", f"./{script}",
+           *(f"{flag}={value}" for flag, value in STREAMLIT_OPTIONS.items())]
+    if arguments:
+        run.extend(["--", *arguments])
+    try:
+        _argv(run, "python", "run")
+    except BuildError:
+        return None
+    return BuildPlan("python", "web", workdir=workdir, install=install, run=run, framework="streamlit",
+                     install_workdir=install_dir, runtime_version=version, health_path="/_stcore/health")
 
 
 def _django_plan(source: Path, install: list[str], metadata: dict) -> BuildPlan | None:
@@ -1576,6 +1672,8 @@ def _detect_plan(source: Path) -> BuildPlan | None:
             plan = BuildPlan("python", "web", install=install or default_install, run=run,
                              runtime_version=_python_runtime(source, metadata), openapi_path=schema_path)
             return _with_native_tools(plan, deployment)
+    if plan := _streamlit_plan(source, metadata):
+        return _with_native_tools(plan, deployment)
     for detect_native in (_go_plan, _rust_plan, _dotnet_plan, _maven_plan):
         if plan := detect_native(source):
             return plan
