@@ -1026,12 +1026,22 @@ async def test_browser_assets_cache_versioned_cdn_redirects(tmp_path, monkeypatc
      "https://codeload.github.com/example/demo/zip/refs/tags/v1"),
     ("https://github.com/example/demo/commit/abcd123",
      "https://codeload.github.com/example/demo/zip/abcd123"),
+    ("https://github.com/example/demo/archive/refs/heads/main.tar.gz",
+     "https://codeload.github.com/example/demo/zip/refs/heads/main"),
+    ("https://github.com/example/demo/archive/refs/tags/release%2Fui.zip",
+     "https://codeload.github.com/example/demo/zip/refs/tags/release/ui"),
+    ("https://api.github.com/repos/example/demo/tarball/feature%2Fui",
+     "https://codeload.github.com/example/demo/zip/feature/ui"),
+    ("https://api.github.com/repos/example/demo/zipball",
+     "https://codeload.github.com/example/demo/zip/HEAD"),
     ("https://gitlab.com/group/subgroup/demo/-/tree/feature/ui?ref_type=heads",
      "https://gitlab.com/api/v4/projects/group%2Fsubgroup%2Fdemo/repository/archive.zip?sha=feature%2Fui&ref_type=heads"),
     ("https://gitlab.com/group/demo/-/releases/v1",
      "https://gitlab.com/api/v4/projects/group%2Fdemo/repository/archive.zip?sha=v1&ref_type=tags"),
     ("https://gitlab.com/group/demo/-/releases/feature%2Fdownloads%2Fv1",
      "https://gitlab.com/api/v4/projects/group%2Fdemo/repository/archive.zip?sha=feature%2Fdownloads%2Fv1&ref_type=tags"),
+    ("https://gitlab.com/group/subgroup/demo/-/archive/release%2Fui/demo-release-ui.tar.bz2?ref_type=tags",
+     "https://gitlab.com/api/v4/projects/group%2Fsubgroup%2Fdemo/repository/archive.zip?sha=release%2Fui&ref_type=tags"),
     ("https://gitlab.com/api/v4/projects/123/repository/archive.zip?sha=main",
      "https://gitlab.com/api/v4/projects/123/repository/archive.zip?sha=main"),
     ("https://archive.example/demo.tar.gz?signature=one%2Btwo",
@@ -1043,6 +1053,8 @@ def test_project_url_retains_requested_version(url, archive):
 
 @pytest.mark.parametrize(("url", "title"), [
     ("https://codeload.github.com/example/demo/zip/main", source.DEFAULT_PROJECT_TITLE),
+    ("https://github.com/example/demo/archive/refs/heads/main.zip?signature=one%2Btwo", "main"),
+    ("https://gitlab.com/group/demo/-/archive/main/demo-main.zip?signature=one%2Btwo", "demo-main"),
     ("https://gitlab.com/group/demo/-/releases/v1/downloads/bundle.zip", "bundle"),
     ("https://gitlab.com/group/demo/-/releases/permalink/latest/downloads/bundle", source.DEFAULT_PROJECT_TITLE),
 ])
@@ -1050,7 +1062,7 @@ def test_direct_archive_links_are_preserved(url, title):
     assert source.project_url(url) == (url, title)
 
 
-@pytest.mark.parametrize("suffix", ["tree/%2e%2e/main", "tree/branch%0A", "commit/branch"])
+@pytest.mark.parametrize("suffix", ["tree/%2e%2e/main", "tree/branch%0A", "commit/branch", "archive/refs/heads/%2e%2e/main.zip"])
 def test_project_url_rejects_invalid_refs(suffix):
     with pytest.raises(source.BuildError, match="link"):
         source.project_url(f"https://github.com/example/demo/{suffix}")
@@ -3558,7 +3570,7 @@ def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, mo
     monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
     manager = builds.AppBuilds(tmp_path / "builds")
     with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
-        reply = client.post("/api/builds", json={"kind": "url", "source": "https://github.com/example/site"})
+        reply = client.post("/api/builds", json={"kind": "url", "source": "https://github.com/example/site/archive/HEAD.zip"})
         assert reply.status_code == 202
         job_id = reply.json()["id"]
         status_path = f"/api/builds/{job_id}"
@@ -3589,6 +3601,7 @@ def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, mo
 
 @pytest.mark.parametrize(("provider", "result"), [
     ("github", "ready"), ("gitlab", "ready"), ("gitlab", "included"),
+    ("gitlab", "directory-archive"),
     ("github", "wrong-hash"), ("github", "too-large"), ("github", "project-limit"),
 ])
 def test_repository_import_verifies_tracked_git_lfs_objects(tmp_path, monkeypatch, provider, result):
@@ -3604,6 +3617,9 @@ def test_repository_import_verifies_tracked_git_lfs_objects(tmp_path, monkeypatc
         api = "https://gitlab.com/api/v4/projects/example%2Fsite/repository"
         download = api + "/archive.zip"
         object_url = api + f"/files/docs%2Fassets%2Fsample%20data.bin/raw?ref={commit}&lfs=true"
+        if result == "directory-archive":
+            link = "https://gitlab.com/example/site/-/archive/release%2Fui/site-release-ui.tar.gz?path=docs&ref_type=tags"
+            download += "?sha=release%2Fui&ref_type=tags"
     archive = repository_archive("site", commit, {
         ".gitattributes": "[attr]large filter=lfs -text\n/docs/assets/** large\n",
         "docs/.nojekyll": "",
@@ -3650,8 +3666,11 @@ def test_repository_import_verifies_tracked_git_lfs_objects(tmp_path, monkeypatc
         assert submission.status_code == 202
         job_id = submission.json()["id"]
         path = f"/api/builds/{job_id}"
-        if result in {"ready", "included"}:
-            assert wait_ready(client, path)["model_calls"] == 0
+        if result in {"ready", "included", "directory-archive"}:
+            job = wait_ready(client, path)
+            assert job["title"] == "site" and job["model_calls"] == 0
+            if result == "directory-archive":
+                assert manager.read(job_id)["source_directory"] == "site/docs"
             shell = client.get(f"/apps/{job_id}/")
             preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
             assert client.get(preview + "assets/sample%20data.bin").content == payload

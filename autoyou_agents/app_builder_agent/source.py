@@ -95,6 +95,10 @@ def _commit_ref(value: str) -> str:
     return value
 
 
+def _github_archive(owner: str, repo: str, ref: str) -> str:
+    return f"https://codeload.github.com/{owner}/{repo}/zip/{quote(ref, safe='/')}"
+
+
 def _gitlab_archive(project: str, ref: str = "", ref_type: str = "") -> str:
     url = f"https://gitlab.com/api/v4/projects/{quote(project, safe='')}/repository/archive.zip"
     if ref:
@@ -134,18 +138,29 @@ def project_archives(value: str) -> tuple[tuple[ArchiveLocation, ...], str]:
         owner, repo = parts[0], parts[1].removesuffix(".git")
         if all(re.fullmatch(REPO_COMPONENT, part) for part in (owner, repo)):
             route = parts[2:]
-            prefix = f"https://codeload.github.com/{owner}/{repo}/zip/"
             ref = ""
             if not route:
                 ref = "HEAD"
             elif route[0] == "tree" and len(route) > 1:
-                return _tree_archives("/".join(route[1:]), lambda ref: prefix + quote(ref, safe="/")), repo
+                return _tree_archives("/".join(route[1:]), lambda ref: _github_archive(owner, repo, ref)), repo
             elif route[:2] == ["releases", "tag"] and len(route) > 2:
                 ref = "refs/tags/" + _git_ref("/".join(route[2:]))
             elif route[0] == "commit" and len(route) == 2:
                 ref = _commit_ref(route[1])
+            elif route[0] == "archive" and not parsed.query:
+                archive = re.fullmatch(r"(.+)\.(?:zip|tar\.gz)", "/".join(route[1:]))
+                if archive:
+                    ref = _git_ref(archive[1])
             if ref:
-                return (ArchiveLocation(prefix + quote(ref, safe="/")),), repo
+                return (ArchiveLocation(_github_archive(owner, repo, ref)),), repo
+    if parsed.hostname == "api.github.com" and not parsed.query:
+        archive = re.fullmatch(
+            rf"/repos/({REPO_COMPONENT})/({REPO_COMPONENT})/(?:zipball|tarball)(?:/(.+))?", parsed.path,
+        )
+        if archive:
+            owner, repo, encoded_ref = archive.groups()
+            ref = _git_ref(encoded_ref) if encoded_ref else "HEAD"
+            return (ArchiveLocation(_github_archive(owner, repo, ref)),), repo
     if parsed.hostname == "gitlab.com" and len(parts) >= 2 and parts[0] != "api":
         project_path, _, route = parsed.path.strip("/").partition("/-/")
         project_parts = project_path.split("/")
@@ -156,11 +171,23 @@ def project_archives(value: str) -> tuple[tuple[ArchiveLocation, ...], str]:
             action, _, ref = route.partition("/")
             if not route:
                 return (ArchiveLocation(_gitlab_archive(project)),), repo
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            ref_type = query.get("ref_type", [""])[0]
+            if ref_type not in {"heads", "tags"}:
+                ref_type = ""
             if action == "tree" and ref:
-                ref_type = parse_qs(parsed.query).get("ref_type", [""])[0]
-                if ref_type not in {"heads", "tags"}:
-                    ref_type = ""
                 return _tree_archives(ref, lambda branch: _gitlab_archive(project, branch, ref_type)), repo
+            if action == "archive" and query.keys() <= {"path", "ref_type", "append_sha"} and all(
+                len(values) == 1 for values in query.values()
+            ):
+                archive_ref, _, filename = ref.rpartition("/")
+                if archive_ref and filename.endswith((".zip", ".tar", ".tar.gz", ".tar.bz2")):
+                    directory = query.get("path", [""])[0].removesuffix("/")
+                    if directory and not all(map(is_runtime_entry, relative_parts(directory))):
+                        raise BuildError("Use a repository folder outside excluded project files and directories.")
+                    # Keep repository metadata and shared workspace files for directory downloads.
+                    url = _gitlab_archive(project, _git_ref(archive_ref), ref_type)
+                    return (ArchiveLocation(url, directory),), repo
             if action == "releases" and ref and ref != "permalink/latest" and "/downloads/" not in ref:
                 return (ArchiveLocation(_gitlab_archive(project, _git_ref(ref), "tags")),), repo
             if action == "commit" and ref:
