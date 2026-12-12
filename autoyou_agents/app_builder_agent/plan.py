@@ -16,6 +16,7 @@ from typing import Any
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from .dockerfile_plan import RECIPE_ENVIRONMENT, dockerfile_plan
+from .php_runtime import PHP_RUN, PHP_VERSION, PHP_VERSIONS
 from .services import SERVICES_FORMAT, CompanionService, discover_services, parse_services, render_blueprint
 from .source import BuildError, is_runtime_entry, read_yaml_mapping, relative_parts
 from .static_site import verify_static_site
@@ -42,18 +43,19 @@ IMAGE_PATTERNS = {
     "python": "python:{}-slim-bookworm", "node": "node:{}-bookworm-slim",
     "go": "golang:{}-bookworm", "rust": "rust:{}-slim-bookworm",
     "dotnet": "mcr.microsoft.com/dotnet/sdk:{}", "java": "maven:3-eclipse-temurin-{}-noble",
+    "php": "autoyou-app-builder-php:{}-apache-v1",
 }
 NATIVE_IMAGE_PATTERNS = {stack: f"{stack}:{{}}-bookworm" for stack in ("python", "node", "rust")}
 DEFAULT_IMAGE_VERSIONS = {"python": "3.12", "node": "22", "go": "1.27", "rust": RUST_TOOLCHAINS["1.100"],
-                          "dotnet": "10.0", "java": "21"}
+                          "dotnet": "10.0", "java": "21", "php": PHP_VERSIONS[0]}
 IMAGES = {stack: IMAGE_PATTERNS[stack].format(version) for stack, version in DEFAULT_IMAGE_VERSIONS.items()}
 VERSIONS = {"python": {"3.11", "3.12", "3.13"}, "node": {"22", "24", "26"},
             "go": {"1.26", "1.27"}, "rust": set(RUST_TOOLCHAINS), "dotnet": {"10.0", "11.0"},
-            "java": set(JAVA_VERSIONS)}
+            "java": set(JAVA_VERSIONS), "php": set(PHP_VERSIONS)}
 EXECUTABLES = {
     "python": {"python", "python3", "pip", "pip3", "uv"}, "node": {"node", "npm", "npx", "pnpm", "yarn"},
     "go": {"go", NATIVE_APP}, "rust": {"cargo", NATIVE_APP},
-    "dotnet": {"dotnet"}, "java": {"mvn", "java"},
+    "dotnet": {"dotnet"}, "java": {"mvn", "java"}, "php": {"php", "composer", "apache2", "npm"},
 }
 MAX_MODEL_CALLS = 2
 MODES = ("web", "static", "cli")
@@ -63,7 +65,8 @@ DEFAULT_DATA_DIRS = ("data", "uploads", "instance")
 DATA_DIR_NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
 MAX_DATA_DIRS = 8
 MAX_SETUP_COMMANDS = 4
-FRAMEWORKS = ("", "django", "django-render")
+FRAMEWORK_STACKS = {"django": "python", "django-render": "python", "laravel": "php"}
+FRAMEWORKS = ("", *FRAMEWORK_STACKS)
 COMMAND_FIELDS = ("install", "build", "run")
 COMMAND_OBJECT = {
     "type": "object",
@@ -111,7 +114,9 @@ PLAN_FORMAT = {
 REPAIR_FORMAT = {**PLAN_FORMAT, "required": []}
 README_NAMES = {"readme", "readme.md", "readme.markdown", "readme.rst", "readme.txt"}
 DOCUMENT_NAMES = {"package.json", "requirements.txt", "pyproject.toml", "dockerfile", "go.mod", "cargo.toml",
-                  "rust-toolchain.toml", "global.json", "directory.build.props", "pom.xml"}
+                  "rust-toolchain.toml", "global.json", "directory.build.props", "pom.xml", "composer.json"}
+COMPOSER_INSTALL = ("composer", "install", "--no-interaction", "--prefer-dist", "--no-dev", "--no-progress")
+COMPOSER_PHP_VERSION = re.compile(r"(\^|~|>=|<=|==|!=|>|<|=)?v?(\d+(?:\.(?:\d+|\*|x)){0,2})")
 HTTP_PATH = re.compile(r"/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]*")
 RUST_BINARY_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,79}")
 BIND_ADDRESS = re.compile(r"[\"`](?:0\.0\.0\.0|127\.0\.0\.1|localhost|\[::\])?:(\d{4,5})[\"`]")
@@ -184,6 +189,10 @@ def _argv(value: Any, stack: str, field: str) -> list[str]:
                 or (len(options) != 1 and not (len(options) == 3 and options[1] == "--package"
                                                and PYTHON_PACKAGE_NAME.fullmatch(options[2])))):
             raise BuildError("Use uv sync --locked --no-dev to install Python dependencies from uv.lock.")
+    if value and value[0] == "apache2" and (field != "run" or tuple(value) != PHP_RUN):
+        raise BuildError("Use the managed Apache command to serve a PHP project.")
+    if stack == "php" and value and value[0] == "npm" and (field != "build" or value != ["npm", "run", "build"]):
+        raise BuildError("Put npm run build in the PHP plan's build field.")
     return value
 
 
@@ -224,6 +233,7 @@ class BuildPlan:
         if not isinstance(version, str) or (
             version not in VERSIONS[plan.stack] | {""}
             and not (plan.stack == "dotnet" and DOTNET_SDK_VERSION.fullmatch(version))
+            and not (plan.stack == "php" and PHP_VERSION.fullmatch(version))
         ):
             raise BuildError("The project requested an unsupported container runtime version.")
         if type(plan.native_toolchain) is not bool or (plan.native_toolchain and plan.stack not in NATIVE_IMAGE_PATTERNS):
@@ -265,8 +275,10 @@ class BuildPlan:
         for command in (plan.install, plan.build, plan.run, *(plan.setup or [])):
             if command and command[0] in {"pnpm", "yarn"} and command[0] != plan.node_manager:
                 raise BuildError("Pin the package_manager version for pnpm or Yarn commands.")
-        if plan.framework not in FRAMEWORKS or (plan.framework and (plan.stack != "python" or plan.mode != "web")):
-            raise BuildError("The selected framework settings require a supported Python web app.")
+        if plan.framework not in FRAMEWORKS or (
+            plan.framework and (plan.stack != FRAMEWORK_STACKS[plan.framework] or plan.mode != "web")
+        ):
+            raise BuildError("The selected framework settings require a matching web runtime.")
         if plan.mode in ("web", "cli") and not plan.run:
             raise BuildError("Web and CLI apps require a non-empty run argument array.")
         if plan.mode == "static" and plan.run:
@@ -283,6 +295,13 @@ class BuildPlan:
             raise BuildError("Maven projects must use a web or CLI plan.")
         if plan.stack == "java" and plan.run[:3] == ["java", "-jar", MAVEN_APP] and not plan.build:
             raise BuildError("Building the project is required to select an executable Maven archive.")
+        if plan.stack == "php":
+            if plan.mode == "static" or (plan.mode == "web" and tuple(plan.run) != PHP_RUN):
+                raise BuildError("PHP web plans serve their document root with the managed Apache command.")
+            if plan.mode == "cli" and plan.run[0] == "apache2":
+                raise BuildError("Run Apache in a PHP web plan.")
+            if source is not None and plan.mode == "web" and not (source / plan.workdir / plan.directory).is_dir():
+                raise BuildError("The PHP document root does not exist in the project.")
         if plan.stack == "go" and (plan.build[:2] != ["go", "build"]
                                    or ("-o", NATIVE_APP) not in zip(plan.build, plan.build[1:])):
             raise BuildError(f"Go plans must build with go build -o {NATIVE_APP}.")
@@ -316,10 +335,14 @@ class BuildPlan:
         return self.stack == "python" and (self.install or [])[:2] == ["uv", "sync"]
 
     @property
+    def php_node_assets(self) -> bool:
+        return self.stack == "php" and self.build == ["npm", "run", "build"]
+
+    @property
     def image(self) -> str:
         version = self.rust_toolchain if self.stack == "rust" else self.runtime_version or DEFAULT_IMAGE_VERSIONS[self.stack]
         patterns = NATIVE_IMAGE_PATTERNS if self.native_toolchain else IMAGE_PATTERNS
-        return patterns[self.stack].format(version)
+        return patterns[self.stack].format(version) + ("-node22" if self.php_node_assets else "")
 
     @property
     def rust_toolchain(self) -> str:
@@ -1095,7 +1118,7 @@ def detect_plan(source: Path, *, workspace_member: str = "") -> BuildPlan | None
     else:
         plan = _detect_plan(source)
     if plan:
-        if plan.mode == "web" and (workspace_member or not (source / "autoyou.app.json").is_file()):
+        if plan.mode == "web" and plan.stack != "php" and (workspace_member or not (source / "autoyou.app.json").is_file()):
             plan.auto_port = True
         if plan.mode != "static" and plan.services is None:
             plan.services = discover_services(source)
@@ -1150,6 +1173,95 @@ def _with_native_tools(plan: BuildPlan, deployment: BuildPlan | None) -> BuildPl
     return plan
 
 
+def _composer_php_constraints(requirement: str) -> list[SpecifierSet]:
+    choices = []
+    for alternative in re.split(r"\|+", requirement.lower()):
+        clauses = []
+        tokens = re.sub(r"(?<=[<>=!~^])\s+", "", alternative).replace(",", " ").split()
+        for token in tokens:
+            if token in {"*", "x"}:
+                continue
+            match = COMPOSER_PHP_VERSION.fullmatch(token)
+            if match is None:
+                break
+            operator, version = match.groups()
+            version = version.replace("x", "*")
+            if operator == "^":
+                clauses.extend((f">={version}", f"<{int(version.split('.')[0]) + 1}"))
+            elif operator == "~":
+                clauses.append(f"~={version}" if "." in version else f"~={version}.0")
+            else:
+                clauses.append(f"{'==' if operator in {None, '='} else operator}{version}")
+        else:
+            try:
+                choices.append(SpecifierSet(",".join(clauses)))
+            except InvalidSpecifier:
+                continue
+    return choices
+
+
+def _php_runtime(source: Path, manifest: dict, requires: dict) -> str:
+    pin_file = source / ".php-version"
+    pin = read_text(pin_file, 64).strip() if pin_file.is_file() else ""
+    if PHP_VERSION.fullmatch(pin):
+        return pin
+    config = manifest.get("config")
+    platform = config.get("platform") if isinstance(config, dict) else None
+    pinned = PHP_VERSION.fullmatch(str(platform.get("php", ""))) if isinstance(platform, dict) else None
+    preferred = tuple(dict.fromkeys((pinned[1], *PHP_VERSIONS))) if pinned else PHP_VERSIONS
+    requirement = str(requires.get("php") or "*")
+    allowed = _composer_php_constraints(requirement)
+    pins = re.findall(r"(?<![\d.])8\.[2-5](?:\.\d{1,3})?(?![\d.])", requirement)
+    for series in preferred:
+        if any(f"{series}.9999" in version for version in allowed):
+            return series
+        for candidate in (*pins, f"{series}.0"):
+            if candidate.startswith(series + ".") and any(candidate in version for version in allowed):
+                return candidate
+    # Composer can explain uncommon constraints and requirements outside these images.
+    return preferred[0]
+
+
+def _php_plan(source: Path, package: Any) -> BuildPlan | None:
+    manifest = _json_file(source / "composer.json")
+    composer = isinstance(manifest, dict)
+    manifest = manifest if composer else {}
+    requirements = manifest.get("require")
+    requires = requirements if isinstance(requirements, dict) else {}
+    directory = next((folder for folder in ("public", "web", ".") if (source / folder / "index.php").is_file()), "")
+    install = list(COMPOSER_INSTALL) if composer else []
+    if directory:
+        plan = BuildPlan("php", "web", install=install, run=list(PHP_RUN), directory=directory,
+                         runtime_version=_php_runtime(source, manifest, requires))
+        if "laravel/framework" in requires and (source / "artisan").is_file():
+            plan.framework = "laravel"
+            plan.data_dirs = [*DEFAULT_DATA_DIRS, "storage"]
+            plan.setup = [["php", "artisan", "migrate", "--force", "--no-interaction"]]
+            bootstrap = source / "bootstrap/app.php"
+            if bootstrap.is_file():
+                health = re.search(r"""\bhealth:\s*['"]([^'"]+)['"]""", read_text(bootstrap))
+                if health and HTTP_PATH.fullmatch(health[1]):
+                    plan.health_path = health[1]
+            scripts = package.get("scripts") if isinstance(package, dict) else None
+            if (isinstance(scripts, dict) and isinstance(scripts.get("build"), str)
+                    and str(package.get("packageManager") or "npm@").startswith("npm@")
+                    and not any((source / lock).is_file() for lock in ("pnpm-lock.yaml", "yarn.lock"))):
+                plan.build = ["npm", "run", "build"]
+        return plan
+    binaries = manifest.get("bin")
+    if not isinstance(binaries, list) or len(binaries) != 1 or not isinstance(binaries[0], str):
+        return None
+    try:
+        binary = _project_directory(binaries[0])
+    except BuildError:
+        return None
+    entry = source / binary
+    if entry.is_file() and "<?php" in read_text(entry, 512):
+        return BuildPlan("php", "cli", install=install, run=["php", binary],
+                         runtime_version=_php_runtime(source, manifest, requires))
+    return None
+
+
 def _detect_plan(source: Path) -> BuildPlan | None:
     explicit = source / "autoyou.app.json"
     if explicit.is_file():
@@ -1165,8 +1277,13 @@ def _detect_plan(source: Path) -> BuildPlan | None:
         return deployment
 
     package = _json_file(source / "package.json")
+    php = _php_plan(source, package)
+    if php and php.framework:
+        return php
     if isinstance(package, dict):
         if plan := _node_plan(source, package):
+            if php and php.mode == "web" and plan.mode == "static":
+                return php
             return _with_native_tools(plan, deployment)
 
     metadata = _python_metadata(source)
@@ -1193,6 +1310,8 @@ def _detect_plan(source: Path) -> BuildPlan | None:
     for detect_native in (_go_plan, _rust_plan, _dotnet_plan, _maven_plan):
         if plan := detect_native(source):
             return plan
+    if php:
+        return php
     if plan := _gitlab_pages_plan(source):
         return plan
     if deployment:
@@ -1297,6 +1416,13 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
         prompt += (f" For Maven use stack java, mvn package, and java -jar {MAVEN_APP} to launch a single "
                    "executable archive from target. An explicit archive path can select another output. "
                    "Use a Java runtime version of 17, 21, or 25.")
+    if "composer.json" in context or (prior and prior.stack == "php"):
+        prompt += (
+            ' For Composer use stack php and composer install --no-interaction --prefer-dist --no-dev. '
+            ' For PHP web apps set directory to the document root, usually public, and run apache2 -f '
+            ' /etc/apache2/autoyou.conf -DFOREGROUND. For a CLI use php and its documented entry file. '
+            'Use PHP 8.2, 8.3, 8.4, or 8.5 based on the project requirements.'
+        )
     diagnostics = {"error": error[-2400:], "research": research[:1200],
                    "failed_plan": excerpt_text(json.dumps(prior.to_dict(), ensure_ascii=False), 500) if prior else ""}
     try:

@@ -23,6 +23,7 @@ from starlette.websockets import WebSocketDisconnect
 from yarl import URL
 
 from autoyou_agents.app_builder_agent import broker, browser_assets, builds, public_https, runner as runtime, source
+from autoyou_agents.app_builder_agent.php_runtime import PHP_RUN
 from autoyou_agents.app_builder_agent.plan import (
     BUILD_CACHE_DIR, DOTNET_PUBLISH_DIR, MAVEN_APP, NATIVE_APP, BuildPlan, InvalidModelPlan, detect_plan, suggested_plan,
 )
@@ -86,6 +87,175 @@ def wait_ready(client, path, seconds=60):
         assert result.get("phase") != "failed", result.get("message")
         time.sleep(0.1)
     pytest.fail(f"Timed out waiting for build {path}")
+
+
+@pytest.mark.parametrize(("requirement", "version"), [
+    ("^8.2", "8.4"),
+    ("~8.3.0", "8.3"),
+    (">=8.2 <8.4", "8.3"),
+    ("8.2.* || ^8.5", "8.5"),
+    ("8.4.28", "8.4.28"),
+])
+def test_composer_web_plan_uses_php_constraints(tmp_path, requirement, version):
+    (tmp_path / "composer.json").write_text(json.dumps({"require": {"php": requirement}}), encoding="ascii")
+    (tmp_path / "public").mkdir()
+    (tmp_path / "public/index.php").write_text("<?php echo 'Example';", encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert (plan.stack, plan.mode, plan.directory, plan.runtime_version) == ("php", "web", "public", version)
+    assert plan.install[:2] == ["composer", "install"] and "--no-dev" in plan.install
+    assert plan.run == list(PHP_RUN) and not plan.auto_port
+    with pytest.raises(source.BuildError, match="managed Apache"):
+        BuildPlan.parse({**plan.to_dict(), "run": ["apache2", "-f", "/work/apache.conf"]}, tmp_path)
+
+
+def test_php_composer_bin_uses_cli_interface(tmp_path):
+    (tmp_path / "composer.json").write_text('{"bin":["bin/check.php"]}', encoding="ascii")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/check.php").write_text("#!/usr/bin/env php\n<?php echo 'Example';", encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert (plan.stack, plan.mode, plan.run) == ("php", "cli", ["php", "bin/check.php"])
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).mode == "cli"
+
+
+def laravel_project_files():
+    return {
+        "README.md": "# Synthetic site\n\nInstall with Composer and run the Laravel migrations.\n",
+        "composer.json": json.dumps({
+            "name": "fixture/laravel-site",
+            "require": {"php": "^8.4", "laravel/framework": "^13.0"},
+        }),
+        "package.json": '{"scripts":{"build":"node assets.cjs"},"dependencies":{"is-number":"7.0.0"}}',
+        "assets.cjs": """const fs = require('node:fs');
+if (!require('is-number')(7)) throw new Error('npm dependency was not installed');
+fs.mkdirSync('public/build', {recursive: true});
+fs.writeFileSync('public/build/theme.css', 'main { color: seagreen; }');
+""",
+        "artisan": """<?php
+require __DIR__.'/vendor/autoload.php';
+$app = require __DIR__.'/bootstrap/app.php';
+exit($app->handleCommand(new Symfony\\Component\\Console\\Input\\ArgvInput));
+""",
+        "bootstrap/app.php": """<?php
+use Illuminate\\Foundation\\Application;
+return Application::configure(basePath: dirname(__DIR__))
+    ->withRouting(web: __DIR__.'/../routes/web.php', health: '/up')
+    ->withMiddleware()
+    ->withExceptions()
+    ->create();
+""",
+        "config/app.php": """<?php
+return ['key' => env('APP_KEY'), 'cipher' => 'AES-256-CBC', 'env' => env('APP_ENV')];
+""",
+        "config/session.php": "<?php return ['driver' => 'array'];",
+        "database/migrations/2026_01_01_000000_create_fixture_state.php": """<?php
+use Illuminate\\Database\\Migrations\\Migration;
+use Illuminate\\Database\\Schema\\Blueprint;
+use Illuminate\\Support\\Facades\\DB;
+use Illuminate\\Support\\Facades\\Schema;
+return new class extends Migration {
+    public function up(): void {
+        Schema::create('fixture_state', function (Blueprint $table) {
+            $table->id();
+            $table->text('secret')->nullable();
+        });
+        DB::table('fixture_state')->insert(['id' => 1]);
+    }
+};
+""",
+        "public/index.php": """<?php
+require dirname(__DIR__).'/vendor/autoload.php';
+$app = require dirname(__DIR__).'/bootstrap/app.php';
+$app->handleRequest(Illuminate\\Http\\Request::capture());
+""",
+        "public/auth.json": '{"fixture":"access must be denied"}',
+        "routes/web.php": """<?php
+use Illuminate\\Support\\Facades\\Crypt;
+use Illuminate\\Support\\Facades\\DB;
+use Illuminate\\Support\\Facades\\Route;
+Route::get('/', fn () => '<link rel="stylesheet" href="/build/theme.css"><main>Laravel fixture</main>');
+Route::get('/state', function () {
+    $secret = DB::table('fixture_state')->value('secret');
+    return [
+        'value' => $secret === null ? null : Crypt::decryptString($secret),
+        'driver' => DB::connection()->getDriverName(),
+        'environment' => app()->environment(),
+    ];
+});
+Route::get('/remember', function () {
+    DB::table('fixture_state')->where('id', 1)->update(['secret' => Crypt::encryptString('saved')]);
+    return ['saved' => true];
+});
+""",
+    }
+
+
+def test_laravel_plan_keeps_php_server_with_frontend_assets(tmp_path):
+    for name, value in laravel_project_files().items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value, encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert plan.framework == "laravel" and "storage" in plan.data_dirs
+    assert plan.health_path == "/up" and plan.php_node_assets and plan.image.endswith("-node22")
+    assert plan.setup == [["php", "artisan", "migrate", "--force", "--no-interaction"]]
+    signature = "base64:" + base64.b64encode(bytes(32)).decode("ascii")
+    assert signature not in builds._safe_diagnostic(f"PHP error with key {signature}")
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+def test_laravel_upload_serves_php_assets_and_restores_database(tmp_path, monkeypatch):
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    data = folder_upload({f"synthetic-laravel/{name}": value.encode("ascii") for name, value in laravel_project_files().items()})
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        created = client.post("/api/builds", json={"kind": "upload", "source": "Synthetic Laravel", "size": len(data)})
+        assert created.status_code == 202, created.text
+        job_id = created.json()["id"]
+        status = f"/api/builds/{job_id}"
+        runner = DockerRunner(job_id)
+
+        def preview_root(launch):
+            page = client.get(launch)
+            assert page.status_code == 200
+            return re.search(r'<iframe[^>]+src="([^"]+)"', page.text)[1].removeprefix("/agent/app_builder_agent")
+
+        try:
+            uploaded = client.put(status + "/upload?offset=0", content=data, headers={"Content-Type": "application/octet-stream"})
+            assert uploaded.status_code == 200, uploaded.text
+            finished = client.post(status + "/finish")
+            assert finished.status_code == 202, finished.text
+            job = wait_ready(client, status, seconds=560)
+            assert job["model_calls"] == 0
+            launch = job["launch_path"].removeprefix("/agent/app_builder_agent")
+            preview = preview_root(launch)
+            home = client.get(preview)
+            if "<main>Laravel fixture</main>" not in home.text:
+                details = runner.docker("exec", "--workdir", "/work", runner.name, "sh", "-c",
+                                        "tail -c 5000 /tmp/autoyou-serve.log storage/logs/*.log")
+                pytest.fail(builds._safe_diagnostic(details))
+            assert home.status_code == 200 and "<main>Laravel fixture</main>" in home.text
+            assert "<?php" not in home.text and "x-powered-by" not in home.headers
+            assert "seagreen" in client.get(preview + "build/theme.css").text
+            assert client.get(preview + "auth.json").status_code == 403
+            assert client.get(preview + "state").json() == {"value": None, "driver": "sqlite", "environment": "production"}
+            assert client.get(preview + "remember").json() == {"saved": True}
+            assert runner.docker("inspect", "--format", "{{.HostConfig.ReadonlyRootfs}} {{.Config.User}}", runner.name) == "true 1000:1000"
+            assert runner.docker("port", runner.name) == ""
+            prepared = manager.read(job_id)["prepared_build"]
+            assert prepared
+            runner.docker("stop", "--time", "3", runner.name, timeout=25)
+
+            def fail_prepare(*_args, **_kwargs):
+                raise AssertionError("The cached PHP app should restore without reinstalling dependencies")
+
+            monkeypatch.setattr(DockerRunner, "prepare", fail_prepare)
+            opened = client.get(launch, follow_redirects=False)
+            assert opened.status_code == 303
+            wait_ready(client, status, seconds=95)
+            assert manager.read(job_id)["prepared_build"] == prepared
+            assert client.get(preview_root(launch) + "state").json()["value"] == "saved"
+        finally:
+            runner.clean(remove_data=True)
 
 
 @pytest.mark.parametrize("archive_name", ["../escape.html", "C:/escape.html", "safe/../escape.html", "safe/CON"])

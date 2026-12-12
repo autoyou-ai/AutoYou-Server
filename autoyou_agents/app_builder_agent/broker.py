@@ -31,6 +31,9 @@ elif BUILD_STACK == "dotnet":
     PACKAGE_HOSTS = {"api.nuget.org", "globalcdn.nuget.org"}
 elif BUILD_STACK == "java":
     PACKAGE_HOSTS = {"repo.maven.apache.org", "repo1.maven.org"}
+elif BUILD_STACK == "php":
+    PACKAGE_HOSTS = {"repo.packagist.org", "packagist.org", "api.github.com", "codeload.github.com", "github.com",
+                     "registry.npmjs.org"}
 
 
 def public_addresses(records):

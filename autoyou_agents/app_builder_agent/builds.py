@@ -28,6 +28,7 @@ from shared.platform_runtime import get_mutable_data_dir, get_user_data_dir
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .browser_assets import MAX_DOCUMENT_BYTES, prepare_browser_assets
+from .php_runtime import LARAVEL_APP_KEY
 from .plan import (MAX_ARGUMENTS, MAX_MODEL_CALLS, NATIVE_IMAGE_PATTERNS, BuildPlan, InvalidModelPlan, detect_plan,
                    read_text, suggested_plan)
 from .repository import stage_project_url
@@ -127,7 +128,10 @@ def _preview_host(job: dict) -> str | None:
 
 
 def _safe_diagnostic(value: Any) -> str:
-    text = DJANGO_SIGNING_KEY.sub("[redacted]", SERVICE_SECRET.sub("[redacted]", str(value)))[-2200:]
+    text = str(value)
+    for pattern in (SERVICE_SECRET, DJANGO_SIGNING_KEY, LARAVEL_APP_KEY):
+        text = pattern.sub("[redacted]", text)
+    text = text[-2200:]
     # Never echo credentials from package URLs or token-like environment values.
     text = re.sub(r"(?:https?|postgres(?:ql)?|rediss?|(?:mysqlx?|mariadb)(?:\+[a-z0-9_.-]+)?)://[^\s]+",
                   lambda match: _url_without_secrets(match[0]), text, flags=re.IGNORECASE)
@@ -157,7 +161,7 @@ async def research_failure(plan: BuildPlan, error: str) -> str:
     # The query is entirely derived from a fixed vocabulary. README, private
     # repository names, machine paths and logs stay on the computer.
     ecosystem = {"python": "Python pip", "node": f"Node {plan.node_manager}", "go": "Go modules",
-                 "rust": "Rust Cargo", "dotnet": ".NET NuGet", "java": "Java Maven"}[plan.stack]
+                 "rust": "Rust Cargo", "dotnet": ".NET NuGet", "java": "Java Maven", "php": "PHP Composer Laravel"}[plan.stack]
     query = f"{ecosystem} documentation {issue}"
     try:
         from autoyou_agents.internet_agent.internet_tool import internet_search

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import ipaddress
 import json
 import os
@@ -13,12 +15,13 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 import requests
@@ -31,7 +34,9 @@ from autoyou_agents.shared_tools._subprocess_env import scrubbed_subprocess_env
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .broker import BROKER
-from .plan import BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, IMAGES, MAVEN_APP, NATIVE_APP, RUNNER_USER_BIN, UV_ENV_DIR, BuildPlan
+from .php_runtime import LARAVEL_APP_KEY, LARAVEL_INITIALIZE, PHP_RECIPE_LABEL, php_image_recipe
+from .plan import (BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, DEFAULT_IMAGE_VERSIONS, IMAGES, MAVEN_APP, NATIVE_APP,
+                   RUNNER_USER_BIN, UV_ENV_DIR, BuildPlan)
 from .services import MYSQL_SERVICES, SERVICE_VERSIONS, CompanionService, service_password
 from .source import BuildError, project_tar
 
@@ -54,6 +59,7 @@ WSL_ENGINE_GUIDANCE = "Enable Docker Desktop WSL integration for this distro or 
 DOCKER_SOCKET_ENV = "AUTOYOU_APP_BUILDER_DOCKER_SOCKET"
 PREVIEW_NETWORK_ENV = "AUTOYOU_APP_BUILDER_PREVIEW_NETWORK"
 RUNNER_USER = "1000:1000"
+PHP_IMAGE_BUILD_LOCK = threading.Lock()
 NODE_TOOL_PREFIX = "/tmp/.local"
 NPM_REGISTRY = "https://registry.npmjs.org/"
 UV_VERSION = "0.13.14"
@@ -703,6 +709,22 @@ class DockerRunner:
                 except BuildError as exc:
                     raise RuntimeUnavailable(f"Docker could not fetch {image}. Check access to the container registry.") from exc
 
+    def _ensure_php_image(self, plan: BuildPlan) -> None:
+        version = plan.runtime_version or DEFAULT_IMAGE_VERSIONS["php"]
+        recipe = php_image_recipe(version, node_assets=plan.php_node_assets).encode("ascii")
+        digest = hashlib.sha256(recipe).hexdigest()
+        with PHP_IMAGE_BUILD_LOCK:
+            label = self._inspect("image", plan.image, f'{{{{index .Config.Labels "{PHP_RECIPE_LABEL}"}}}}')
+            if label == digest:
+                return
+            try:
+                with tempfile.TemporaryFile() as stream:
+                    stream.write(recipe + f"\nLABEL {PHP_RECIPE_LABEL}={digest}\n".encode("ascii"))
+                    stream.seek(0)
+                    self.docker("build", "--tag", plan.image, "-", timeout=600, stdin=stream)
+            except BuildError as exc:
+                raise RuntimeUnavailable(f"Docker could not prepare the PHP {version} runtime. {exc}") from exc
+
     def _owns_data_volume(self, volume: object, name: str) -> bool:
         return (isinstance(volume, dict) and volume.get("Name") == name
                 and volume.get("Driver") == "local" and volume.get("Scope") == "local" and not volume.get("Options")
@@ -818,7 +840,7 @@ class DockerRunner:
                     "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated",
                     "--label", f"{DOCKER_LABEL}={self.name}", self.network)
         app_env = self._ensure_services(plan, workspace)
-        app_env.update(self._framework_environment(plan, workspace))
+        app_env.update(self._framework_environment(plan, workspace, app_env))
         paths = [RUNNER_USER_BIN, "/usr/local/bin", "/usr/bin", "/bin"]
         runtime_options = []
         if plan.uses_uv:
@@ -845,6 +867,12 @@ class DockerRunner:
             runtime_options = ["--entrypoint", "", "--env", f"MAVEN_OPTS=-Duser.home=/tmp -Dmaven.repo.local={BUILD_CACHE_DIR}/maven",
                                "--env", f"SERVER_PORT={plan.port}", "--env", "SERVER_ADDRESS=0.0.0.0",
                                "--env", "SPRING_DOCKER_COMPOSE_ENABLED=false"]
+        elif plan.stack == "php":
+            paths.append("/usr/sbin")
+            document_root = PurePosixPath("/work", plan.workdir, plan.directory)
+            runtime_options = ["--env", f"AUTOYOU_PHP_DOCUMENT_ROOT={document_root}", "--env", "COMPOSER_HOME=/tmp/composer",
+                               "--env", f"COMPOSER_CACHE_DIR={BUILD_CACHE_DIR}/composer",
+                               "--env", f"npm_config_cache={BUILD_CACHE_DIR}/npm"]
         if plan.node_manager == "pnpm":
             runtime_options = [
                 "--env", f"PNPM_CONFIG_STORE_DIR={BUILD_CACHE_DIR}/pnpm",
@@ -872,19 +900,32 @@ class DockerRunner:
                     *runtime_options, *recipe_environment, *data_options,
                     *_docker_env_options(app_env), image, "sleep", "infinity", env=app_env)
 
-    def _framework_environment(self, plan: BuildPlan, workspace: Path) -> dict[str, str]:
+    def _framework_environment(self, plan: BuildPlan, workspace: Path, services: dict[str, str]) -> dict[str, str]:
         if not plan.framework:
             return {}
-        path = workspace / "django-signing-key.json"
+        laravel = plan.framework == "laravel"
+        framework = "Laravel" if laravel else "Django"
+        path = workspace / f"{framework.lower()}-signing-key.json"
+        pattern = LARAVEL_APP_KEY if laravel else DJANGO_SIGNING_KEY
         try:
             key = load_secure_json(path)
             if key is None and not path.exists():
-                key = "autoyou-django-" + secrets.token_hex(32)
+                key = ("base64:" + base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+                       if laravel else "autoyou-django-" + secrets.token_hex(32))
                 save_secure_json(path, key)
         except (OSError, SecureStorageError) as exc:
-            raise RuntimeUnavailable("App Builder could not open the app's Django signing key.") from exc
-        if not isinstance(key, str) or not DJANGO_SIGNING_KEY.fullmatch(key):
-            raise RuntimeUnavailable("App Builder needs the original Django signing key to reopen the app.")
+            raise RuntimeUnavailable(f"App Builder could not open the app's {framework} signing key.") from exc
+        if not isinstance(key, str) or not pattern.fullmatch(key):
+            raise RuntimeUnavailable(f"App Builder needs the original {framework} signing key to reopen the app.")
+        if laravel:
+            environment = {"APP_KEY": key, "APP_ENV": "production", "APP_DEBUG": "false"}
+            if "DATABASE_URL" in services:
+                driver = "pgsql" if "PGHOST" in services else "mysql"
+                environment.update(DB_CONNECTION=driver, DB_DATABASE=services["DB_NAME"], DB_USERNAME=services["DB_USER"],
+                                   DB_URL=services["DATABASE_URL"])
+            else:
+                environment.update(DB_CONNECTION="sqlite", DB_DATABASE="/data/database.sqlite")
+            return environment
         environment = {"SECRET_KEY": key}
         if plan.framework == "django-render":
             environment.update(RENDER="1", RENDER_EXTERNAL_HOSTNAME=self.relay if self.preview_network else LOOPBACK)
@@ -940,7 +981,11 @@ class DockerRunner:
 
     def prepare(self, source: Path, plan: BuildPlan, workspace: Path, update) -> None:
         update("preparing", "Preparing the isolated Linux runtime.")
-        self._ensure_images(plan.image, IMAGES["python"])
+        if plan.stack == "php":
+            self._ensure_php_image(plan)
+            self._ensure_images(IMAGES["python"])
+        else:
+            self._ensure_images(plan.image, IMAGES["python"])
         if plan.services:
             update("preparing", "Starting the app's private database services.")
         self._create_workload(plan, plan.image, workspace)
@@ -952,6 +997,9 @@ class DockerRunner:
                             "--no-same-owner", timeout=90, stdin=stream)
         finally:
             archive.unlink(missing_ok=True)
+        if plan.framework == "laravel":
+            self._link_data_dirs(plan)
+            self._exec(plan, ["/bin/sh", "-eu", "-c", LARAVEL_INITIALIZE], timeout=45)
         if plan.package_manager or plan.install or plan.build:
             self._relay(plan, building=True)
             relay_ip = self._network_ip(self.relay)
@@ -988,6 +1036,10 @@ class DockerRunner:
                         argv = [*argv, "--profile", "dev"]
                     if plan.stack == "java" and argv[0] == "mvn":
                         argv = ["mvn", "--settings", MAVEN_SETTINGS, *argv[1:]]
+                    if stage == "building" and plan.php_node_assets:
+                        source_dir = source / plan.workdir
+                        locked = any((source_dir / lock).is_file() for lock in ("package-lock.json", "npm-shrinkwrap.json"))
+                        self._exec(plan, ["npm", "ci" if locked else "install", "--no-audit", "--no-fund"], *options, timeout=360)
                     self._exec(plan, argv, *options, workdir=plan.install_workdir if stage == "installing" else "", timeout=360)
             self._remove("container", self.relay)
         if plan.stack == "rust":
@@ -995,7 +1047,7 @@ class DockerRunner:
         if plan.stack == "java" and plan.run[:3] == ["java", "-jar", MAVEN_APP]:
             self._exec(plan, ["/bin/sh", "-eu", "-c", STAGE_MAVEN_APP, "maven-artifact",
                               MAVEN_ARTIFACT_SELECTOR, MAVEN_APP])
-        if plan.uses_uv or plan.stack in {"go", "rust", "dotnet", "java"} or plan.node_manager in {"pnpm", "yarn"}:
+        if plan.uses_uv or plan.stack in {"go", "rust", "dotnet", "java", "php"} or plan.node_manager in {"pnpm", "yarn"}:
             self._exec(plan, ["/bin/sh", "-eu", "-c", CLEAR_BUILD_CACHE, "build-cache", BUILD_CACHE_DIR])
         if plan.setup:
             update("configuring", "Running the project's setup commands.")
