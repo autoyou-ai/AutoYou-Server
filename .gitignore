@@ -163,6 +163,12 @@ autoyou_agents/prompts_agent/data/
 /autoyou_agents/codex_desktop_agent/desktop_assets/*
 !/autoyou_agents/codex_desktop_agent/desktop_assets/manifest.template.json
 !/autoyou_agents/codex_desktop_agent/desktop_assets/setup_prompt.md
+/autoyou_agents/antigravity_agent/desktop_assets/*
+!/autoyou_agents/antigravity_agent/desktop_assets/manifest.template.json
+!/autoyou_agents/antigravity_agent/desktop_assets/setup_prompt.md
+# Generated per-machine references and maintainer-only skills stay out of the public tree.
+/autoyou_agents/*/llm.txt
+/skills/
 
 
 # Owner voice data in dev runs: recordings, consent, cloned-voice references.

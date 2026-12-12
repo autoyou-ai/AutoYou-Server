@@ -160,33 +160,10 @@ PUBLIC_DESKTOP_ASSET_PATHS = {
 
 PUBLIC_SKILL_PATHS = {".agents/skills/autoyou-server-validate/SKILL.md"}
 
-# Committed paths the maintainer reviewed and chose to publish even though a broader rule above
-# (private prefix, desktop capture, llm.txt) would otherwise keep them out.
-REVIEWED_PUBLIC_PATHS = {
-    "autoyou_agents/antigravity_agent/desktop_assets/llm.txt",
-    "autoyou_agents/antigravity_agent/desktop_assets/manifest.json",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/attach_button.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/composer_box.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/effort_high.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/effort_low.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/effort_medium.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/model_picker_button.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/model_select_claude_opus_5_5.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/model_select_claude_sonnet_5_5.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/model_select_gemini_3_8_flash.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/model_select_gemini_4_argon.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/model_select_gpt_oss_120b.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/permissions_default.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/permissions_picker_button.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/permissions_request_review.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/permissions_turbo.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/send_button.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/view_usage_menu_item.png",
-    "autoyou_agents/antigravity_agent/desktop_assets/windows/2.24.0/sprites/voice_button.png",
-    "autoyou_agents/antigravity_agent/llm.txt",
-    "skills/campaign-render-profile/SKILL.md",
-    "skills/campaign-render-profile/scripts/inspect_profile.py",
-}
+# Committed paths reviewed for publication despite a broader private rule above
+# (private prefix, desktop capture, llm.txt). Keep this empty unless the owner
+# approves a specific file; maintainer skills and machine captures never qualify.
+REVIEWED_PUBLIC_PATHS: set[str] = set()
 
 PUBLIC_GENERATED_LEGAL_PREFIXES = (
     "docs/legal/generated/autoyou-server-source-full/",
