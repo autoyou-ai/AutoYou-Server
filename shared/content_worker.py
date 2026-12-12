@@ -10,6 +10,7 @@ from shared.content_library import COLLECTION, ContentLibrary, configure_output_
 from shared.content_library_scan import refresh_existing
 from shared.content_organization import suggest
 from shared.content_storage import index_file, migration_plan
+from shared.page_content import scan_pages
 
 
 def initialize(library):
@@ -91,6 +92,7 @@ class ContentWorker:
         self.wake = threading.Event()
         self.owner = uuid.uuid4().hex
         self.last_scan = 0
+        self.last_page_scan = 0
         self.last_scan_errors = []
         self.heartbeat = 0
         self.thread = None
@@ -158,7 +160,11 @@ class ContentWorker:
                 self.state(library, state="indexing", message="Finding content from your agents")
                 scan_result = refresh_existing(cancelled=self.cancelled)
                 self.last_scan = time.time()
+                self.last_page_scan = self.last_scan
                 self.last_scan_errors = scan_result["errors"]
+            elif scan and not preferences["auto_organize"] and time.time() - self.last_page_scan >= 300:
+                scan_pages(library, cancelled=self.cancelled)
+                self.last_page_scan = time.time()
             self.process_migration(library)
             if preferences["auto_organize"]:
                 with library.connect() as db:

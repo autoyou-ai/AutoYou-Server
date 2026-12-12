@@ -67,6 +67,10 @@
         return result ? "?" + result : "";
     }
 
+    function contentDate(row) {
+        return row.source_added_at == null ? row.updated || 0 : row.source_added_at;
+    }
+
     function compare(sort) {
         if (sort === "title") {
             return function (a, b) { return fold(a.title).localeCompare(fold(b.title)) || (a.id < b.id ? -1 : 1); };
@@ -74,7 +78,7 @@
         if (sort === "size") {
             return function (a, b) { return (b.byte_size || 0) - (a.byte_size || 0) || (a.id < b.id ? -1 : 1); };
         }
-        return function (a, b) { return (b.updated || 0) - (a.updated || 0) || (a.id < b.id ? -1 : 1); };
+        return function (a, b) { return contentDate(b) - contentDate(a) || (a.id < b.id ? -1 : 1); };
     }
 
     // A link or media address from the server or a host page is only ever followed when it stays on
@@ -220,7 +224,7 @@
                     group.count += 1;
                     if (group.items.length < per) { group.items.push(row); }
                 });
-                return Array.from(by.values()).sort(function (a, b) { return (b.items[0].updated || 0) - (a.items[0].updated || 0); });
+                return Array.from(by.values()).sort(function (a, b) { return contentDate(b.items[0]) - contentDate(a.items[0]); });
             },
 
             // A short string that changes whenever a list would render differently.
@@ -234,7 +238,7 @@
     }
 
     return {
-        createStore: createStore, fold: fold, tokens: tokens, formatBytes: formatBytes, relativeTime: relativeTime, safeUrl: safeUrl,
+        createStore: createStore, fold: fold, tokens: tokens, formatBytes: formatBytes, relativeTime: relativeTime, safeUrl: safeUrl, contentDate: contentDate,
         compare: compare, collectionOf: collectionOf, readRoute: readRoute, routeSearch: routeSearch, KINDS: KINDS, KIND_LABEL: KIND_LABEL
     };
 }));

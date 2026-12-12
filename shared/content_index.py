@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from shared.content_library import COLLECTION, ContentLibrary
+from shared.content_library import COLLECTION, CONTENT_DATE, ContentLibrary
 
 
 def _source_clause(allowed_sources):
@@ -71,8 +71,8 @@ def summary(library: ContentLibrary, *, allowed_sources=None) -> dict:
         current = db.execute("SELECT revision FROM clock WHERE id=1").fetchone()[0]
         total = db.execute(f"SELECT COUNT(*) AS n, COALESCE(SUM(byte_size),0) AS bytes FROM content {live_where}", source_args).fetchone()
         sources = [dict(row) for row in db.execute(
-            f"""SELECT source, COUNT(*) AS count, COALESCE(SUM(byte_size),0) AS bytes, MAX(updated) AS latest
-               FROM content {live_where} GROUP BY source ORDER BY MAX(updated) DESC""", source_args)]
+            f"""SELECT source, COUNT(*) AS count, COALESCE(SUM(byte_size),0) AS bytes, MAX({CONTENT_DATE}) AS latest
+               FROM content {live_where} GROUP BY source ORDER BY latest DESC""", source_args)]
         kinds = {row["kind"]: row["n"] for row in db.execute(f"SELECT kind, COUNT(*) AS n FROM content {live_where} GROUP BY kind", source_args)}
         collections = [dict(row) for row in db.execute(
             f"""SELECT {COLLECTION} AS name, COUNT(*) AS count FROM content
@@ -132,10 +132,10 @@ def groups(library: ContentLibrary, *, per=6, q="", kind="", collection="", allo
         current = db.execute("SELECT revision FROM clock WHERE id=1").fetchone()[0]
         counts = {row["source"]: row["n"] for row in db.execute(f"SELECT source, COUNT(*) AS n FROM content{clause} GROUP BY source", args)}
         rows = db.execute(
-            f"""SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY source ORDER BY updated DESC, id) AS rank
-                FROM content{clause}) WHERE rank<=? ORDER BY updated DESC, id""", [*args, per]).fetchall()
+            f"""SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY source ORDER BY {CONTENT_DATE} DESC, id) AS rank
+                FROM content{clause}) WHERE rank<=? ORDER BY {CONTENT_DATE} DESC, id""", [*args, per]).fetchall()
     grouped: dict[str, list] = {}
     for row in rows:
         grouped.setdefault(row["source"], []).append(ContentLibrary.compact(ContentLibrary.public(row)))
-    ordered = sorted(grouped, key=lambda source: -grouped[source][0]["updated"])
-    return {"revision": current, "groups": [{"source": source, "count": counts.get(source, 0), "items": grouped[source]} for source in ordered]}
+    return {"revision": current, "groups": [{"source": source, "count": counts.get(source, 0), "items": items}
+                                            for source, items in grouped.items()]}

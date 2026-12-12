@@ -773,11 +773,11 @@
         return h("div", { class: "ayc-card-wrap", role: "listitem" },
             h("button", { type: "button", class: "ayc-card" + (S.active === row.id ? " is-active" : ""), "data-act": "open-preview", "data-id": row.id, "data-nav": "", "aria-label": row.title + ", " + singular(row.kind) + " from " + agent.name },
                 thumbFor(row, 192), h("span", { class: "ayc-card-title", text: row.title }),
-                h("span", { class: "ayc-card-meta", text: singular(row.kind) + " · " + Store.relativeTime(row.updated) })));
+                h("span", { class: "ayc-card-meta", text: singular(row.kind) + " · " + Store.relativeTime(Store.contentDate(row)) })));
     }
     function listRow(row) {
         var agent = agentOf(row.source), picked = S.selected.has(row.id), collection = Store.collectionOf(row);
-        var meta = [singular(row.kind), agent.name, collection, Store.relativeTime(row.updated)].filter(Boolean).join(" · ");
+        var meta = [singular(row.kind), agent.name, collection, Store.relativeTime(Store.contentDate(row))].filter(Boolean).join(" · ");
         var main = h("button", { type: "button", class: "ayc-rowmain", "data-act": "open-preview", "data-id": row.id, "data-nav": "", "aria-label": row.title + ", " + meta },
             thumbFor(row, 96), h("span", { class: "ayc-rowtext" }, h("span", { class: "ayc-rowtitle", text: row.title }), h("span", { class: "ayc-rowmeta", text: meta })));
         var chips = h("span", { class: "ayc-rowlabels" });
@@ -998,7 +998,7 @@
         var item = data.item;
         if (S.editing && can("edit")) { wrap.appendChild(editor(row, item)); return wrap; }
         var facts = [["Agent", agent.name + (agent.native ? " (from your phone)" : "")], ["Type", singular(row.kind)], ["Collection", Store.collectionOf(row) || "None"],
-            ["Updated", new Date(row.updated * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })]];
+            [row.source_added_at == null ? "Updated" : "Saved", new Date(Store.contentDate(row) * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })]];
         if (row.byte_size) { facts.push(["Size", Store.formatBytes(row.byte_size)]); }
         var dl = h("dl", { class: "ayc-facts" });
         facts.forEach(function (pair) { dl.appendChild(h("div", null, h("dt", { text: pair[0] }), h("dd", { text: pair[1] }))); });

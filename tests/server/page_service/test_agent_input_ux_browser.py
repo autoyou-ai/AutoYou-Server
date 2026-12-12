@@ -98,6 +98,10 @@ def test_page_inline_youtube_edit_and_gallery(browser, tmp_path, monkeypatch):
 
 
 def test_page_link_opens_post_outside_feed_window(browser, tmp_path, monkeypatch):
+    from shared.content_library import ContentLibrary
+    from shared.content_library_api import register_content_routes
+    from shared.page_content import scan_pages
+
     monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(tmp_path))
     service = PageFeedService()
     monkeypatch.setattr(service, "_window_days", lambda: 7)
@@ -111,13 +115,24 @@ def test_page_link_opens_post_outside_feed_window(browser, tmp_path, monkeypatch
         older = (datetime.now() - timedelta(days=30)).isoformat()
         db.execute("UPDATE feed_items SET added_at=? WHERE id=?", (older, item_id))
     recent_id = service.db.insert("article", "https://example.test/recent", title="Recent item")["id"]
+    library = ContentLibrary()
+    scan_pages(library, cancelled=lambda: False)
+    with library.connect() as db:
+        db.execute("UPDATE content SET updated=2000000000 WHERE source='page_agent' AND source_id=?", (str(item_id),))
 
     with browser.new_context() as context:
         page = context.new_page()
         mounted = FastAPI()
         mounted.mount("/agent/page_agent", app)
+        register_content_routes(mounted, lambda request: None)
         serve(page, TestClient(mounted))
-        page.goto(f"http://agent.test/agent/page_agent/#item-{item_id}")
+        page.goto("http://agent.test/api/admin/content/view?content_source=page_agent&content_kind=page&content_view=list")
+        expect(page.locator(".ayc-rowtitle")).to_have_text(["Recent item", "Older saved photo"])
+        page.locator(".ayc-rowmain", has_text="Older saved photo").click()
+        expect(page.locator(".ayc-facts").get_by_text("Saved", exact=True)).to_be_visible()
+        link = page.get_by_role("link", name="Open in Pages", exact=True)
+        expect(link).to_have_attribute("href", f"/agent/page_agent/#item-{item_id}")
+        page.goto("http://agent.test" + link.get_attribute("href"))
         expect(page.locator("#item-sheet")).to_have_class("sheet-shell open")
         expect(page.locator("#item-title")).to_have_text("Older saved photo")
         expect(page.locator("#item-content")).to_contain_text("Caption from the saved post")

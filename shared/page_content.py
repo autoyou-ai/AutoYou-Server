@@ -1,5 +1,6 @@
 """Project saved Pages and their attachments into the shared content index."""
 
+from datetime import datetime
 import logging
 from pathlib import Path
 import sqlite3
@@ -48,7 +49,7 @@ def _publish_attachment(library, index, parent, blob):
     return library.publish(
         "page_agent", source_id, filename, infer_kind(filename), path=str(path),
         parent_id=parent["id"], source_collection="Attachments", source_labels=parent["source_labels"],
-        force_revision=adopted, _db=index,
+        source_added_at=parent["source_added_at"], force_revision=adopted, _db=index,
     )
 
 
@@ -70,9 +71,14 @@ def _sync(library, path, item_id=None):
                 tags = [tag[0] for tag in pages.execute(
                     "SELECT tag FROM item_tags WHERE item_id=? ORDER BY tag", (page["id"],),
                 )] if "item_tags" in tables else []
+                try:
+                    added_at = datetime.fromisoformat(page.get("added_at") or "").timestamp()
+                except (ValueError, TypeError, OSError, OverflowError):
+                    added_at = None
                 parent = library.publish(
                     "page_agent", str(page["id"]), page["title"] or "Saved page", "page",
-                    href="/agent/page_agent/", source_text=page.get("content") or "", source_labels=tags, _db=index,
+                    href="/agent/page_agent/", source_text=page.get("content") or "", source_labels=tags,
+                    source_added_at=added_at, _db=index,
                 )
                 seen.add(parent["id"])
                 for blob in _attachments(pages, tables, page).values():

@@ -97,6 +97,7 @@ def test_page_sync_repairs_deleted_posts_and_preserves_saved_attachments(isolate
     assert saved_page["source_id"] == str(kept["id"])
     attachment, = [row for row in rows if row["kind"] == "image"]
     assert attachment["parent_id"] == saved_page["id"]
+    assert attachment["source_added_at"] == saved_page["source_added_at"]
     assert attachment["id"] == legacy["id"] and attachment["labels"] == ["keep"]
     assert all(row["source_id"] != str(deleted["id"]) for row in rows)
     assert any(row["id"] == standalone["id"] for row in rows)

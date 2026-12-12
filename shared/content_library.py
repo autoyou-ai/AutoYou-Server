@@ -218,7 +218,8 @@ _SCHEMA_LOCK = threading.Lock()
 # Index rows are small on purpose: a remote client walks the whole catalog once,
 # then only fetches changes. Heavy or private fields never travel in the index.
 INDEX_FIELDS = ("id", "source", "source_id", "title", "kind", "href", "labels", "annotation", "collection",
-                "source_collection", "source_labels", "parent_id", "revision", "updated", "organization_state", "byte_size")
+                "source_collection", "source_labels", "parent_id", "revision", "updated", "source_added_at", "organization_state", "byte_size")
+CONTENT_DATE = "COALESCE(source_added_at,updated)"
 
 
 class ContentLibrary:
@@ -255,6 +256,7 @@ class ContentLibrary:
             additions = {
                 "parent_id": "TEXT NOT NULL DEFAULT ''", "source_labels": "TEXT NOT NULL DEFAULT '[]'",
                 "source_collection": "TEXT NOT NULL DEFAULT ''", "source_text": "TEXT NOT NULL DEFAULT ''",
+                "source_added_at": "REAL",
                 "source_version": "INTEGER NOT NULL DEFAULT 1", "processed_version": "INTEGER NOT NULL DEFAULT 0",
                 "user_edited": "INTEGER NOT NULL DEFAULT 0", "suggested_annotation": "TEXT NOT NULL DEFAULT ''",
                 "suggested_collection": "TEXT NOT NULL DEFAULT ''", "organization_state": "TEXT NOT NULL DEFAULT 'pending'",
@@ -275,9 +277,15 @@ class ContentLibrary:
             db.execute("CREATE INDEX IF NOT EXISTS content_parent ON content(parent_id)")
             db.execute("CREATE TABLE IF NOT EXISTS content_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             # Live-row indexes keep the recency, per-agent and per-type views off a table scan.
-            db.execute("CREATE INDEX IF NOT EXISTS content_live_updated ON content(deleted,updated DESC,id)")
-            db.execute("CREATE INDEX IF NOT EXISTS content_live_source ON content(deleted,source,updated DESC)")
-            db.execute("CREATE INDEX IF NOT EXISTS content_live_kind ON content(deleted,kind,updated DESC)")
+            recency_indexes = {
+                "content_live_updated": f"deleted,{CONTENT_DATE} DESC,id",
+                "content_live_source": f"deleted,source,{CONTENT_DATE} DESC,id",
+                "content_live_kind": f"deleted,kind,{CONTENT_DATE} DESC,id",
+            }
+            for name, keys in recency_indexes.items():
+                if "source_added_at" not in columns:
+                    db.execute(f"DROP INDEX IF EXISTS {name}")
+                db.execute(f"CREATE INDEX IF NOT EXISTS {name} ON content({keys})")
             from shared.content_agent_upgrade import PREVIOUS_NAMES
             for source, old in PREVIOUS_NAMES.items():
                 if source == "profile_agent":
@@ -331,7 +339,7 @@ class ContentLibrary:
         db.execute(
             """UPDATE content SET deleted=1,title='',path='',href='',labels='[]',annotation='',
                collection='',suggested_labels='[]',parent_id='',source_labels='[]',
-               source_collection='',source_text='',user_edited=0,suggested_annotation='',
+               source_collection='',source_text='',source_added_at=NULL,user_edited=0,suggested_annotation='',
                suggested_collection='',organization_state='pending',organization_basis='',
                digest='',byte_size=0,file_stamp='',managed_path='',revision=?,updated=?
                WHERE id=?""",
@@ -409,7 +417,7 @@ class ContentLibrary:
         return sorted(hidden)
 
     def publish(self, source: str, source_id: str, title: str, kind: str = "file", *, path: str = "", href: str = "", force_revision=False, _db=None,
-                parent_id=None, source_labels=None, source_collection=None, source_text=None, base_kind: str = "") -> dict:
+                parent_id=None, source_labels=None, source_collection=None, source_text=None, base_kind: str = "", source_added_at: float | None = None) -> dict:
         from autoyou_agents.shared_tools.agent_identity import canonical_package_alias
         canonical_source = canonical_package_alias(source)
         if canonical_source != source and href.startswith("/agent/" + source + "/"):
@@ -442,31 +450,40 @@ class ContentLibrary:
                 }
             row = db.execute("SELECT * FROM content WHERE source=? AND source_id=?", (source, str(source_id))).fetchone()
 
-            def _extras_and_changed(current):
-                changed = False
+            def _projection(current):
+                file_changed = False
                 if current and path and current["file_stamp"]:
                     try:
                         stat = Path(path).stat()
-                        changed = current["file_stamp"] != f"{stat.st_size}:{stat.st_mtime_ns}"
+                        file_changed = current["file_stamp"] != f"{stat.st_size}:{stat.st_mtime_ns}"
                     except OSError:
-                        changed = current["organization_state"] != "missing"
+                        file_changed = current["organization_state"] != "missing"
                 ext = {
                     "parent_id": str(parent_id if parent_id is not None else current["parent_id"] if current else "")[:64],
                     "source_labels": json.dumps(list(dict.fromkeys(str(x).strip()[:64] for x in source_labels if str(x).strip()))[:24]) if source_labels is not None else current["source_labels"] if current else "[]",
                     "source_collection": str(source_collection if source_collection is not None else current["source_collection"] if current else "")[:100],
                     "source_text": str(source_text if source_text is not None else current["source_text"] if current else "")[:32768],
                 }
-                return ext, changed
+                values = {"title": title, "kind": kind, "path": str(path), "href": href, **ext}
+                same_content = bool(current and not force_revision and not file_changed and not current["deleted"]
+                                    and all(current[key] == value for key, value in values.items()))
+                date_changed = source_added_at is not None and (not current or current["source_added_at"] != source_added_at)
+                return ext, file_changed, same_content, date_changed
 
-            extras, file_changed = _extras_and_changed(row)
-            if row and not force_revision and not file_changed and not row["deleted"] and all(row[key] == value for key, value in {"title": title, "kind": kind, "path": str(path), "href": href, **extras}.items()):
+            extras, file_changed, same_content, date_changed = _projection(row)
+            if same_content and not date_changed:
                 return self.public(row)
             if _db is None:
                 db.execute("BEGIN IMMEDIATE")
                 row = db.execute("SELECT * FROM content WHERE source=? AND source_id=?", (source, str(source_id))).fetchone()
-                extras, file_changed = _extras_and_changed(row)
-                if row and not force_revision and not file_changed and not row["deleted"] and all(row[key] == value for key, value in {"title": title, "kind": kind, "path": str(path), "href": href, **extras}.items()):
-                    return self.public(row)
+                extras, file_changed, same_content, date_changed = _projection(row)
+            if same_content:
+                # Backfilling a date changes the listing, but needs no new AI labels.
+                if date_changed:
+                    db.execute("UPDATE content SET source_added_at=?,revision=? WHERE id=?",
+                               (source_added_at, self.tick(db), row["id"]))
+                    row = db.execute("SELECT * FROM content WHERE id=?", (row["id"],)).fetchone()
+                return self.public(row)
             identifier = row["id"] if row else uuid.uuid4().hex
             revision = self.tick(db)
             db.execute("""INSERT INTO content(id,source,source_id,title,kind,path,href,suggested_labels,labels,revision,updated)
@@ -476,8 +493,8 @@ class ContentLibrary:
                 (identifier, source, str(source_id), title, kind, str(path), href,
                  json.dumps(labels_for(title, kind, source)), json.dumps(labels_for(title, kind, source)), revision, time.time()))
             db.execute("""UPDATE content SET parent_id=?,source_labels=?,source_collection=?,source_text=?,
-                       source_version=?,organization_state='pending',retry_at=0 WHERE id=?""",
-                       (*extras.values(), (row["source_version"] + 1) if row else 1, identifier))
+                       source_added_at=COALESCE(?,source_added_at),source_version=?,organization_state='pending',retry_at=0 WHERE id=?""",
+                       (*extras.values(), source_added_at, (row["source_version"] + 1) if row else 1, identifier))
             if row and (row["path"] != str(path) or file_changed):
                 db.execute("UPDATE content SET managed_path='',digest='',byte_size=0,file_stamp='' WHERE id=?", (identifier,))
             return self.public(db.execute("SELECT * FROM content WHERE id=?", (identifier,)).fetchone())
@@ -545,7 +562,7 @@ class ContentLibrary:
             clause = " WHERE " + " AND ".join(where) if where else ""
             revision = db.execute("SELECT revision FROM clock WHERE id=1").fetchone()[0]
             total = db.execute("SELECT COUNT(*) FROM content" + clause, args).fetchone()[0]
-            order = "revision" if after is not None else {"title": "lower(title),id", "size": "byte_size DESC,id"}.get(sort, "updated DESC,id")
+            order = "revision" if after is not None else {"title": "lower(title),id", "size": "byte_size DESC,id"}.get(sort, f"{CONTENT_DATE} DESC,id")
             rows = db.execute("SELECT * FROM content" + clause + " ORDER BY " + order + " LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
         items = [self.public(row) for row in rows]
         return {"items": items, "total": total, "offset": offset, "has_more": offset + len(items) < total,

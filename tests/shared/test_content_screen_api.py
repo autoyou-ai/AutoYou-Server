@@ -53,6 +53,42 @@ def test_worker_reports_model_work_while_it_is_running(sandbox, monkeypatch):
     assert content_index.summary(library)["worker"]["state"] == "idle"
 
 
+def test_pages_reconcile_while_paused_and_sort_by_saved_date(client, monkeypatch):
+    from page_feed_db import PageFeedDB
+    from shared import content_worker
+    from shared.content_library import configure_organization
+
+    feed = PageFeedDB()
+    older = feed.insert("text", "", title="Older saved post", content="Synthetic text")
+    newer = feed.insert("text", "", title="Newer saved post", content="Synthetic text")
+    with feed._connect() as db:
+        db.execute("UPDATE feed_items SET added_at=? WHERE id=?", ("2025-01-01T00:00:00+00:00", older["id"]))
+        db.execute("UPDATE feed_items SET added_at=? WHERE id=?", ("2025-02-01T00:00:00+00:00", newer["id"]))
+
+    library = ContentLibrary()
+    with library.connect() as db:
+        db.execute("UPDATE content SET source_added_at=NULL,updated=2000000000 WHERE source='page_agent' AND source_id=?", (str(older["id"]),))
+        source_version = db.execute("SELECT source_version FROM content WHERE source='page_agent' AND source_id=?", (str(older["id"]),)).fetchone()[0]
+    orphan = library.publish("page_agent", "9999", "Deleted synthetic post", "page", href="/agent/page_agent/")
+    cursor = content_index.revision(library)
+    configure_organization(auto_organize=False, semantic_labels=True)
+    monkeypatch.setattr(content_worker, "suggest", lambda *args, **kwargs: pytest.fail("Pages reconciliation needs no model"))
+
+    worker = content_worker.ContentWorker()
+    worker.run_once()
+
+    listing = client.get(PREFIX + "/index", params={"source": "page_agent"}).json()["items"]
+    assert [item["title"] for item in listing] == [newer["title"], older["title"]]
+    assert listing[1]["source_added_at"] == 1735689600 and listing[1]["updated"] == 2000000000
+    pages, = client.get(PREFIX + "/groups", params={"per": 1}).json()["groups"]
+    assert pages["items"][0]["id"] == listing[0]["id"]
+    changes = client.get(PREFIX + "/changes", params={"after": cursor}).json()["items"]
+    assert any(item["id"] == orphan["id"] and item["deleted"] for item in changes)
+    assert any(item["id"] == listing[1]["id"] and item["source_added_at"] == 1735689600 for item in changes)
+    assert library.list(source="page_agent")["items"][1]["source_version"] == source_version
+    assert content_index.summary(library)["worker"]["state"] == "paused"
+
+
 @pytest.fixture(autouse=True)
 def sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(tmp_path))
