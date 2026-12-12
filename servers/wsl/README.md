@@ -22,6 +22,10 @@ Even without `--install-build-deps`, the script installs RealtimeSTT and may
 change packages during runtime reconciliation. It is not an offline-only
 build command.
 
+When Playwright is installed, the build prepares its pinned Chromium before
+installing the WhatsApp dependencies. Both use the browser packaged in
+`runtime/playwright/`. Set `AUTOYOU_WSL_PLAYWRIGHT_CACHE` to reuse a cached copy.
+
 Review the license and notices when prompted. Add `--accept-terms` only after
 reviewing them for an unattended build. A local unofficial build does not need
 official release authorization.

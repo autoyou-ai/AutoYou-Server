@@ -26,6 +26,8 @@ REALTIMESTT_RUNTIME_REQUIREMENTS_FILE="${PROJECT_ROOT}/requirements/realtimestt-
 COGNEE_REQUIREMENTS_FILE="${PROJECT_ROOT}/requirements/cognee.txt"
 TUNING_REQUIREMENTS_FILE="${PROJECT_ROOT}/requirements/tuning.txt"
 LOCKED_CONSTRAINTS_SCRIPT="${PROJECT_ROOT}/scripts/gen_locked_constraints.py"
+PLAYWRIGHT_BROWSERS_ROOT="${AUTOYOU_WSL_PLAYWRIGHT_CACHE:-${HOME}/.cache/ms-playwright}"
+PLAYWRIGHT_CHROMIUM=""
 
 PYTHON_CMD="${PROJECT_ROOT}/.venv/bin/python"
 DETECTED_CPUS="$(nproc 2>/dev/null || echo 2)"
@@ -340,6 +342,7 @@ fi
 
 install_node_service_deps() {
     local node_cmd npm_cmd
+    local -a npm_env=(TUNNELMOLE_TELEMETRY=0)
     node_cmd="$(command -v node || true)"
     npm_cmd="$(command -v npm || true)"
     if [[ -z "$node_cmd" || -z "$npm_cmd" ]]; then
@@ -350,6 +353,9 @@ install_node_service_deps() {
         echo "Node.js 22.12.0+ is required to package WhatsApp and pairing." >&2
         exit 1
     fi
+    if [[ -n "$PLAYWRIGHT_CHROMIUM" ]]; then
+        npm_env+=(PUPPETEER_SKIP_DOWNLOAD=1)
+    fi
     for svc in whatsapp tunnelmole; do
         local svc_dir="${PROJECT_ROOT}/node/${svc}"
         [[ -f "${svc_dir}/package-lock.json" ]] || {
@@ -359,7 +365,7 @@ install_node_service_deps() {
         local npm_arguments=(ci --omit=dev)
         [[ "$svc" != "tunnelmole" ]] || npm_arguments+=(--ignore-scripts)
         echo "Installing locked npm dependencies for ${svc}..."
-        (cd "$svc_dir" && TUNNELMOLE_TELEMETRY=0 "$npm_cmd" "${npm_arguments[@]}")
+        (cd "$svc_dir" && env "${npm_env[@]}" "$npm_cmd" "${npm_arguments[@]}")
     done
 }
 
@@ -401,45 +407,48 @@ bundle_node_runtime() {
     chmod +x "${node_bundle}/bin/node"
 }
 
-# Use the verified runtime for npm, including in the Bookworm Docker builder.
-bundle_node_runtime
-export PATH="${BUILD_ROOT}/node-runtime/bin:${PATH}"
-install_node_service_deps
-
-# Bundles Playwright's Chromium (internet_agent, and any auto-browser-adjacent
-# tooling that shells out to a local browser) into runtime/playwright/, the
-# same location shared/platform_runtime.py's find_bundled_playwright_root()
-# already looks for on Linux (get_runtime_root(anchor) / "playwright") -- that
-# runtime lookup has been in place for a while, but nothing populated it for
-# WSL builds, unlike the macOS and Windows build scripts, which already bundle
-# runtime/playwright the same way. Graceful no-op if playwright isn't
-# installed in this build's venv (it is an optional requirements/internet.txt
-# extra, not part of every profile).
-bundle_playwright_chromium() {
+# Prepare the browser before npm so Puppeteer can use the same Chromium.
+prepare_playwright_chromium() {
     if ! "$PYTHON_CMD" -c "import playwright" >/dev/null 2>&1; then
         echo "Playwright not installed in this environment; skipping Chromium bundle."
         return 0
     fi
 
-    local browsers_path="${AUTOYOU_WSL_PLAYWRIGHT_CACHE:-${HOME}/.cache/ms-playwright}"
-    if ! ls -d "${browsers_path}"/chromium-* >/dev/null 2>&1; then
-        echo "Downloading Playwright Chromium for bundling..."
-        PLAYWRIGHT_BROWSERS_PATH="$browsers_path" "$PYTHON_CMD" -m playwright install chromium
-    fi
+    local executable
+    executable="$(PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_ROOT" "$PYTHON_CMD" - <<'PY_CHROMIUM'
+from playwright.sync_api import sync_playwright
 
-    if ! ls -d "${browsers_path}"/chromium-* >/dev/null 2>&1; then
-        echo "Playwright Chromium artifacts not found at ${browsers_path} after install attempt; skipping bundle." >&2
+with sync_playwright() as runtime:
+    print(runtime.chromium.executable_path)
+PY_CHROMIUM
+)"
+    if [[ ! -f "$executable" || ! -x "$executable" ]]; then
+        echo "Downloading Playwright Chromium for bundling..."
+        PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_ROOT" "$PYTHON_CMD" -m playwright install chromium
+    fi
+    if [[ ! -f "$executable" || ! -x "$executable" ]]; then
+        echo "Playwright Chromium was unavailable at $executable after installation; skipping bundle." >&2
         return 0
     fi
+    PLAYWRIGHT_CHROMIUM="$executable"
+}
 
+bundle_playwright_chromium() {
+    [[ -n "$PLAYWRIGHT_CHROMIUM" ]] || return 0
     local target_playwright_dir="${FINAL_BACKEND_ROOT}/runtime/playwright"
     mkdir -p "$target_playwright_dir"
     local artifact_path
-    for artifact_path in "${browsers_path}"/chromium-* "${browsers_path}"/chromium_headless_shell-* "${browsers_path}"/ffmpeg-*; do
+    for artifact_path in "$PLAYWRIGHT_BROWSERS_ROOT"/chromium-* "$PLAYWRIGHT_BROWSERS_ROOT"/chromium_headless_shell-* "$PLAYWRIGHT_BROWSERS_ROOT"/ffmpeg-*; do
         [[ -e "$artifact_path" ]] || continue
         cp -a "$artifact_path" "$target_playwright_dir/"
     done
 }
+
+# Use the verified Node runtime for npm, including in the Bookworm Docker builder.
+bundle_node_runtime
+export PATH="${BUILD_ROOT}/node-runtime/bin:${PATH}"
+prepare_playwright_chromium
+install_node_service_deps
 
 PATCHELF_BIN="${AUTOYOU_PATCHELF:-}"
 if [[ -z "$PATCHELF_BIN" && -x "${PROJECT_ROOT}/.venv/native/patchelf/bin/patchelf" ]]; then

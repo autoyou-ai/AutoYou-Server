@@ -23,8 +23,8 @@ REQUIREMENTS = REPO_ROOT / "servers" / "wsl" / "requirements.txt"
     sys.platform == "win32",
     reason="Runs the WSL build script's bash function; on Windows `bash` is WSL's, which cannot see these fakes",
 )
-@pytest.mark.parametrize("install_exit", [0, 17])
-def test_node_packaging_refreshes_existing_trees_and_stops_on_failure(tmp_path, install_exit):
+@pytest.mark.parametrize(("install_exit", "bundled_chromium"), [(0, False), (0, True), (17, True)])
+def test_node_packaging_refreshes_existing_trees_and_stops_on_failure(tmp_path, install_exit, bundled_chromium):
     source = BUILD_SCRIPT.read_text(encoding="utf-8")
     function = source.split("install_node_service_deps() {", 1)[1].split("\n}\n", 1)[0]
     for service in ("whatsapp", "tunnelmole"):
@@ -36,7 +36,10 @@ def test_node_packaging_refreshes_existing_trees_and_stops_on_failure(tmp_path, 
     binaries.mkdir()
     for name, body in {
         "node": "exit 0",
-        "npm": 'printf \'%s\\n\' "$*" >> "$AUTOYOU_TEST_ROOT/npm-calls"\nexit "$TEST_NPM_EXIT"',
+        "npm": (
+            'printf \'%s %s\\n\' "$PUPPETEER_SKIP_DOWNLOAD" "$*" >> "$AUTOYOU_TEST_ROOT/npm-calls"\n'
+            'exit "$TEST_NPM_EXIT"'
+        ),
     }.items():
         executable = binaries / name
         executable.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
@@ -45,6 +48,8 @@ def test_node_packaging_refreshes_existing_trees_and_stops_on_failure(tmp_path, 
         **os.environ, "PATH": str(binaries) + os.pathsep + os.environ.get("PATH", ""),
         "PROJECT_ROOT": str(tmp_path), "AUTOYOU_TEST_ROOT": str(tmp_path),
         "TEST_NPM_EXIT": str(install_exit),
+        "PLAYWRIGHT_CHROMIUM": str(tmp_path / "chrome") if bundled_chromium else "",
+        "PUPPETEER_SKIP_DOWNLOAD": "0",
     }
     result = subprocess.run(
         ["bash", "-c", "set -e\ninstall_node_service_deps() {" + function + "\n}\ninstall_node_service_deps"],
@@ -54,7 +59,8 @@ def test_node_packaging_refreshes_existing_trees_and_stops_on_failure(tmp_path, 
     calls = tmp_path / "npm-calls"
     assert calls.exists(), "Packaging reused an unverified stale dependency tree"
     # WhatsApp first; the pinned Tunnelmole runtime installs without lifecycle scripts.
-    expected = ["ci --omit=dev", "ci --omit=dev --ignore-scripts"]
+    skip_browser = int(bundled_chromium)
+    expected = [f"{skip_browser} ci --omit=dev", f"{skip_browser} ci --omit=dev --ignore-scripts"]
     assert calls.read_text(encoding="utf-8").splitlines() == expected[: 1 if install_exit else 2]
 
 
