@@ -29,7 +29,7 @@ from autoyou_agents.app_builder_agent.container_plan import ContainerPlan, publi
 from autoyou_agents.app_builder_agent.fastapi_project import credentials as fastapi_credentials
 from autoyou_agents.app_builder_agent.php_runtime import PHP_RUN
 from autoyou_agents.app_builder_agent.plan import (
-    BUILD_CACHE_DIR, DOTNET_PUBLISH_DIR, MAVEN_APP, NATIVE_APP, BuildPlan, InvalidModelPlan, NoSourceRepair,
+    BUILD_CACHE_DIR, DOTNET_PUBLISH_DIR, MAVEN_APP, NATIVE_APP, POETRY_INSTALL, BuildPlan, InvalidModelPlan, NoSourceRepair,
     detect_plan, suggested_plan,
 )
 from autoyou_agents.app_builder_agent.project_edits import edited_files
@@ -1448,6 +1448,61 @@ def test_python_plan_preserves_the_documented_directory_and_factory(tmp_path, di
     assert plan.install == ["python", "-m", "pip", "install", "-r", "requirements.txt"]
     assert plan.run == ["python", "-m", "uvicorn", "service:create_app", "--host", "0.0.0.0",
                         "--port", "8000", "--factory", "--lifespan", "off"]
+
+
+@pytest.mark.parametrize(("constraint", "version"), [("^3.13", "3.13"), ("~3.11", "3.11"), (">=3.14 <4", "3.14")])
+def test_python_plan_uses_poetry_for_a_documented_service(tmp_path, constraint, version):
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    (backend / "pyproject.toml").write_text(
+        '[tool.poetry]\npackage-mode = false\n[tool.poetry.dependencies]\n'
+        f'python = "{constraint}"\nuvicorn = "^0.56.0"\n', encoding="ascii",
+    )
+    (backend / "poetry.lock").write_text("[metadata]\n", encoding="ascii")
+    (backend / "service.py").write_text("async def app(scope, receive, send):\n    pass\n", encoding="ascii")
+    (tmp_path / "README.md").write_text("    cd backend\n    poetry run uvicorn service:app\n", encoding="ascii")
+
+    plan = BuildPlan.parse(detect_plan(tmp_path).to_dict(), tmp_path)
+    assert plan.uses_poetry and tuple(plan.install) == POETRY_INSTALL
+    assert (plan.workdir, plan.runtime_version) == ("backend", version)
+    assert plan.run[:4] == ["python", "-m", "uvicorn", "service:app"]
+    with pytest.raises(source.BuildError, match="install from poetry.lock"):
+        BuildPlan.parse({**plan.to_dict(), "run": ["poetry", "run", "uvicorn", "service:app"]}, tmp_path)
+    (backend / "poetry.lock").unlink()
+    with pytest.raises(source.BuildError, match="requires poetry.lock"):
+        BuildPlan.parse(plan.to_dict(), tmp_path)
+
+
+def test_poetry_console_project_uses_its_installed_script(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.poetry]\nname = "locked-tool"\nversion = "0.1.0"\n'
+        '[tool.poetry.scripts]\nlocked-tool = "tool:main"\n',
+        encoding="ascii",
+    )
+    (tmp_path / "poetry.lock").write_text("[metadata]\n", encoding="ascii")
+    plan = BuildPlan.parse(detect_plan(tmp_path).to_dict(), tmp_path)
+    assert plan.uses_poetry and plan.mode == "cli"
+    assert plan.run == ["python", "/work/.venv/bin/locked-tool"]
+
+
+def test_documented_fastapi_file_takes_precedence_over_a_poetry_script(tmp_path):
+    package = tmp_path / "src" / "example"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="ascii")
+    (package / "service.py").write_text(
+        'from fastapi import FastAPI\napp = FastAPI(openapi_url="/schema.json")\n', encoding="ascii",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.poetry]\nname = "example"\n[tool.poetry.scripts]\napi-start = "example.scripts:start"\n',
+        encoding="ascii",
+    )
+    (tmp_path / "poetry.lock").write_text("[metadata]\n", encoding="ascii")
+    (tmp_path / "README.md").write_text("    poetry run fastapi dev src/example/service.py\n", encoding="ascii")
+
+    plan = BuildPlan.parse(detect_plan(tmp_path).to_dict(), tmp_path)
+    assert plan.uses_poetry and plan.mode == "web" and plan.openapi_path == "/schema.json"
+    assert plan.run == ["python", "-m", "uvicorn", "example.service:app", "--host", "0.0.0.0",
+                        "--port", "8000", "--app-dir", "src"]
 
 
 @pytest.mark.parametrize("commands", [
@@ -4447,6 +4502,71 @@ def test_uv_workspace_serves_the_saved_environment_without_ollama(tmp_path, monk
                 expected.append(["uv", "sync", "--no-dev"])
             assert attempts == expected and manager.read(job_id)["prepared_build"] == saved["prepared_build"]
             assert (project / "uv.lock").read_bytes() == files["uv.lock"].encode("ascii")
+        finally:
+            assert client.delete(path).json() == {"removed": True}
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+@pytest.mark.parametrize("stale", [False, True], ids=["locked", "stale"])
+def test_poetry_service_reuses_its_locked_environment_without_ollama(tmp_path, monkeypatch, stale):
+    project = tmp_path / "poetry-app"
+    project.mkdir()
+    lock = Path(__file__).resolve().parents[2] / "fixtures" / "app_builder_poetry.lock"
+    original_lock = lock.read_text(encoding="ascii").encode("ascii")
+    (project / "poetry.lock").write_bytes(original_lock)
+    (project / "README.md").write_text("## Run\n\n`poetry run uvicorn service:app`\n", encoding="ascii")
+    dev_constraint = "^3.12" if stale else "^3.11"
+    (project / "pyproject.toml").write_text(f'''[tool.poetry]
+name = "app-builder-poetry-fixture"
+version = "0.1.0"
+package-mode = false
+
+[tool.poetry.dependencies]
+python = "~3.12"
+uvicorn = "^0.56.0"
+
+[tool.poetry.group.dev.dependencies]
+idna = "{dev_constraint}"
+''', encoding="ascii")
+    (project / "service.py").write_text('''from importlib.metadata import version
+from importlib.util import find_spec
+import sys
+
+async def app(scope, receive, send):
+    if scope["type"] != "http":
+        return
+    isolated = sys.prefix == "/work/.venv" and find_spec("poetry") is None and find_spec("idna") is None
+    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+    await send({"type": "http.response.body", "body": f"Uvicorn {version('uvicorn')}, isolated {isolated}".encode("ascii")})
+''', encoding="ascii")
+
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        created = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        path = f"/api/builds/{job_id}"
+        try:
+            job = wait_ready(client, path, seconds=240)
+            saved = manager.read(job_id)
+            assert tuple(saved["plan"]["install"]) == POETRY_INSTALL and saved["prepared_build"]
+            runner = DockerRunner(job_id)
+            staged_lock = runner.docker("exec", runner.name, "cat", "/work/poetry.lock")
+            assert (staged_lock.strip() == original_lock.decode("ascii").strip()) is (not stale)
+            assert runner.docker("exec", runner.name, "test", "!", "-e", runtime.POETRY_TOOL_ENV) == ""
+            for cold in (False, True):
+                if cold:
+                    runner.docker("stop", "--time", "2", runner.name)
+                    assert client.post(path + "/restart").status_code == 202
+                    job = wait_ready(client, path, seconds=120)
+                assert job["model_calls"] == 0 and client.get(path + "/verify").json() == {"ready": True}
+                shell = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent"))
+                assert shell.status_code == 200 and 'id="api-form"' in shell.text
+                preview = re.search(r'data-preview="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
+                assert client.get(preview).text == "Uvicorn 0.56.0, isolated True"
+            assert manager.read(job_id)["prepared_build"] == saved["prepared_build"]
+            assert (project / "poetry.lock").read_bytes() == original_lock
         finally:
             assert client.delete(path).json() == {"removed": True}
 

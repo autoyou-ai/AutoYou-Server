@@ -39,7 +39,7 @@ from .container_plan import (SECRET_NAMES, data_mounts, image_repository, public
 from .fastapi_project import ADAPT_FRONTEND, INITIAL_EMAIL, credentials
 from .php_runtime import LARAVEL_APP_KEY, LARAVEL_INITIALIZE, PHP_RECIPE_LABEL, php_image_recipe
 from .plan import (BUILD_CACHE_DIR, DEFAULT_DATA_DIRS, DEFAULT_IMAGE_VERSIONS, IMAGES, MAVEN_APP, NATIVE_APP,
-                   RUNNER_USER_BIN, UV_ENV_DIR, BuildPlan, FrontendPlan)
+                   PYTHON_ENV_DIR, RUNNER_USER_BIN, BuildPlan, FrontendPlan)
 from .project_edits import ProjectEdit, edited_files
 from .services import MYSQL_SERVICES, SERVICE_VERSIONS, CompanionService, service_password
 from .source import MAX_SOURCE_BYTES, BuildError, extract_archive, project_tar
@@ -72,6 +72,8 @@ NODE_TOOL_PREFIX = "/tmp/.local"
 NPM_REGISTRY = "https://registry.npmjs.org/"
 UV_VERSION = "0.13.14"
 UV_TOOL_PREFIX = f"{BUILD_CACHE_DIR}/uv-tool"
+POETRY_VERSION = "2.5.3"
+POETRY_TOOL_ENV = f"{BUILD_CACHE_DIR}/poetry-tool"
 MAVEN_SETTINGS = "/tmp/autoyou-maven-settings.xml"
 MAVEN_PROXY_SETTINGS = """<settings><proxies><proxy>
   <id>autoyou</id><active>true</active><protocol>http</protocol><host>{host}</host><port>8888</port>
@@ -1030,9 +1032,9 @@ class DockerRunner:
         app_env.update(self._framework_environment(plan, workspace, app_env))
         paths = [RUNNER_USER_BIN, "/usr/local/bin", "/usr/bin", "/bin"]
         runtime_options = []
-        if plan.uses_uv:
-            paths.insert(0, f"{UV_ENV_DIR}/bin")
-            runtime_options = ["--env", f"VIRTUAL_ENV={UV_ENV_DIR}"]
+        if plan.uses_python_environment:
+            paths.insert(0, f"{PYTHON_ENV_DIR}/bin")
+            runtime_options = ["--env", f"VIRTUAL_ENV={PYTHON_ENV_DIR}"]
         elif plan.stack == "go":
             paths.insert(1, "/usr/local/go/bin")
             runtime_options = ["--env", f"GOPATH={BUILD_CACHE_DIR}/go", "--env", f"GOCACHE={BUILD_CACHE_DIR}/go-build",
@@ -1171,6 +1173,31 @@ class DockerRunner:
         except BuildError as exc:
             raise RuntimeUnavailable(f"Could not prepare {manager} {version}. {exc}") from exc
 
+    def _install_poetry_dependencies(self, plan: BuildPlan, options: list[str], update) -> None:
+        update("installing", "Preparing the project's Python package manager.")
+        for directory in (POETRY_TOOL_ENV, PYTHON_ENV_DIR):
+            self.docker("exec", "--workdir", "/tmp", self.name, "/usr/local/bin/python", "-I", "-m", "venv",
+                        directory, timeout=90)
+        tool_python = f"{POETRY_TOOL_ENV}/bin/python"
+        self.docker("exec", "--workdir", "/tmp", *options, self.name, tool_python, "-I", "-m", "pip",
+                    "--isolated", "install", "--no-cache-dir", "--only-binary=:all:",
+                    "--index-url", "https://pypi.org/simple/", f"poetry=={POETRY_VERSION}", timeout=180)
+        environment = [*options, "--env", "POETRY_VIRTUALENVS_CREATE=false", "--env", "POETRY_KEYRING_ENABLED=false",
+                       "--env", f"POETRY_CACHE_DIR={BUILD_CACHE_DIR}/poetry",
+                       "--env", f"POETRY_CONFIG_DIR={BUILD_CACHE_DIR}/poetry-config"]
+        poetry = [tool_python, "-I", "-m", "poetry"]
+        install = [*poetry, *plan.install[1:]]
+        update("installing", "Installing dependencies from poetry.lock.")
+        try:
+            self._exec(plan, install, *environment, workdir=plan.install_workdir, timeout=360)
+        except DockerCommandError as exc:
+            if "pyproject.toml changed significantly since poetry.lock was last generated" not in str(exc):
+                raise
+            update("repairing", "Refreshing the stale Poetry lockfile in the build container.")
+            self._exec(plan, [*poetry, "lock", "--no-interaction", "--no-ansi"], *environment,
+                       workdir=plan.install_workdir, timeout=360)
+            self._exec(plan, install, *environment, workdir=plan.install_workdir, timeout=360)
+
     def prepare(self, source: Path, plan: BuildPlan, workspace: Path, update) -> None:
         self.container_cache = {}
         if plan.container:
@@ -1227,7 +1254,8 @@ class DockerRunner:
             relay_ip = self._network_ip(self.relay)
             proxy = f"http://{relay_ip}:8888"
             options = ["--env", f"HTTPS_PROXY={proxy}", "--env", f"https_proxy={proxy}",
-                       "--env", f"PIP_USER={int(not plan.uses_uv)}", "--env", "PIP_INDEX_URL=https://pypi.org/simple/",
+                       "--env", f"PIP_USER={int(not plan.uses_python_environment)}",
+                       "--env", "PIP_INDEX_URL=https://pypi.org/simple/",
                        "--env", f"npm_config_registry={NPM_REGISTRY}"]
             if plan.uses_uv:
                 update("installing", "Preparing the project's Python package manager.")
@@ -1235,7 +1263,7 @@ class DockerRunner:
                             "/usr/local/bin/python", "-I", "-m", "pip", "--isolated", "install", "--no-cache-dir",
                             "--only-binary=:all:", "--no-deps", "--index-url", "https://pypi.org/simple/",
                             "--prefix", UV_TOOL_PREFIX, f"uv=={UV_VERSION}", timeout=180)
-                options.extend(["--env", f"UV_PROJECT_ENVIRONMENT={UV_ENV_DIR}", "--env", "UV_PYTHON=/usr/local/bin/python",
+                options.extend(["--env", f"UV_PROJECT_ENVIRONMENT={PYTHON_ENV_DIR}", "--env", "UV_PYTHON=/usr/local/bin/python",
                                 "--env", "UV_PYTHON_DOWNLOADS=0", "--env", f"UV_CACHE_DIR={BUILD_CACHE_DIR}/uv",
                                 "--env", "UV_LINK_MODE=copy"])
             elif plan.stack == "go":
@@ -1254,6 +1282,9 @@ class DockerRunner:
                 self._install_node_manager(plan, options)
             for stage, argv in (("installing", plan.install), ("building", plan.build)):
                 if argv:
+                    if argv[0] == "poetry":
+                        self._install_poetry_dependencies(plan, options, update)
+                        continue
                     update(stage, "Installing dependencies." if stage == "installing" else "Building the project.")
                     if argv[0] == "uv":
                         argv = [f"{UV_TOOL_PREFIX}/bin/uv", *argv[1:]]
@@ -1276,7 +1307,7 @@ class DockerRunner:
         if plan.stack == "java" and plan.run[:3] == ["java", "-jar", MAVEN_APP]:
             self._exec(plan, ["/bin/sh", "-eu", "-c", STAGE_MAVEN_APP, "maven-artifact",
                               MAVEN_ARTIFACT_SELECTOR, MAVEN_APP])
-        if plan.uses_uv or plan.stack in {"go", "rust", "dotnet", "java", "php"} or plan.node_manager in {"pnpm", "yarn", "bun"}:
+        if plan.uses_python_environment or plan.stack in {"go", "rust", "dotnet", "java", "php"} or plan.node_manager in {"pnpm", "yarn", "bun"}:
             self._exec(plan, ["/bin/sh", "-eu", "-c", CLEAR_BUILD_CACHE, "build-cache", BUILD_CACHE_DIR])
         if plan.setup:
             update("configuring", "Running the project's setup commands.")

@@ -27,8 +27,9 @@ from .static_site import verify_static_site
 NATIVE_APP = "/work/.autoyou-app"
 RUNNER_USER_BIN = "/tmp/.local/bin"
 BUILD_CACHE_DIR = "/autoyou-build-cache"
-UV_ENV_DIR = "/work/.venv"
+PYTHON_ENV_DIR = "/work/.venv"
 UV_INSTALL = ("uv", "sync", "--locked", "--no-dev")
+POETRY_INSTALL = ("poetry", "sync", "--only", "main", "--no-interaction", "--no-ansi")
 PYTHON_PACKAGE_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9])?")
 DOTNET_PUBLISH_DIR = "/work/.autoyou-publish"
 DOTNET_FRAMEWORK = re.compile(r"net(10\.0|11\.0)")
@@ -55,7 +56,7 @@ VERSIONS = {"python": {"3.11", "3.12", "3.13", "3.14"}, "node": {"22", "24", "26
             "go": {"1.26", "1.27"}, "rust": set(RUST_TOOLCHAINS), "dotnet": {"10.0", "11.0"},
             "java": set(JAVA_VERSIONS), "php": set(PHP_VERSIONS), "container": set()}
 EXECUTABLES = {
-    "python": {"python", "python3", "pip", "pip3", "uv"}, "node": {"node", "npm", "npx", "pnpm", "yarn", "bun"},
+    "python": {"python", "python3", "pip", "pip3", "poetry", "uv"}, "node": {"node", "npm", "npx", "pnpm", "yarn", "bun"},
     "go": {"go", NATIVE_APP}, "rust": {"cargo", NATIVE_APP},
     "dotnet": {"dotnet"}, "java": {"mvn", "java"}, "php": {"php", "composer", "apache2", "npm"}, "container": set(),
 }
@@ -164,12 +165,12 @@ README_NODE_RUN = re.compile(
     r"(?m)(?:^[ \t]*(?:\$[ \t]+)?|`)((?:npm[ \t]+run)|pnpm|yarn)[ \t]+(?:run[ \t]+)?"
     r"([A-Za-z0-9_:-]+)[ \t]*(?=\r?$|`)"
 )
-README_UVICORN = re.compile(
+README_ASGI = re.compile(
     r"(?m)(?:^[ \t]*(?:\$[ \t]+)?|(?<=\x60))"
     r"(?:cd[ \t]+(?P<workdir>[^&\x60\r\n]+?)[ \t]*(?:&&[ \t]*|\r?\n[ \t]*(?:\$[ \t]+)?))?"
     r"(?:(?:uv[ \t]+run(?:[ \t]+--(?:locked|no-dev|no-sync))*|poetry[ \t]+run)[ \t]+)?"
     r"(?:python(?:3(?:\.\d+)?)?[ \t]+-m[ \t]+)?"
-    r"uvicorn[ \t]+(?P<arguments>[^\x60\r\n]+)"
+    r"(?P<server>uvicorn|fastapi[ \t]+(?:dev|run))[ \t]+(?P<arguments>[^\x60\r\n]+)"
 )
 UVICORN_FLAGS = {"--factory", "--reload", "--no-server-header", "--no-access-log"}
 UVICORN_OPTIONS = {"--app-dir", "--host", "--port", "--workers", "--reload-dir", "--log-level", "--lifespan"}
@@ -221,6 +222,8 @@ def _argv(value: Any, stack: str, field: str) -> list[str]:
                 or (len(options) != 1 and not (len(options) == 3 and options[1] == "--package"
                                                and PYTHON_PACKAGE_NAME.fullmatch(options[2])))):
             raise BuildError("Use uv sync --locked --no-dev to install Python dependencies from uv.lock.")
+    if value and value[0] == "poetry" and (field != "install" or tuple(value) != POETRY_INSTALL):
+        raise BuildError("Use poetry sync --only main --no-interaction --no-ansi to install from poetry.lock.")
     if value and value[0] == "apache2" and (field != "run" or tuple(value) != PHP_RUN):
         raise BuildError("Use the managed Apache command to serve a PHP project.")
     if stack == "php" and value and value[0] == "npm" and (field != "build" or value != ["npm", "run", "build"]):
@@ -354,10 +357,12 @@ class BuildPlan:
             raise BuildError("Persistent data directories must be distinct folder names in the app's working directory.")
         for field in COMMAND_FIELDS:
             setattr(plan, field, _argv(getattr(plan, field) or [], plan.stack, field))
-        if source is not None and plan.uses_uv:
+        if source is not None and plan.uses_python_environment:
             install_dir = source / (plan.install_workdir or plan.workdir)
-            if any(not (install_dir / name).is_file() for name in ("uv.lock", "pyproject.toml")):
-                raise BuildError("Installing with uv requires uv.lock and pyproject.toml in the installation directory.")
+            manager = plan.install[0]
+            lock = f"{manager}.lock"
+            if any(not (install_dir / name).is_file() for name in (lock, "pyproject.toml")):
+                raise BuildError(f"Installing with {manager} requires {lock} and pyproject.toml in the installation directory.")
         if plan.setup is not None:
             if not isinstance(plan.setup, list) or len(plan.setup) > MAX_SETUP_COMMANDS or any(not command for command in plan.setup):
                 raise BuildError("Use up to four nonempty argument arrays for project setup.")
@@ -445,6 +450,14 @@ class BuildPlan:
         return self.stack == "python" and (self.install or [])[:2] == ["uv", "sync"]
 
     @property
+    def uses_poetry(self) -> bool:
+        return self.stack == "python" and tuple(self.install or ()) == POETRY_INSTALL
+
+    @property
+    def uses_python_environment(self) -> bool:
+        return self.uses_uv or self.uses_poetry
+
+    @property
     def php_node_assets(self) -> bool:
         return self.stack == "php" and self.build == ["npm", "run", "build"]
 
@@ -507,14 +520,46 @@ def _python_metadata(source: Path) -> dict:
 def _python_install(source: Path, metadata: dict) -> list[str]:
     if metadata and (source / "uv.lock").is_file():
         return list(UV_INSTALL)
+    if metadata and (source / "poetry.lock").is_file():
+        return list(POETRY_INSTALL)
     pip = ["python", "-m", "pip", "install"]
     if (source / "requirements.txt").is_file():
         return [*pip, "-r", "requirements.txt"]
-    tool = metadata.get("tool", {})
-    poetry = isinstance(tool, dict) and isinstance(tool.get("poetry"), dict)
-    if metadata.keys() & {"project", "build-system"} or poetry or (source / "setup.py").is_file():
+    if metadata.keys() & {"project", "build-system"} or _poetry_settings(metadata) is not None or (source / "setup.py").is_file():
         return [*pip, "."]
     return []
+
+
+def _poetry_settings(metadata: dict) -> dict | None:
+    tool = metadata.get("tool")
+    settings = tool.get("poetry") if isinstance(tool, dict) else None
+    return settings if isinstance(settings, dict) else None
+
+
+def _poetry_python_constraints(requirement: str) -> list[SpecifierSet]:
+    choices = []
+    for alternative in requirement.split("||"):
+        clauses = []
+        tokens = re.sub(r"(?<=[<>=!~^])\s+", "", alternative).replace(",", " ").split()
+        if not tokens:
+            continue
+        for token in tokens:
+            if token == "*":
+                continue
+            match = re.fullmatch(r"([~^])(3)(?:\.(\d+)(?:\.\d+)?)?", token)
+            if match:
+                operator, major, minor = match.groups()
+                upper = "4" if operator == "^" or minor is None else f"{major}.{int(minor) + 1}"
+                clauses.extend((f">={token[1:]}", f"<{upper}"))
+            elif token[0].isdigit():
+                clauses.append(f"=={token}")
+            else:
+                clauses.append(token)
+        try:
+            choices.append(SpecifierSet(",".join(clauses)))
+        except InvalidSpecifier:
+            continue
+    return choices
 
 
 def _python_runtime(source: Path, metadata: dict) -> str:
@@ -522,14 +567,19 @@ def _python_runtime(source: Path, metadata: dict) -> str:
         return version
     project = metadata.get("project")
     requires = project.get("requires-python") if isinstance(project, dict) else None
-    if not isinstance(requires, str) or not requires:
-        return ""
-    try:
-        versions = SpecifierSet(requires)
-    except InvalidSpecifier:
-        return ""
+    options = []
+    if isinstance(requires, str) and requires:
+        try:
+            options = [SpecifierSet(requires)]
+        except InvalidSpecifier:
+            return ""
+    else:
+        dependencies = (_poetry_settings(metadata) or {}).get("dependencies")
+        legacy = dependencies.get("python") if isinstance(dependencies, dict) else None
+        if isinstance(legacy, str) and legacy:
+            options = _poetry_python_constraints(legacy)
     return next((version for version in ("3.12", "3.13", "3.14", "3.11")
-                 if not (versions & SpecifierSet(f"=={version}.*")).is_unsatisfiable()), "")
+                 if any(not (versions & SpecifierSet(f"=={version}.*")).is_unsatisfiable() for versions in options)), "")
 
 
 def _python_entry_point(target: str) -> tuple[str, str] | None:
@@ -582,6 +632,8 @@ def _python_framework(path: Path, name: str = "") -> tuple[str, str, str] | None
 def _python_console_plan(source: Path, metadata: dict) -> BuildPlan | None:
     project = metadata.get("project")
     scripts = project.get("scripts") if isinstance(project, dict) else None
+    if scripts is None and (source / "poetry.lock").is_file():
+        scripts = (_poetry_settings(metadata) or {}).get("scripts")
     if not isinstance(scripts, dict) or len(scripts) != 1:
         return None
     name, target = next(iter(scripts.items()))
@@ -594,8 +646,9 @@ def _python_console_plan(source: Path, metadata: dict) -> BuildPlan | None:
     readme = _readme(source)
     if readme is not None and README_WEB_SERVER.search(_readme_setup(readme)):
         return None
-    if (source / "uv.lock").is_file():
-        install, scripts = list(UV_INSTALL), f"{UV_ENV_DIR}/bin"
+    install = _python_install(source, metadata)
+    if tuple(install) in {UV_INSTALL, POETRY_INSTALL}:
+        scripts = f"{PYTHON_ENV_DIR}/bin"
     else:
         install, scripts = ["python", "-m", "pip", "install", "."], RUNNER_USER_BIN
     return BuildPlan("python", "cli", install=install, run=["python", f"{scripts}/{name}"],
@@ -682,6 +735,28 @@ def _asgi_plan(
     return None
 
 
+def _fastapi_file_arguments(source: Path, workdir: str, arguments: str) -> tuple[str, dict[str, str]] | None:
+    try:
+        files = shlex.split(arguments, comments=True)
+        if len(files) != 1:
+            return None
+        base = source / _project_directory(workdir)
+        entry = base / _project_directory(files[0])
+    except (BuildError, ValueError):
+        return None
+    if entry.suffix != ".py" or not entry.is_file() or not entry.resolve().is_relative_to(source.resolve()):
+        return None
+    app = _python_framework(entry, "app") or _python_framework(entry)
+    if not app or app[0] != "FastAPI":
+        return None
+    modules = [entry.stem]
+    directory = entry.parent
+    while directory != base and (directory / "__init__.py").is_file():
+        modules.insert(0, directory.name)
+        directory = directory.parent
+    return f"{'.'.join(modules)}:{app[1]}", {"--app-dir": directory.relative_to(base).as_posix()}
+
+
 def _documented_asgi_plan(source: Path, metadata: dict) -> BuildPlan | None:
     tool = metadata.get("tool")
     fastapi = tool.get("fastapi") if isinstance(tool, dict) else None
@@ -693,15 +768,18 @@ def _documented_asgi_plan(source: Path, metadata: dict) -> BuildPlan | None:
     if readme is None:
         return None
     plans = {}
-    for match in README_UVICORN.finditer(read_text(readme, 128 * 1024)):
-        parsed = _uvicorn_arguments(match["arguments"])
-        if parsed is None:
-            continue
+    for match in README_ASGI.finditer(read_text(readme, 128 * 1024)):
         try:
             directories = shlex.split(match["workdir"]) if match["workdir"] else ["."]
         except ValueError:
             continue
         if len(directories) != 1:
+            continue
+        if match["server"] == "uvicorn":
+            parsed = _uvicorn_arguments(match["arguments"])
+        else:
+            parsed = _fastapi_file_arguments(source, directories[0], match["arguments"])
+        if parsed is None:
             continue
         target, options = parsed
         if plan := _asgi_plan(source, metadata, target, options, directories[0]):
@@ -1217,7 +1295,7 @@ def _uv_workspace_plan(source: Path, metadata: dict, member: Path | None = None)
             version = _version(source / ".python-version", "python") or plan.runtime_version or _python_runtime(source, metadata)
             run = plan.run
             if plan.mode == "cli" and not plan.uses_uv:
-                run = ["python", f"{UV_ENV_DIR}/bin/{Path(plan.run[1]).name}"]
+                run = ["python", f"{PYTHON_ENV_DIR}/bin/{Path(plan.run[1]).name}"]
             candidates.append(replace(plan, workdir=workdir, install_workdir=".", install=install, run=run,
                                       runtime_version=version))
             if len(candidates) > 1:
@@ -1617,6 +1695,8 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
                    "Set spa for a frontend that routes unknown paths to index.html. health_path refers to the API.")
     if (source / "uv.lock").is_file() or (prior is not None and prior.uses_uv):
         prompt += " For uv.lock, use uv sync --locked --no-dev for install and run Python directly from the prepared environment."
+    if (source / "poetry.lock").is_file() or (prior is not None and prior.uses_poetry):
+        prompt += " For poetry.lock, use poetry sync --only main --no-interaction --no-ansi for install and run Python directly."
     if "pom.xml" in context or (prior and prior.stack == "java"):
         prompt += (f" For Maven use stack java, mvn package, and java -jar {MAVEN_APP} to launch a single "
                    "executable archive from target. An explicit archive path can select another output. "

@@ -24,6 +24,8 @@ For JavaScript commands using pnpm, Yarn, or Bun, set `package_manager` to the r
 
 For Python projects with `uv.lock`, use `["uv", "sync", "--locked", "--no-dev"]` for `install` and run `python` directly from the prepared environment. For an app in a uv workspace, add `"--package"` and the member's project name to `install`, set `install_workdir` to `"."`, and set `workdir` to the member directory.
 
+For Python projects with `poetry.lock`, use `["poetry", "sync", "--only", "main", "--no-interaction", "--no-ansi"]` for `install` and run `python` directly from the prepared environment.
+
 Set `native_toolchain` to `true` for a Python, Node, or Rust plan that needs Linux compilers or the development libraries bundled in the full Bookworm image. App Builder can also retry automatically when an install or build reports a missing native tool.
 
 Set `auto_port` to `true` in a web plan when the app chooses its own listener. App Builder prefers the configured `port` and can verify one other port inside the app container.
