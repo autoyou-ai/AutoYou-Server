@@ -2116,9 +2116,11 @@ def test_go_registry_redirect_requires_the_official_archive_bucket():
 
 
 @pytest.mark.asyncio
-async def test_registry_relay_reports_connection_failure_without_using_private_dns_answers(monkeypatch):
+async def test_registry_relay_reports_connection_failure_without_using_private_dns_answers(tmp_path, monkeypatch):
     scope = {"__name__": "app_builder_broker_test"}
     exec(broker.BROKER, scope)
+    receipt = tmp_path / "registry-failures"
+    scope["REGISTRY_FAILURES_PATH"] = str(receipt)
     attempts = []
 
     async def resolve(host, port, **_kwargs):
@@ -2144,6 +2146,40 @@ async def test_registry_relay_reports_connection_failure_without_using_private_d
         if status == 503:
             assert broker.REGISTRY_UNAVAILABLE.encode("ascii") in responses[0]
     assert attempts == [("pypi.org", 443), ("files.pythonhosted.org", 443)]
+    assert receipt.read_text(encoding="ascii").splitlines() == ["files.pythonhosted.org", "pypi.org"]
+    scope["record_registry_connection"]("pypi.org", True)
+    assert receipt.read_text(encoding="ascii") == "files.pythonhosted.org"
+
+
+@pytest.mark.parametrize("failures", ["pypi.org", ""], ids=["registry-unreachable", "dependency-not-found"])
+def test_package_registry_proxy_checks_its_own_status_after_command_failure(monkeypatch, failures):
+    runner = object.__new__(runtime.DockerRunner)
+    runner.relay = "relay-fixture"
+    attempts = []
+    plan = BuildPlan("python", "web", run=["python", "app.py"])
+
+    def relay(selected, *, building):
+        assert selected is plan and building is True
+
+    def docker(*arguments, timeout):
+        attempts.append(arguments)
+        assert timeout == 5
+        return failures
+
+    monkeypatch.setattr(runner, "_relay", relay)
+    monkeypatch.setattr(runner, "_network_ip", lambda _name: "192.0.2.10")
+    monkeypatch.setattr(runner, "docker", docker)
+    missing = runtime.DockerCommandError("exec", 1, "No matching distribution found for fixture==1.0")
+    with pytest.raises(source.BuildError) as result:
+        with runner._package_registry_proxy(plan) as address:
+            assert address == "192.0.2.10"
+            raise missing
+    assert attempts == [("exec", "relay-fixture", "cat", broker.REGISTRY_FAILURES_PATH)]
+    if failures:
+        assert broker.REGISTRY_UNAVAILABLE in str(result.value)
+        assert result.value.__cause__ is missing
+    else:
+        assert result.value is missing
 
 
 def test_dotnet_plan_reads_shared_frameworks_and_prefers_the_documented_web_project(tmp_path):

@@ -1,11 +1,13 @@
 """Trusted relay source executed in a separate, unprivileged container."""
 
 REGISTRY_UNAVAILABLE = "App Builder package registry unavailable"
+REGISTRY_FAILURES_PATH = "/tmp/autoyou-package-registry-failures"
 
 # The repository container has only an isolated Docker network. This process
 # never accepts an ingress destination from HTTP and never relays to a private
 # address. Only the build-phase relay starts the package proxy listener.
-BROKER = f"REGISTRY_UNAVAILABLE = {REGISTRY_UNAVAILABLE!r}\n" + r'''
+BROKER = (f"REGISTRY_UNAVAILABLE = {REGISTRY_UNAVAILABLE!r}\n"
+          f"REGISTRY_FAILURES_PATH = {REGISTRY_FAILURES_PATH!r}\n") + r'''
 import asyncio
 import contextlib
 import http.client
@@ -19,6 +21,8 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 MAX_CONNECTIONS = 48
 active = 0
+registry_failures = set()
+registry_lock = threading.Lock()
 PACKAGE_HOSTS = {
     "pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "nodejs.org",
 }
@@ -43,6 +47,21 @@ def public_addresses(records):
         ip = ipaddress.ip_address(address[0])
         if ip.is_global and not ip.is_multicast and not ip.is_reserved:
             yield str(ip)
+
+
+def record_registry_connection(host, reachable):
+    with registry_lock:
+        if (host not in registry_failures) == reachable:
+            return
+        if reachable:
+            registry_failures.remove(host)
+        else:
+            registry_failures.add(host)
+        pending = REGISTRY_FAILURES_PATH + ".pending"
+        with contextlib.suppress(OSError):
+            with open(pending, "w", encoding="ascii") as stream:
+                stream.write("\n".join(sorted(registry_failures)))
+            os.replace(pending, REGISTRY_FAILURES_PATH)
 
 
 async def pipe(reader, writer):
@@ -94,9 +113,11 @@ async def egress(reader, writer):
         except (OSError, TimeoutError):
             continue
     if upstream is None:
+        record_registry_connection(host, False)
         writer.write(f"HTTP/1.1 503 {REGISTRY_UNAVAILABLE}\r\nContent-Length: 0\r\n\r\n".encode("ascii"))
         await writer.drain()
         return
+    record_registry_connection(host, True)
     writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
     await writer.drain()
     await bridge(reader, writer, *upstream)
@@ -148,6 +169,7 @@ class GoModuleRequest(http.server.BaseHTTPRequestHandler):
             return
         url = GO_REGISTRY + self.path
         headers_sent = False
+        target = None
         try:
             for _ in range(4):
                 target = go_download_target(url)
@@ -155,6 +177,7 @@ class GoModuleRequest(http.server.BaseHTTPRequestHandler):
                 with contextlib.closing(PublicRegistryConnection(target.hostname, timeout=15)) as connection:
                     connection.request("GET", path)
                     with connection.getresponse() as response:
+                        record_registry_connection(target.hostname, True)
                         if response.status in (301, 302, 303, 307, 308):
                             url = urljoin(url, response.getheader("Location") or "")
                             continue
@@ -175,6 +198,8 @@ class GoModuleRequest(http.server.BaseHTTPRequestHandler):
             self.send_error(502)
         except OSError:
             if not headers_sent:
+                if target is not None:
+                    record_registry_connection(target.hostname, False)
                 self.send_error(503, REGISTRY_UNAVAILABLE)
         except (ValueError, http.client.HTTPException):
             if not headers_sent:

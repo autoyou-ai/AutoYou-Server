@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -33,7 +33,7 @@ from cryptography.x509.oid import NameOID
 from autoyou_agents.shared_tools._subprocess_env import scrubbed_subprocess_env
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
-from .broker import BROKER
+from .broker import BROKER, REGISTRY_FAILURES_PATH, REGISTRY_UNAVAILABLE
 from .container_plan import (SECRET_NAMES, data_mounts, image_repository, public_image, published_app_environment,
                              published_app_secrets, runtime_user)
 from .fastapi_project import ADAPT_FRONTEND, INITIAL_EMAIL, credentials
@@ -694,12 +694,12 @@ class DockerRunner:
     def _relay(self, plan: BuildPlan, *, building: bool, tls: tuple[str, str] | None = None,
                image: str = IMAGES["python"], project_port: int | None = None, project_container: str = "") -> None:
         network = "bridge"
+        options = ["--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=1m,uid=1000,mode=0700"]
         if building:
-            options = ["--env", "BUILD_PROXY=1", "--env", f"BUILD_STACK={plan.stack}"]
+            options.extend(["--env", "BUILD_PROXY=1", "--env", f"BUILD_STACK={plan.stack}"])
         else:
             certificate, private_key = tls
-            options = ["--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=1m,uid=1000,mode=0700",
-                       "--env", f"RELAY_CERT={certificate}", "--env", f"RELAY_KEY={private_key}"]
+            options.extend(["--env", f"RELAY_CERT={certificate}", "--env", f"RELAY_KEY={private_key}"])
             if self.preview_network:
                 network = self.preview_network
             else:
@@ -717,6 +717,23 @@ class DockerRunner:
                 self.docker("exec", self.relay, "python", "-B", "-c", WAIT_FOR_PACKAGE_RELAY, *ports, timeout=12)
             except BuildError as exc:
                 raise RuntimeUnavailable("App Builder could not start its package registry relay.") from exc
+
+    @contextmanager
+    def _package_registry_proxy(self, plan: BuildPlan):
+        self._relay(plan, building=True)
+        try:
+            yield self._network_ip(self.relay)
+        except BuildError as exc:
+            # Package managers can discard the CONNECT response and report that
+            # no matching package was found. Read the relay's own status.
+            failures = ""
+            with suppress(BuildError):
+                failures = self.docker("exec", self.relay, "cat", REGISTRY_FAILURES_PATH, timeout=5)
+            if failures:
+                raise BuildError(f"{REGISTRY_UNAVAILABLE}.\n{exc}") from exc
+            raise
+        else:
+            self._remove("container", self.relay)
 
     def _bridge_loopback(self, port: int, address: str, image: str) -> int:
         # Share only the app network namespace. Keep the authenticated TLS
@@ -1250,62 +1267,60 @@ class DockerRunner:
             self._link_data_dirs(plan)
             self._exec(plan, ["/bin/sh", "-eu", "-c", LARAVEL_INITIALIZE], timeout=45)
         if plan.package_manager or plan.install or plan.build:
-            self._relay(plan, building=True)
-            relay_ip = self._network_ip(self.relay)
-            proxy = f"http://{relay_ip}:8888"
-            options = ["--env", f"HTTPS_PROXY={proxy}", "--env", f"https_proxy={proxy}",
-                       "--env", f"PIP_USER={int(not plan.uses_python_environment)}",
-                       "--env", "PIP_INDEX_URL=https://pypi.org/simple/",
-                       "--env", f"npm_config_registry={NPM_REGISTRY}"]
-            if plan.uses_uv:
-                update("installing", "Preparing the project's Python package manager.")
-                self.docker("exec", "--workdir", "/tmp", *options, self.name,
-                            "/usr/local/bin/python", "-I", "-m", "pip", "--isolated", "install", "--no-cache-dir",
-                            "--only-binary=:all:", "--no-deps", "--index-url", "https://pypi.org/simple/",
-                            "--prefix", UV_TOOL_PREFIX, f"uv=={UV_VERSION}", timeout=180)
-                options.extend(["--env", f"UV_PROJECT_ENVIRONMENT={PYTHON_ENV_DIR}", "--env", "UV_PYTHON=/usr/local/bin/python",
-                                "--env", "UV_PYTHON_DOWNLOADS=0", "--env", f"UV_CACHE_DIR={BUILD_CACHE_DIR}/uv",
-                                "--env", "UV_LINK_MODE=copy"])
-            elif plan.framework == "streamlit" and not plan.uses_poetry:
-                self.docker("exec", "--workdir", "/tmp", self.name, "/usr/local/bin/python", "-I", "-m", "venv",
-                            PYTHON_ENV_DIR, timeout=90)
-                options.extend(["--env", "PIP_NO_CACHE_DIR=1", "--env", f"TMPDIR={BUILD_CACHE_DIR}"])
-            elif plan.stack == "go":
-                options.extend(["--env", f"GOPROXY=http://{relay_ip}:{GO_MODULE_PORT}"])
-            elif plan.stack == "java":
-                self._exec(plan, ["/bin/sh", "-eu", "-c", WRITE_MAVEN_SETTINGS, "maven-settings",
-                                  MAVEN_PROXY_SETTINGS.format(host=relay_ip), MAVEN_SETTINGS])
-            elif plan.php_node_assets:
-                # Vite's font providers use Node's fetch independently of npm.
-                options.extend(["--env", "NODE_USE_ENV_PROXY=1"])
-            elif plan.node_manager == "yarn":
-                options.extend(["--env", f"YARN_HTTPS_PROXY={proxy}", "--env", f"TMPDIR={BUILD_CACHE_DIR}",
-                                "--env", "YARN_NETWORK_CONCURRENCY=8"])
-            if plan.package_manager:
-                update("installing", "Preparing the project's Node package manager.")
-                self._install_node_manager(plan, options)
-            for stage, argv in (("installing", plan.install), ("building", plan.build)):
-                if argv:
-                    if argv[0] == "poetry":
-                        self._install_poetry_dependencies(plan, options, update)
-                        continue
-                    update(stage, "Installing dependencies." if stage == "installing" else "Building the project.")
-                    if argv[0] == "uv":
-                        argv = [f"{UV_TOOL_PREFIX}/bin/uv", *argv[1:]]
-                    if stage == "building" and plan.stack == "rust":
-                        argv = [*argv, "--profile", "dev"]
-                    if plan.stack == "java" and argv[0] == "mvn":
-                        argv = ["mvn", "--settings", MAVEN_SETTINGS, *argv[1:]]
-                    if stage == "building" and plan.php_node_assets:
-                        source_dir = source / plan.workdir
-                        locked = any((source_dir / lock).is_file() for lock in ("package-lock.json", "npm-shrinkwrap.json"))
-                        self._exec(plan, ["npm", "ci" if locked else "install", "--no-audit", "--no-fund"], *options, timeout=360)
-                    self._exec(plan, argv, *options, workdir=plan.install_workdir if stage == "installing" else "", timeout=360)
-                    if stage == "installing" and plan.node_manager == "bun":
-                        # The installed packages live in /work. Release duplicate
-                        # registry data before the frontend compiler uses memory.
-                        self._exec(plan, ["/bin/sh", "-eu", "-c", CLEAR_BUILD_CACHE, "build-cache", BUILD_CACHE_DIR])
-            self._remove("container", self.relay)
+            with self._package_registry_proxy(plan) as relay_ip:
+                proxy = f"http://{relay_ip}:8888"
+                options = ["--env", f"HTTPS_PROXY={proxy}", "--env", f"https_proxy={proxy}",
+                           "--env", f"PIP_USER={int(not plan.uses_python_environment)}",
+                           "--env", "PIP_INDEX_URL=https://pypi.org/simple/",
+                           "--env", f"npm_config_registry={NPM_REGISTRY}"]
+                if plan.uses_uv:
+                    update("installing", "Preparing the project's Python package manager.")
+                    self.docker("exec", "--workdir", "/tmp", *options, self.name,
+                                "/usr/local/bin/python", "-I", "-m", "pip", "--isolated", "install", "--no-cache-dir",
+                                "--only-binary=:all:", "--no-deps", "--index-url", "https://pypi.org/simple/",
+                                "--prefix", UV_TOOL_PREFIX, f"uv=={UV_VERSION}", timeout=180)
+                    options.extend(["--env", f"UV_PROJECT_ENVIRONMENT={PYTHON_ENV_DIR}", "--env", "UV_PYTHON=/usr/local/bin/python",
+                                    "--env", "UV_PYTHON_DOWNLOADS=0", "--env", f"UV_CACHE_DIR={BUILD_CACHE_DIR}/uv",
+                                    "--env", "UV_LINK_MODE=copy"])
+                elif plan.framework == "streamlit" and not plan.uses_poetry:
+                    self.docker("exec", "--workdir", "/tmp", self.name, "/usr/local/bin/python", "-I", "-m", "venv",
+                                PYTHON_ENV_DIR, timeout=90)
+                    options.extend(["--env", "PIP_NO_CACHE_DIR=1", "--env", f"TMPDIR={BUILD_CACHE_DIR}"])
+                elif plan.stack == "go":
+                    options.extend(["--env", f"GOPROXY=http://{relay_ip}:{GO_MODULE_PORT}"])
+                elif plan.stack == "java":
+                    self._exec(plan, ["/bin/sh", "-eu", "-c", WRITE_MAVEN_SETTINGS, "maven-settings",
+                                      MAVEN_PROXY_SETTINGS.format(host=relay_ip), MAVEN_SETTINGS])
+                elif plan.php_node_assets:
+                    # Vite's font providers use Node's fetch independently of npm.
+                    options.extend(["--env", "NODE_USE_ENV_PROXY=1"])
+                elif plan.node_manager == "yarn":
+                    options.extend(["--env", f"YARN_HTTPS_PROXY={proxy}", "--env", f"TMPDIR={BUILD_CACHE_DIR}",
+                                    "--env", "YARN_NETWORK_CONCURRENCY=8"])
+                if plan.package_manager:
+                    update("installing", "Preparing the project's Node package manager.")
+                    self._install_node_manager(plan, options)
+                for stage, argv in (("installing", plan.install), ("building", plan.build)):
+                    if argv:
+                        if argv[0] == "poetry":
+                            self._install_poetry_dependencies(plan, options, update)
+                            continue
+                        update(stage, "Installing dependencies." if stage == "installing" else "Building the project.")
+                        if argv[0] == "uv":
+                            argv = [f"{UV_TOOL_PREFIX}/bin/uv", *argv[1:]]
+                        if stage == "building" and plan.stack == "rust":
+                            argv = [*argv, "--profile", "dev"]
+                        if plan.stack == "java" and argv[0] == "mvn":
+                            argv = ["mvn", "--settings", MAVEN_SETTINGS, *argv[1:]]
+                        if stage == "building" and plan.php_node_assets:
+                            source_dir = source / plan.workdir
+                            locked = any((source_dir / lock).is_file() for lock in ("package-lock.json", "npm-shrinkwrap.json"))
+                            self._exec(plan, ["npm", "ci" if locked else "install", "--no-audit", "--no-fund"], *options, timeout=360)
+                        self._exec(plan, argv, *options, workdir=plan.install_workdir if stage == "installing" else "", timeout=360)
+                        if stage == "installing" and plan.node_manager == "bun":
+                            # The installed packages live in /work. Release duplicate
+                            # registry data before the frontend compiler uses memory.
+                            self._exec(plan, ["/bin/sh", "-eu", "-c", CLEAR_BUILD_CACHE, "build-cache", BUILD_CACHE_DIR])
         if plan.stack == "rust":
             self._exec(plan, ["install", "-m", "0700", "--", f"{BUILD_CACHE_DIR}/target/debug/{plan.build[3]}", NATIVE_APP])
         if plan.stack == "java" and plan.run[:3] == ["java", "-jar", MAVEN_APP]:
