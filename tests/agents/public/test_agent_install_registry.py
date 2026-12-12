@@ -20,6 +20,7 @@ from autoyou_agents.shared_tools.agent_install_registry import (
     DEFAULT_AGENT_INSTALL_STATES,
     refresh_agent_install_registry,
     set_agent_installed,
+    write_agent_install_registry,
     can_install_agent_in_runtime,
     discover_agent_directories,
 )
@@ -198,6 +199,48 @@ def test_app_builder_inherits_the_website_builder_default(tmp_path, monkeypatch)
     saved = registry.set_agent_installed("app_builder_agent", False, agents_root=root, registry_path=registry_path)
     assert "website_agent" in saved["installed_agents"]
     assert "app_builder_agent" in saved["available_agents"]
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_existing_website_builder_install_enables_app_builder(tmp_path, monkeypatch, compiled):
+    monkeypatch.setattr(platform_runtime, "is_compiled", lambda: compiled)
+    monkeypatch.setitem(DEFAULT_AGENT_INSTALL_STATES, "website_agent", False)
+    root = tmp_path / "autoyou_agents"
+    for name in ("app_builder_agent", "website_agent"):
+        _write_agent_dir(root, name)
+    paths = {"agents_root": root, "registry_path": tmp_path / "installed.json"}
+    write_agent_install_registry({"agents": {
+        "website_agent": {"installed": True, "source": "admin"},
+        "app_builder_agent": {"installed": False, "description": None, "source": None, "updated_at": None},
+    }}, registry_path=paths["registry_path"])
+
+    names = {"website_agent", "app_builder_agent"}
+    assert names <= set(refresh_agent_install_registry(**paths)["installed_agents"])
+    assert names <= set(load_agent_install_registry(**paths)["installed_agents"])
+    assert not names.intersection(set_agent_installed("website_agent", False, **paths)["installed_agents"])
+    assert names <= set(set_agent_installed("website_agent", True, **paths)["installed_agents"])
+
+
+@pytest.mark.parametrize("app_preference", [False, True])
+def test_explicit_app_builder_choices_survive_website_builder_changes(tmp_path, monkeypatch, app_preference):
+    monkeypatch.setattr(platform_runtime, "is_compiled", lambda: False)
+    root = tmp_path / "autoyou_agents"
+    for name in ("app_builder_agent", "website_agent"):
+        _write_agent_dir(root, name)
+    paths = {"agents_root": root, "registry_path": tmp_path / "installed.json"}
+    # Older partial registries may contain only the explicit installed Boolean.
+    write_agent_install_registry({"agents": {
+        "app_builder_agent": {"installed": app_preference},
+    }}, registry_path=paths["registry_path"])
+
+    for website_preference in (False, True):
+        changed = set_agent_installed("website_agent", website_preference, **paths)
+        assert changed["agents"]["app_builder_agent"]["installed"] is app_preference
+        assert load_agent_install_registry(**paths)["agents"]["app_builder_agent"]["installed"] is app_preference
+
+    set_agent_installed("app_builder_agent", not app_preference, **paths)
+    changed = set_agent_installed("website_agent", app_preference, **paths)
+    assert changed["agents"]["app_builder_agent"]["installed"] is not app_preference
 
 
 def test_windows_desktop_defaults_preserve_saved_agent_choices(tmp_path, monkeypatch):

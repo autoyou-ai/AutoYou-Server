@@ -308,6 +308,18 @@ def discover_agent_directories(agents_root: Path) -> list[str]:
     return sorted(discovered)
 
 
+def _app_builder_install_override(entry: Mapping[str, Any]) -> Optional[bool]:
+    if "install_override" in entry:
+        override = entry["install_override"]
+        return override if type(override) is bool else None
+
+    # Older refreshes wrote the disabled default without an install decision.
+    if entry == {"installed": False, "description": None, "source": None, "updated_at": None}:
+        return None
+    installed = entry.get("installed")
+    return None if installed is None else bool(installed)
+
+
 def _normalize_registry_payload(
     payload: Optional[Dict[str, Any]],
     *,
@@ -335,7 +347,7 @@ def _normalize_registry_payload(
             normalized_stored_agents[normalized_agent_name] = dict(raw_entry)
             continue
         merged_entry = dict(existing_entry)
-        for key in ("installed", "description", "source", "updated_at"):
+        for key in ("installed", "install_override", "description", "source", "updated_at"):
             if merged_entry.get(key) in (None, "") and raw_entry.get(key) not in (None, ""):
                 merged_entry[key] = raw_entry.get(key)
         normalized_stored_agents[normalized_agent_name] = merged_entry
@@ -350,14 +362,15 @@ def _normalize_registry_payload(
         compiled_runtime = False
 
     defaults = _runtime_default_install_states(compiled_runtime)
+    website_installed = stored_agents.get("website_agent", {}).get("installed")
+    if "website_agent" in discovered_agents and website_installed is not None:
+        defaults["app_builder_agent"] = bool(website_installed)
     agents: Dict[str, Dict[str, Any]] = {}
     for agent_name in discovered_agents:
-        stored_entry = stored_agents.get(agent_name)
-        if not isinstance(stored_entry, dict):
-            stored_entry = {}
-        installed = stored_entry.get("installed")
-        if installed is None:
-            installed = defaults.get(agent_name, False)
+        stored_entry = stored_agents.get(agent_name, {})
+        is_app_builder = agent_name == "app_builder_agent"
+        selection = _app_builder_install_override(stored_entry) if is_app_builder else stored_entry.get("installed")
+        installed = defaults.get(agent_name, False) if selection is None else bool(selection)
         if compiled_runtime and bool(installed) and not can_install_agent_in_runtime(agent_name, compiled=True):
             installed = False
         agents[agent_name] = {
@@ -366,6 +379,8 @@ def _normalize_registry_payload(
             "source": str(stored_entry.get("source") or "").strip() or None,
             "updated_at": str(stored_entry.get("updated_at") or "").strip() or None,
         }
+        if is_app_builder:
+            agents[agent_name]["install_override"] = selection
 
     installed_agents = sorted(
         agent_name
@@ -452,6 +467,8 @@ def set_agent_installed(
 
     entry = dict(agents.get(agent_name) or {})
     entry["installed"] = bool(installed)
+    if agent_name == "app_builder_agent":
+        entry["install_override"] = bool(installed)
     if description is not None:
         cleaned_description = str(description).strip()
         entry["description"] = cleaned_description or None
