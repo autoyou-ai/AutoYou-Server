@@ -22,6 +22,7 @@
     "js-yaml": "4.3.2",
     "zod": "4.6.7",
     "extract-zip": "$extract-zip",
-    "glob": "14.0.6"
+    "glob": "14.0.6",
+    "unzipper": "0.12.5"
   }
 }
