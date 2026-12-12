@@ -17886,6 +17886,8 @@ def _totp_payload(*, secret: str, target: str, issuer: Optional[str] = None, acc
         "qr_data_url": _build_local_qr_data_url(otpauth),
     }
 
+_TOTP_MIN_SECRET_BITS = 128
+
 def _preview_totp_payload(*, value: Any, target: str) -> Dict[str, Any]:
     if pyotp is None:
         raise RuntimeError("pyotp is required to manage TOTP secrets.")
@@ -17925,13 +17927,15 @@ def _preview_totp_payload(*, value: Any, target: str) -> Dict[str, Any]:
 
     if not normalized_secret:
         raise ValueError("TOTP secret cannot be empty.")
+    # Enforced here, not left to pyotp: its minimum has moved between releases (an error
+    # in 2.12.1, only a warning from 2.12.4). AutoYou generates 160-bit secrets.
+    stripped = normalized_secret.rstrip("=")
+    if stripped and set(stripped) <= set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") and len(stripped) * 5 < _TOTP_MIN_SECRET_BITS:
+        raise ValueError("This setup key is too short to be secure: it needs at least "
+                         f"{-(-_TOTP_MIN_SECRET_BITS // 5)} characters. Generate a new setup on this computer instead.")
     try:
         pyotp.TOTP(normalized_secret).now()
     except Exception as exc:
-        stripped = normalized_secret.rstrip("=")
-        if stripped and len(stripped) * 5 < 112 and set(stripped) <= set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"):
-            raise ValueError("This setup key is too short to be secure: it needs at least 23 characters. "
-                             "Generate a new setup on this computer instead.") from exc
         raise ValueError("Invalid TOTP secret. Expected a Base32 secret or otpauth:// URI.") from exc
 
     payload = _totp_payload(

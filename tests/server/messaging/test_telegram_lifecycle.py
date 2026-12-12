@@ -219,8 +219,9 @@ async def test_telegram_start_configures_get_updates_pool_for_clean_shutdown(mon
             "get_updates_connection_pool_size",
             server.TELEGRAM_GET_UPDATES_CONNECTION_POOL_SIZE,
         ) in calls
-        assert start_polling_kwargs["pool_timeout"] == server.TELEGRAM_GET_UPDATES_POOL_TIMEOUT_SECONDS
-        assert start_polling_kwargs["connect_timeout"] == server.TELEGRAM_CONNECT_TIMEOUT_SECONDS
+        assert ("get_updates_connect_timeout", server.TELEGRAM_CONNECT_TIMEOUT_SECONDS) in calls
+        # python-telegram-bot 22 rejects timeout arguments to start_polling.
+        assert not {"connect_timeout", "read_timeout", "write_timeout", "pool_timeout"} & set(start_polling_kwargs)
         assert server.STATE.telegram_app is fake_app
         # Telegram Link sees other bots' messages before every other handler.
         link_handlers = [handler for group, handler in fake_app.handlers if group == -10]

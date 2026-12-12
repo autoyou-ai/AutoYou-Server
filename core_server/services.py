@@ -1887,12 +1887,9 @@ async def start_or_restart_telegram():
             except Exception:
                 enable_polling = True
             if enable_polling:
-                await app.updater.start_polling(
-                    connect_timeout=runtime.TELEGRAM_CONNECT_TIMEOUT_SECONDS,
-                    read_timeout=runtime.TELEGRAM_READ_TIMEOUT_SECONDS,
-                    write_timeout=runtime.TELEGRAM_WRITE_TIMEOUT_SECONDS,
-                    pool_timeout=runtime.TELEGRAM_GET_UPDATES_POOL_TIMEOUT_SECONDS,
-                )
+                # The builder's get_updates_* settings carry the polling timeouts;
+                # python-telegram-bot 22 no longer accepts them here.
+                await app.updater.start_polling()
                 runtime.LOGGER.info("Telegram bot polling started.")
             else:
                 runtime.LOGGER.info("Telegram polling explicitly disabled via AUTOYOU_TELEGRAM_POLLING.")
