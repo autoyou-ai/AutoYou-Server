@@ -26,6 +26,7 @@ def test_public_legal_gate_defaults_to_a_server_check_with_an_ignored_report() -
     assert not args.generate
     assert legal_gates.build_parser().parse_args(["--generate"]).generate
     assert not legal_gates.build_parser().parse_args(["--no-generate"]).generate
+    assert legal_gates.build_parser().parse_args(["--checklist-platform", "wsl"]).checklist_platform == "wsl"
     assert args.report == legal_gates.DEFAULT_REPORT_PATH
     assert args.report.relative_to(legal_gates.REPO_ROOT).as_posix().startswith("build/")
     assert "/build/" in (legal_gates.REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
@@ -114,8 +115,13 @@ def test_empty_private_review_cannot_approve_a_release(tmp_path, monkeypatch) ->
 
 def test_platform_checklist_keeps_untagged_blockers(tmp_path) -> None:
     review = tmp_path / "release.md"
-    review.write_text("- [x] [macos] Verified candidate\n- [ ] [windows] Pending candidate\n", encoding="utf-8")
-    for platform, ok in ((None, False), ("windows", False), ("macos", True)):
+    review.write_text(
+        "- [x] [macos] Verified candidate\n"
+        "- [ ] [windows] Pending candidate\n"
+        "- [x] [wsl] Verified candidate\n",
+        encoding="utf-8",
+    )
+    for platform, ok in ((None, False), ("windows", False), ("macos", True), ("wsl", True)):
         report = legal_gates.GateReport()
         legal_gates.check_release_checklist_blockers(
             report, allow_open_release_blockers=False, checklist_path=review, checklist_platform=platform
@@ -123,12 +129,15 @@ def test_platform_checklist_keeps_untagged_blockers(tmp_path) -> None:
         assert report.ok is ok
 
     with review.open("a", encoding="utf-8") as handle:
+        handle.write("- [ ] [wsl] Verify revised candidate\n")
         handle.write("- [ ] Shared requirement\n")
-    report = legal_gates.GateReport()
-    legal_gates.check_release_checklist_blockers(
-        report, allow_open_release_blockers=False, checklist_path=review, checklist_platform="macos"
-    )
-    assert not report.ok
+    for platform, expected_open in (("macos", 1), ("wsl", 2)):
+        report = legal_gates.GateReport()
+        legal_gates.check_release_checklist_blockers(
+            report, allow_open_release_blockers=False, checklist_path=review, checklist_platform=platform
+        )
+        assert len(report.failures) == 1
+        assert f"{expected_open} open item" in report.failures[0]
 
 
 def test_source_profile_records_external_service_terms() -> None:

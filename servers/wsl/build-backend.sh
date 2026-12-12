@@ -215,7 +215,7 @@ echo "Pruning non-commercial model assets from ${PYTHON_CMD} site-packages..."
 prune_noncommercial_site_packages
 
 if [[ "$UNOFFICIAL" == false ]]; then
-    legal_gate_args=("${PROJECT_ROOT}/scripts/check_release_legal_gates.py" --artifact-scope server --no-generate --strict-unknown-license)
+    legal_gate_args=("${PROJECT_ROOT}/scripts/check_release_legal_gates.py" --artifact-scope server --checklist-platform wsl --no-generate --strict-unknown-license)
     if [[ "${AUTOYOU_ALLOW_OPEN_RELEASE_BLOCKERS:-}" =~ ^(1|true|yes|on)$ ]]; then
         legal_gate_args+=(--allow-open-release-blockers)
     fi

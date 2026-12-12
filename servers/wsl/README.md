@@ -26,6 +26,10 @@ Review the license and notices when prompted. Add `--accept-terms` only after
 reviewing them for an unattended build. A local unofficial build does not need
 official release authorization.
 
+Official WSL builds require the signed build authorization and the private
+release review referenced by `AUTOYOU_RELEASE_CHECKLIST`. Keep the review
+outside the Server repository. WSL-specific and shared open items block the build.
+
 For an automated validation build that must not record acceptance, combine
 `--unofficial --skip-local-build-acknowledgement`. This option cannot be used
 with `--accept-terms` or an official build. It retains the unofficial marker

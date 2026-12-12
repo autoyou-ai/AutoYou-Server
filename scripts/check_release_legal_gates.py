@@ -454,7 +454,7 @@ def check_release_checklist_blockers(
     checklist_items = [line for line in lines if re.match(r"^- \[[ xX]\] ", line)]
     if checklist_platform:
         checklist_items = [line for line in checklist_items
-                           if not (platform := re.match(r"^- \[[ xX]\] \[(macos|windows)\] ", line))
+                           if not (platform := re.match(r"^- \[[ xX]\] \[(macos|windows|wsl)\] ", line))
                            or platform[1] == checklist_platform]
     if not checklist_items:
         report.fail("The supplied private release review contains no review items.")
@@ -942,7 +942,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--hosted-legal-base-url", help="Fetch hosted Privacy/Terms/License/Subscription/Support pages and require 2xx plus legal markers.")
     parser.add_argument("--release-checklist", type=Path, help="External private release review file. Defaults to AUTOYOU_RELEASE_CHECKLIST; required for strict release checks.")
-    parser.add_argument("--checklist-platform", choices=("macos", "windows"),
+    parser.add_argument("--checklist-platform", choices=("macos", "windows", "wsl"),
                         help="Limit platform-tagged checklist items; untagged items still apply")
     parser.add_argument("--report", type=Path, default=DEFAULT_REPORT_PATH)
     return parser
