@@ -1285,6 +1285,10 @@ class DockerRunner:
                            "--env", f"PIP_USER={int(not plan.uses_python_environment)}",
                            "--env", "PIP_INDEX_URL=https://pypi.org/simple/",
                            "--env", f"npm_config_registry={NPM_REGISTRY}"]
+                if plan.stack == "node" or plan.php_node_assets:
+                    # Keep npm's fetch retries short so the build can classify and retry a relay outage.
+                    options.extend(["--env", "npm_config_fetch_retry_mintimeout=1000",
+                                    "--env", "npm_config_fetch_retry_maxtimeout=3000"])
                 if plan.uses_uv:
                     update("installing", "Preparing the project's Python package manager.")
                     self.docker("exec", "--workdir", "/tmp", *options, self.name,

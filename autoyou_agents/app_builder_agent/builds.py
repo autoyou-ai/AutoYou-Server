@@ -599,7 +599,8 @@ class AppBuilds:
                         if frontend_failed in retried_registry_connection:
                             raise RuntimeUnavailable(
                                 "The build container could not reach a package registry after retrying. "
-                                "Check the container engine's network connection and restart this build.\n"
+                                "Check the Docker engine's registry access or configure the AutoYou server's HTTPS_PROXY, "
+                                "then restart this build.\n"
                                 + _safe_diagnostic(diagnostic)[-1700:]
                             ) from exc
                         retried_registry_connection.add(frontend_failed)

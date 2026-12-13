@@ -37,10 +37,13 @@ import os
 import socket
 import ssl
 import threading
+import time
 from urllib.parse import unquote, urljoin, urlsplit
 from urllib.request import proxy_bypass_environment
 
 MAX_CONNECTIONS = 48
+REGISTRY_ADDRESS_TIMEOUT = 6
+REGISTRY_CONNECT_BUDGET = 12
 active = 0
 registry_failures = set()
 registry_lock = threading.Lock()
@@ -90,10 +93,10 @@ def open_registry_tunnel(address, timeout):
         return raw
 
 
-async def registry_upstream(host, address):
+async def registry_upstream(host, address, timeout):
     if not use_registry_proxy(host):
-        return await asyncio.wait_for(asyncio.open_connection(address, 443), 6)
-    raw = await asyncio.to_thread(open_registry_tunnel, address, 6)
+        return await asyncio.wait_for(asyncio.open_connection(address, 443), timeout)
+    raw = await asyncio.to_thread(open_registry_tunnel, address, timeout)
     try:
         return await asyncio.open_connection(sock=raw)
     except BaseException:
@@ -158,9 +161,16 @@ async def egress(reader, writer):
     except (OSError, TimeoutError):
         addresses = []
     upstream = None
-    for address in public_addresses(addresses):
+    candidates = tuple(dict.fromkeys(public_addresses(addresses)))
+    deadline = time.monotonic() + REGISTRY_CONNECT_BUDGET
+    for index, address in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        # Leave time for later DNS answers when a registry IP is unreachable.
+        timeout = min(REGISTRY_ADDRESS_TIMEOUT, remaining / (len(candidates) - index))
         try:
-            upstream = await registry_upstream(host, address)
+            upstream = await registry_upstream(host, address, timeout)
             break
         except (OSError, TimeoutError):
             continue

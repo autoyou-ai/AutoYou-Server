@@ -2284,6 +2284,57 @@ async def test_registry_relay_reports_connection_failure_without_using_private_d
     assert receipt.read_text(encoding="ascii") == "files.pythonhosted.org"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reachable", [False, True], ids=["all-addresses-unreachable", "last-address-reachable"])
+async def test_registry_relay_shares_one_connect_budget_across_dns_answers(tmp_path, monkeypatch, reachable):
+    scope = {"__name__": "app_builder_broker_test"}
+    exec(broker.BROKER, scope)
+    receipt = tmp_path / "registry-failures"
+    scope["REGISTRY_FAILURES_PATH"] = str(receipt)
+    elapsed = 0.0
+    scope["time"] = SimpleNamespace(monotonic=lambda: elapsed)
+    # These are resolver fixtures. The connection function below never opens a socket.
+    candidates = [f"93.184.216.{34 + index}" for index in range(12)]
+    attempts = []
+    relayed = []
+
+    async def resolve(_host, port, **_kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))
+                for address in ["127.0.0.1", candidates[0], *candidates]]
+
+    async def connect(host, address, timeout):
+        nonlocal elapsed
+        assert host == "registry.npmjs.org"
+        attempts.append(address)
+        if reachable and address == candidates[-1]:
+            return "fixture-reader", "fixture-writer"
+        elapsed += timeout
+        raise TimeoutError
+
+    async def bridge(_reader, _writer, stream, destination):
+        relayed.append((stream, destination))
+
+    async def drain():
+        pass
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    scope.update(registry_upstream=connect, bridge=bridge)
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\n\r\n")
+    responses = []
+    await scope["egress"](reader, SimpleNamespace(write=responses.append, drain=drain))
+
+    assert attempts == candidates
+    assert elapsed <= scope["REGISTRY_CONNECT_BUDGET"]
+    if reachable:
+        assert responses[0].startswith(b"HTTP/1.1 200 ")
+        assert relayed == [("fixture-reader", "fixture-writer")]
+        assert not receipt.exists()
+    else:
+        assert responses[0].startswith(b"HTTP/1.1 503 ")
+        assert receipt.read_text(encoding="ascii") == "registry.npmjs.org"
+
+
 @pytest.mark.parametrize("failures", ["pypi.org", ""], ids=["registry-unreachable", "dependency-not-found"])
 def test_package_registry_proxy_checks_its_own_status_after_command_failure(monkeypatch, failures):
     runner = object.__new__(runtime.DockerRunner)
@@ -4466,7 +4517,8 @@ async def test_package_connection_retries_without_changing_the_build_plan(tmp_pa
     if recover:
         assert job["phase"] == "ready" and job["plan"] == plans[0]
     else:
-        assert job["phase"] == "failed" and "Check the container engine's network connection" in job["message"]
+        assert job["phase"] == "failed" and "Check the Docker engine's registry access" in job["message"]
+        assert "HTTPS_PROXY" in job["message"]
 
 
 @pytest.mark.asyncio
