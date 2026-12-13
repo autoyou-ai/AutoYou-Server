@@ -1337,6 +1337,8 @@ CMD ["node", "index.js"]
       dockerfile: deploy/Dockerfile
     ports: ["80:7100/tcp"]
     depends_on: [cache]
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://:synthetic-project-password@cache:6379/3}
     entrypoint: ["node"]
     command: ["api/server.js"]
   cache:
@@ -1351,7 +1353,12 @@ CMD ["node", "index.js"]
     assert plan.build == ["npm", "run", "build"]
     assert plan.run == ["node", "api/server.js"]
     assert plan.environment == {"NODE_ENV": "production"}
-    assert plan.services == [CompanionService("redis", "cache", "7")]
+    assert plan.services == [CompanionService("redis", "cache", "7", connection_url="redis://cache:6379/3")]
+    assert "synthetic-project-password" not in json.dumps(plan.to_dict())
+    restored = BuildPlan.parse(plan.to_dict(), tmp_path)
+    assert restored.services[0].app_environment("synthetic-runtime-password")["REDIS_URL"] == (
+        "redis://:synthetic-runtime-password@cache:6379/3"
+    )
 
 
 STATIC_DOCKER_RECIPE = """FROM node:22-bookworm-slim AS compile-site
@@ -1441,6 +1448,19 @@ def test_build_plan_rejects_unapproved_environment_values():
     with pytest.raises(source.BuildError, match="unsupported app environment"):
         BuildPlan.parse({"stack": "node", "mode": "web", "run": ["node", "app.js"],
                          "environment": {"DOCKER_HOST": "tcp://docker.example:2375"}})
+
+
+@pytest.mark.parametrize("url", [
+    "redis://outside.example.test:6379/2", "redis://cache:7000/2", "redis://cache:6379/16",
+    "postgresql://database/fixture_db?hostaddr=192.0.2.1",
+])
+def test_managed_service_plan_requires_a_local_connection_url(url):
+    kind, name = ("redis", "cache") if url.startswith("redis:") else ("postgres", "database")
+    with pytest.raises(source.BuildError, match="declared database or Redis service"):
+        BuildPlan.parse({"stack": "node", "mode": "web", "run": ["node", "app.js"], "services": [
+            {"kind": kind, "name": name, "database": "fixture_db" if kind == "postgres" else "autoyou",
+             "connection_url": url},
+        ]})
 
 
 def test_python_plan_accepts_a_named_asgi_app_and_its_custom_schema_path(tmp_path):
@@ -5637,6 +5657,9 @@ services:
   web:
     build: .
     depends_on: [database, cache]
+    environment:
+      DATABASE_URL: postgresql://fixture_user:ignored-fixture-password@database:5432/fixture_db?application_name=compose_fixture
+      REDIS_URL: redis://cache:6379/2
   database:
     image: postgres:16-bookworm
     environment:
@@ -5692,11 +5715,13 @@ cache.connect().then(() => {
                 await database.query("UPDATE visits SET tally = tally + 1 WHERE id = 1");
                 await cache.incr("visits");
             }
-            const saved = await database.query("SELECT tally, current_database() AS name, rolsuper FROM visits " +
+            const saved = await database.query("SELECT tally, current_database() AS name, rolsuper, " +
+                                               "current_setting('application_name') AS application_name FROM visits " +
                                                "CROSS JOIN pg_roles WHERE id = 1 AND rolname = current_user");
             reply.writeHead(200, {"Content-Type": "application/json"});
             reply.end(JSON.stringify({postgres: saved.rows[0].tally, database: saved.rows[0].name,
                                       postgres_admin: saved.rows[0].rolsuper,
+                                      application_name: saved.rows[0].application_name,
                                       redis: Number(await cache.get("visits")),
                                       setup_runs: Number(await cache.get("setup_runs"))}));
         } catch {
@@ -5728,6 +5753,7 @@ cache.connect().then(() => {
             assert "autoyou-db-" not in json.dumps(job)
             saved_plan = manager.read(job_id)["plan"]
             assert [service["name"] for service in saved_plan["services"]] == ["database", "cache"]
+            assert "ignored-fixture-password" not in json.dumps(saved_plan)
             assert saved_plan["setup"] == [["npm", "run", "db:migrate"]]
             archive = manager.read(job_id)["prepared_build"]["archive"]
             app_container = runner.docker("container", "inspect", "--format", "{{.Id}}", runner.name)
@@ -5736,10 +5762,15 @@ cache.connect().then(() => {
                 assert runner._service_state(kind) == "healthy"
 
             state = open_app(job)
-            initial = {"postgres": 0, "database": "fixture_db", "postgres_admin": False, "redis": 0, "setup_runs": 1}
+            initial = {"postgres": 0, "database": "fixture_db", "postgres_admin": False, "redis": 0, "setup_runs": 1,
+                       "application_name": "compose_fixture"}
             first = {**initial, "postgres": 1, "redis": 1}
             assert client.get(state).json() == initial
             assert client.post(state).json() == first
+            redis_container = f"{runner.name}-redis"
+            read_cache = 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --raw -n "$1" GET visits'
+            assert runner.docker("exec", redis_container, "sh", "-c", read_cache, "read-cache", "2") == "1"
+            assert runner.docker("exec", redis_container, "sh", "-c", read_cache, "read-cache", "0") == ""
 
             runner.docker("stop", "--time", "5", f"{runner.name}-postgres")
             assert client.get(path + "/verify").json() == {"ready": False}

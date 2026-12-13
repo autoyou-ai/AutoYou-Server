@@ -122,13 +122,14 @@ def _copy_preserves_layout(context: Path, workdir: PurePosixPath, arguments: lis
     return True
 
 
-def _runtime_environment(values: object) -> dict[str, str]:
+def _runtime_environment(values: object, *, managed_urls: tuple[str, ...] = ()) -> dict[str, str]:
     if isinstance(values, list):
-        if any(not isinstance(item, str) or "=" not in item for item in values):
+        if any(not isinstance(item, str) or ("=" not in item and item not in managed_urls) for item in values):
             raise ValueError("Docker recipe environment must contain literal values")
-        values = dict(item.split("=", 1) for item in values)
+        values = dict(item.split("=", 1) for item in values if "=" in item)
     if not isinstance(values, dict) or any(not isinstance(value, str) for value in values.values()):
         raise ValueError("Docker recipe requires an unsupported environment setting")
+    values = {name: value for name, value in values.items() if name not in managed_urls}
     for name, value in values.items():
         if name == "PORT":
             _tcp_port(value)
@@ -382,7 +383,12 @@ def _dependencies(service: dict) -> set[str]:
 def _web_plan(recipe: Recipe, base: str, service: dict, source: Path) -> dict:
     if service.keys() - APP_SERVICE_FIELDS or ("working_dir" in service and PurePosixPath(service["working_dir"]) != recipe.workdir):
         raise ValueError("Docker Compose requires custom app settings")
-    _set_environment(recipe, _runtime_environment(service.get("environment", {})))
+    dependencies = _dependencies(service)
+    companions = [item for item in discover_services(source) if item.name in dependencies] if dependencies else []
+    if {item.name for item in companions} != dependencies:
+        raise ValueError("Docker Compose needs an unsupported dependency")
+    managed_urls = tuple(item.url_variable for item in companions)
+    _set_environment(recipe, _runtime_environment(service.get("environment", {}), managed_urls=managed_urls))
     port = _compose_port(service)
     declared_port = recipe.environment.get("PORT")
     if port is None and len(recipe.ports) == 1:
@@ -398,10 +404,6 @@ def _web_plan(recipe: Recipe, base: str, service: dict, source: Path) -> dict:
         run = ["python", "-m", *run]
     plan = {**_recipe_fields(recipe, base), "stack": recipe.stack, "mode": "web", "run": run, "port": port}
     if service:
-        dependencies = _dependencies(service)
-        companions = [item for item in discover_services(source) if item.name in dependencies] if dependencies else []
-        if {item.name for item in companions} != dependencies:
-            raise ValueError("Docker Compose needs an unsupported dependency")
         plan["services"] = [asdict(item) for item in companions]
     return plan
 

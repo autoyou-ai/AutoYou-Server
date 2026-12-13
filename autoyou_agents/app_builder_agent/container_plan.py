@@ -8,13 +8,13 @@ import shlex
 from dataclasses import dataclass, field
 from io import StringIO
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from dotenv import dotenv_values
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json
 
 from .dockerfile_plan import _compose_port
-from .services import CompanionService, OFFICIAL_SERVICE_IMAGE, _compose_services, compose_manifest
+from .services import (MANAGED_PORTS, OFFICIAL_SERVICE_IMAGE, _compose_services, CompanionService,
+                       compose_manifest, connection_with_options)
 from .source import MAX_METADATA_BYTES, BuildError
 
 
@@ -34,10 +34,6 @@ SECRET_PLACEHOLDERS = {"change-me", "changeme", "replace-me", "replace-me-with-a
 COMPOSE_VARIABLE = re.compile(r"\$\{([a-zA-Z_][a-zA-Z0-9_]*)(?::([-?])([^{}\r\n]*))?\}")
 HEX_SECRET = re.compile(r"[a-f0-9]{64}")
 LOCAL_HEALTH_URL = re.compile(r"http://(?:localhost|127\.0\.0\.1)(?::([0-9]+))?(/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]*)")
-MANAGED_PORTS = {"postgres": 5432, "mysql": 3306, "mariadb": 3306, "redis": 6379}
-SQL_SCHEMES = {"postgres": {"postgres", "postgresql"}, "mysql": {"mysql"}, "mariadb": {"mysql", "mariadb"}}
-CONNECTION_OVERRIDES = {"host", "hostaddr", "port", "user", "username", "password", "dbname", "database",
-                        "service", "servicefile", "passfile", "socket", "sslkey", "sslcert", "sslrootcert"}
 DOCKER_RUN = re.compile(r"^[ \t]*(?:\$[ \t]+)?docker[ \t]+run[ \t]+([^\n]+)$", re.M)
 RUN_OPTIONS = {"--name": "name", "--restart": "restart", "-p": "port", "--publish": "port",
                "-e": "environment", "--env": "environment", "-v": "volume", "--volume": "volume",
@@ -239,48 +235,10 @@ def _compose_secrets(environment: dict[str, str]) -> list[str]:
     return generated
 
 
-def _service_connections(services: list[CompanionService]) -> dict[str, CompanionService]:
-    return {"REDIS_URL" if service.kind == "redis" else "DATABASE_URL": service for service in services}
-
-
-def _compose_connections(environment: dict[str, str], services: list[CompanionService]) -> None:
-    """Keep connection options while leaving credentials to the managed service."""
-    for key, service in _service_connections(services).items():
-        if key not in environment:
-            continue
-        value = environment[key]
-        if not isinstance(value, str):
-            raise BuildError("Use a connection URL for the managed app service.")
-        url = urlsplit(value)
-        schemes = {"redis"} if service.kind == "redis" else SQL_SCHEMES[service.kind]
-        path = url.path or ("/0" if service.kind == "redis" else f"/{service.database}")
-        if (url.scheme not in schemes or url.hostname != service.name or url.fragment
-                or url.port not in {None, MANAGED_PORTS[service.kind]}
-                or any(name.lower() in CONNECTION_OVERRIDES for name, _ in parse_qsl(url.query))
-                or (path != f"/{service.database}" if service.kind != "redis" else not re.fullmatch(r"/(?:[0-9]|1[0-5])", path))):
-            raise BuildError("Compose must connect to its declared database or Redis service.")
-        environment[key] = urlunsplit((url.scheme, f"{service.name}:{MANAGED_PORTS[service.kind]}", path, url.query, ""))
-
-
 def published_app_environment(settings: dict[str, str], managed: dict[str, str]) -> dict[str, str]:
     result = {**settings, **managed}
     for key in (settings.keys() & managed.keys()) & {"DATABASE_URL", "REDIS_URL"}:
-        try:
-            template, actual = urlsplit(settings[key]), urlsplit(managed[key])
-        except ValueError:
-            continue
-        schemes = {"redis"} if key == "REDIS_URL" else (
-            {"postgres", "postgresql"} if actual.scheme == "postgresql" else {"mysql", "mariadb"}
-        )
-        if template.hostname != actual.hostname or template.scheme not in schemes:
-            continue
-        # Runtime options such as PostgreSQL schema and Redis database index
-        # can follow the recipe. The managed network and credentials stay local.
-        query = {name: value for name, value in parse_qsl(template.query, keep_blank_values=True)
-                 if name.lower() not in CONNECTION_OVERRIDES}
-        query.update(parse_qsl(actual.query))
-        path = (template.path or actual.path) if key == "REDIS_URL" else actual.path
-        result[key] = urlunsplit((template.scheme, actual.netloc, path, urlencode(query), ""))
+        result[key] = connection_with_options(settings[key], managed[key])
     return result
 
 
@@ -349,7 +307,10 @@ def _compose_plan(source: Path) -> PublishedDeployment | None:
         return None
     environment = _resolved_environment(service.get("environment", {}), variables)
     generated = _compose_secrets(environment)
-    _compose_connections(environment, managed_services)
+    for companion in managed_services:
+        key = companion.url_variable
+        if key in environment:
+            environment[key] = companion.connection_template(environment[key])
     container = ContainerPlan.parse({
         "reference": service.get("image"), "mounts": [_volume(item, source, volumes) for item in mounts],
         "environment": environment, "command": service.get("command", []),

@@ -43,7 +43,7 @@ For repeatable migrations or other unattended setup, send `setup` as a list of u
 
 For persistent files, use `/data` or the `AUTOYOU_APP_DATA_DIR` environment variable. The `data_dirs` plan field can name any direct working-directory folders that should use this volume. The default folder names are `data`, `uploads`, and `instance`.
 
-Use `services` for one SQL database and one Redis service. A plan can declare `[{"kind":"mysql","name":"db","version":"8.4"}]`, for example. SQL service kinds are `postgres`, `mysql`, and `mariadb`. App Builder supplies `DATABASE_URL` and `REDIS_URL` as applicable and keeps the data on the AutoYou computer. Use an empty list to skip service discovery.
+Use `services` for one SQL database and one Redis service. A plan can declare `[{"kind":"mysql","name":"db","version":"8.4"}]`, for example. SQL service kinds are `postgres`, `mysql`, and `mariadb`. App Builder supplies `DATABASE_URL` and `REDIS_URL` as applicable and keeps the data on the AutoYou computer. For connection options, set `connection_url` to the service's local URL without credentials, such as `redis://cache:6379/2`. Use an empty list to skip service discovery.
 
 Go and Rust use `mode` `web` or `cli` and run `/work/.autoyou-app`. Set Go's `build` to `["go", "build", "-o", "/work/.autoyou-app", "."]`, adjusting the package argument as needed. Add `-mod=mod` after `build` if Go needs to complete missing checksums. Set Rust's `build` to `["cargo", "build", "--bin", "app"]` with the Cargo binary name. App Builder stages the Rust executable at the same launch path.
 
