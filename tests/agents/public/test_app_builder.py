@@ -1629,11 +1629,49 @@ def test_vite_build_uses_the_projects_production_server_when_present(tmp_path, s
     }), encoding="ascii")
     plan = detect_plan(tmp_path)
     assert plan.mode == expected_mode
-    assert plan.build == ["npm", "run", "build"]
     if expected_mode == "web":
+        assert plan.build == ["npm", "run", "build"]
         assert plan.run == ["npm", "start"] and plan.auto_port
     else:
+        assert plan.build == ["npm", "run", "build", "--", "--base", "./"]
         assert plan.directory == "dist" and not plan.auto_port
+
+
+@pytest.mark.parametrize(("manager", "script", "config_path", "config", "directory"), [
+    ("npm", "vite build", "vite.config.ts", "base: '/published/', build: {outDir: './release/site'}", "release/site"),
+    ("pnpm", "tsc -b && vite build site --outDir=../release --base=/published/", "site/vite.config.mjs",
+     "build: {outDir: 'ignored'}", "release"),
+    ("npm", "vite build -c config/site.mjs --mode production", "config/site.mjs",
+     "root: 'site', build: {outDir: '../release/site'}", "release/site"),
+])
+def test_vite_static_plan_preserves_the_build_directory_and_scopes_assets(tmp_path, manager, script, config_path,
+                                                                    config, directory):
+    (tmp_path / "package.json").write_text(json.dumps({
+        "packageManager": "pnpm@10.33.0" if manager == "pnpm" else "npm@10.8.2",
+        "scripts": {"build": script}, "devDependencies": {"vite": "7.2.2"},
+    }), encoding="ascii")
+    settings = tmp_path / config_path
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(f"export default {{{config}}};\n", encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert plan is not None and (plan.stack, plan.mode, plan.directory) == ("node", "static", directory)
+    separator = ["--"] if manager == "npm" else []
+    assert plan.build == [manager, "run", "build", *separator, "--base", "./"]
+
+
+@pytest.mark.parametrize(("script", "version"), [
+    ("vite build --ssr entry.ts", "7.2.2"),
+    ("vite build --outDir ../../other", "7.2.2"),
+    ("vite build && npm run finish", "7.2.2"),
+    ("vite build --base=/", "^2.9.18"),
+])
+def test_vite_keeps_its_original_command_when_the_build_cannot_accept_the_base(tmp_path, script, version):
+    (tmp_path / "package.json").write_text(json.dumps({
+        "scripts": {"build": script}, "devDependencies": {"vite": version},
+    }), encoding="ascii")
+    plan = detect_plan(tmp_path)
+    assert plan is not None and plan.directory == "dist"
+    assert plan.build == ["npm", "run", "build"]
 
 
 @pytest.mark.parametrize("start", ["", "astro dev", "astro preview --host 0.0.0.0"])

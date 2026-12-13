@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import posixpath
 import re
 import shlex
 import tomllib
@@ -1158,12 +1159,12 @@ def _node_console_entry(source: Path, package: dict, has_build: bool) -> str:
     return f"./{relative}" if entry.suffix.lower() in NODE_SCRIPT_SUFFIXES else ""
 
 
-def _astro_properties(config: str, name: str) -> list[re.Match[str]]:
+def _config_properties(config: str, name: str) -> list[re.Match[str]]:
     return list(re.finditer(rf"""(?m)(?:^|[{{,])\s*["']?{name}["']?\s*:\s*""", config))
 
 
-def _astro_literal(config: str, name: str, default: str) -> str | None:
-    fields = _astro_properties(config, name)
+def _config_literal(config: str, name: str, default: str) -> str | None:
+    fields = _config_properties(config, name)
     if not fields:
         return default
     if len(fields) != 1:
@@ -1172,19 +1173,33 @@ def _astro_literal(config: str, name: str, default: str) -> str | None:
     return value[2] if value else None
 
 
+def _javascript_config(source: Path, tool: str, file: Path | None = None) -> str | None:
+    if file is not None:
+        configs = [file]
+    else:
+        candidates = (source / f"{tool}.config.{ext}" for ext in ("mjs", "js", "cjs", "ts", "mts", "cts"))
+        configs = [path for path in candidates if path.is_file()]
+    if not configs:
+        return ""
+    if len(configs) != 1:
+        return None
+    config, = configs
+    if not config.is_file() or not config.resolve().is_relative_to(source.resolve()) or config.stat().st_size > 20_000:
+        return None
+    return re.sub(r"(?m)^[ \t]*//[^\n]*|/\*[\s\S]*?\*/", "", read_text(config))
+
+
 def _astro_plan(source: Path, script: str, dependencies: set[str], manager: str,
                 options: dict[str, Any]) -> BuildPlan | None:
     if (not re.search(r"(?:^|&&)\s*astro\s+build(?=\s|$)", script)
             or re.search(r"--(?:config|root|outDir|base)(?=[=\s]|$)", script)):
         return None
-    config_files = [source / f"astro.config.{ext}" for ext in ("mjs", "js", "cjs", "ts", "mts", "cts")]
-    configs = [path for path in config_files if path.is_file()]
-    if len(configs) > 1 or (configs and configs[0].stat().st_size > 20_000):
+    config = _javascript_config(source, "astro")
+    if config is None:
         return None
-    config = re.sub(r"(?m)^[ \t]*//[^\n]*|/\*[\s\S]*?\*/", "", read_text(configs[0])) if configs else ""
-    output = _astro_literal(config, "output", "static")
-    out_dir = _astro_literal(config, "outDir", "dist")
-    base = _astro_literal(config, "base", "/")
+    output = _config_literal(config, "output", "static")
+    out_dir = _config_literal(config, "outDir", "dist")
+    base = _config_literal(config, "base", "/")
     if out_dir is None:
         return None
     try:
@@ -1202,7 +1217,7 @@ def _astro_plan(source: Path, script: str, dependencies: set[str], manager: str,
         separator = ["--"] if manager == "npm" else []
         options = {**options, "build": [*options["build"], *separator, "--base", "/"]}
 
-    adapters = _astro_properties(config, "adapter")
+    adapters = _config_properties(config, "adapter")
     if output == "static" and not adapters:
         return BuildPlan("node", "static", directory=directory, **options)
     if output not in {"server", "hybrid"} or "@astrojs/node" not in dependencies or len(adapters) != 1:
@@ -1213,11 +1228,53 @@ def _astro_plan(source: Path, script: str, dependencies: set[str], manager: str,
         config[adapters[0].end():],
     ):
         return None
-    entry = _astro_literal(config, "serverEntry", "entry.mjs")
+    entry = _config_literal(config, "serverEntry", "entry.mjs")
     if not entry or not re.fullmatch(r"[\w.-]+\.m?js", entry):
         return None
     command = ["yarn", "node"] if manager == "yarn" else ["node"]
     return BuildPlan("node", "web", run=[*command, f"./{directory}/server/{entry}"], **options)
+
+
+def _vite_plan(source: Path, script: str, version: str, manager: str, options: dict[str, Any]) -> BuildPlan:
+    plan = BuildPlan("node", "static", directory="dist", **options)
+    # Extra script arguments go to the final command. Only adapt a direct Vite build.
+    command = re.search(r"(?:^|&&)[ \t]*vite[ \t]+build(?=$|[ \t])([^&|;<>`$#\r\n]*)$", script)
+    if not command:
+        return plan
+    try:
+        arguments = shlex.split(command[1])
+        if any(arg.partition("=")[0] in {"--", "--ssr", "--watch", "-w"} for arg in arguments):
+            return plan
+        root_arg = arguments[0] if arguments and not arguments[0].startswith("-") else ""
+        overrides = {}
+        for argument, following in zip(arguments, [*arguments[1:], ""]):
+            flag, equals, value = argument.partition("=")
+            if flag in {"--config", "-c", "--outDir", "--base"}:
+                overrides["--config" if flag == "-c" else flag] = value if equals else following
+        if "--config" in overrides:
+            config_file = source / _project_directory(overrides["--config"])
+            config = _javascript_config(source, "vite", config_file)
+        else:
+            config = _javascript_config(source / _project_directory(root_arg or "."), "vite")
+        if config is None:
+            return plan
+        root = root_arg or _config_literal(config, "root", ".")
+        output = overrides.get("--outDir", _config_literal(config, "outDir", "dist"))
+        if not root or not output:
+            return plan
+        directory = _project_directory(posixpath.normpath(posixpath.join(_project_directory(root), output)))
+    except (BuildError, ValueError):
+        return plan
+    if directory == "." or not all(map(is_runtime_entry, directory.split("/"))):
+        return plan
+    plan.directory = directory
+    if "--base" in overrides and re.match(r"^[~^]?v?[12](?:\.|$)", version):
+        return plan  # Older Vite releases cannot override a repeated --base flag.
+    if overrides.get("--base") not in ("", "./"):
+        # Relative URLs keep Vite's lazy scripts and styles within the protected preview.
+        separator = ["--"] if manager == "npm" else []
+        plan.build = [*plan.build, *separator, "--base", "./"]
+    return plan
 
 
 def _node_app_plan(root: Path, source: Path, package: dict, pin: str, root_package: dict, *,
@@ -1248,8 +1305,8 @@ def _node_app_plan(root: Path, source: Path, package: dict, pin: str, root_packa
         run = ["yarn", "node", entry] if manager == "yarn" else ["node", entry]
         return BuildPlan("node", "cli", run=run, **options)
 
-    dependencies = {name for field in ("dependencies", "devDependencies")
-                    if isinstance(package.get(field), dict) for name in package[field]}
+    dependencies = {name: version for field in ("devDependencies", "dependencies")
+                    if isinstance(package.get(field), dict) for name, version in package[field].items()}
     start = scripts.get("start")
     astro_preview = isinstance(start, str) and bool(re.fullmatch(
         r"\s*astro(?:\s+(?:dev|preview|start)(?:[ \t]+[^&|;<>\r\n]+)?)?\s*", start,
@@ -1258,8 +1315,8 @@ def _node_app_plan(root: Path, source: Path, package: dict, pin: str, root_packa
         if plan := _astro_plan(source, scripts["build"], dependencies, manager, options):
             return plan
     vite_preview = isinstance(start, str) and bool(re.match(r"^\s*vite(?:\s|$)", start))
-    if "vite" in dependencies and has_build and not dependencies & {"next", "astro"} and (not start or vite_preview):
-        return BuildPlan("node", "static", directory="dist", **options)
+    if "vite" in dependencies and has_build and not dependencies.keys() & {"next", "astro"} and (not start or vite_preview):
+        return _vite_plan(source, scripts["build"], str(dependencies["vite"]), manager, options)
     if isinstance(start, str) and start.strip():
         run = ["npm", "start"] if manager == "npm" else [manager, "run", "start"]
         if "next" in dependencies:

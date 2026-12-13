@@ -26,7 +26,8 @@ For a harness with access to the same AutoYou origin, import the [portable skill
 
 ## Supported projects
 
-- Static projects with an `index.html`, including GitHub Pages projects with `docs/index.html` and `docs/.nojekyll` and GitLab Pages projects that publish an existing site. App Builder also supports Vite projects with a `build` script and `dist` output, and uses a Vite project's separate production server when its `start` script defines one.
+- Static projects with an `index.html`, including GitHub Pages projects with `docs/index.html` and `docs/.nojekyll` and GitLab Pages projects that publish an existing site.
+- Vite projects with a standard `vite build` command. App Builder uses `dist` or the declared `outDir` within the project and builds with relative asset URLs for the protected preview. When the project's `start` script specifies a production server, App Builder launches that server.
 - Astro projects with a standard `astro build` script. App Builder serves compiled static output from `dist` or the directory declared in `outDir`. For server output with the `@astrojs/node` standalone adapter, it launches the compiled Node entry point. A project can also declare its own production `start` script.
 - Node 22, 24, and 26 HTTP apps with a `start` script. App Builder passes `HOST=0.0.0.0` and `PORT=8000` to the app.
 - Single-stage Python and Node Dockerfiles with a supported base image, local `COPY` instructions that keep project paths, supported package install and build commands, an exec-form start command, and one app port. A Compose file can set the build context, launch command, internal port, and managed database dependencies. App Builder uses its private network for the resulting workload.
