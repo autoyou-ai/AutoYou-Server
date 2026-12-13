@@ -17,9 +17,9 @@ its health check, so the first message does not pay for them.
   the agent will ask for (a different context size would make Ollama load the
   model again on the first chat) and the same keep-alive. Automatic sizing
   waits for the agent tree to record its hardware-dependent choice first.
-- Ollama then reports (`/api/ps`) how much of the model went onto the GPU. A
-  model partly on the CPU at this window is slow on every message, so a
-  window half as big is recorded for it, and the next start uses that.
+- Ollama then reports (`/api/ps`) how much of the model went onto the GPU. If
+  part spilled onto the CPU, warm-up tries a smaller window and records it
+  after Ollama loads it. Chat then uses the window that is already warm.
 
 Set `AUTOYOU_WARM_AI_ON_START=0` to turn it off.
 """
@@ -39,6 +39,7 @@ from typing import Any, Callable, Dict, Optional
 
 from shared.ollama_context_policy import (
     MIN_NUM_CTX,
+    context_limit,
     context_sizing_mode,
     ollama_cpu_only,
     record_context_limit,
@@ -107,6 +108,9 @@ def load_ollama_model(api_base: str, model: str, *, num_ctx: Optional[int] = Non
 
 def _load_ollama_model(api_base: str, model: str, *, num_ctx: Optional[int] = None, timeout: float = 600.0) -> Dict[str, Any]:
     started = time.monotonic()
+    limit = context_limit(model)
+    if num_ctx and limit:
+        num_ctx = min(num_ctx, limit)
     payload: Dict[str, Any] = {"model": model}
     if num_ctx:
         payload["options"] = {"num_ctx": int(num_ctx)}
@@ -117,9 +121,11 @@ def _load_ollama_model(api_base: str, model: str, *, num_ctx: Optional[int] = No
         payload["keep_alive"] = keep_alive
     try:
         status = _request(f"{api_base.rstrip('/')}/api/generate", payload=payload, timeout=timeout)
-        return {"ok": 200 <= status < 300, "status": status, "seconds": round(time.monotonic() - started, 1)}
+        return {"ok": 200 <= status < 300, "status": status, "num_ctx": num_ctx,
+                "seconds": round(time.monotonic() - started, 1)}
     except Exception as exc:
-        return {"ok": False, "error": str(exc), "seconds": round(time.monotonic() - started, 1)}
+        return {"ok": False, "error": str(exc), "num_ctx": num_ctx,
+                "seconds": round(time.monotonic() - started, 1)}
 
 
 def _get_json(url: str, *, timeout: float) -> Any:
@@ -150,7 +156,7 @@ def model_placement(api_base: str, model: str, *, timeout: float = 10.0) -> Opti
 
 
 def limit_context_if_spilled(api_base: str, model: str, num_ctx: Optional[int]) -> Optional[Dict[str, Any]]:
-    """Record a smaller window for a model Ollama could not fit on the GPU at ``num_ctx``.
+    """Warm and record a smaller window for a partially offloaded model.
 
     A model entirely on the CPU has no GPU to fit, so nothing is recorded.
     """
@@ -158,15 +164,16 @@ def limit_context_if_spilled(api_base: str, model: str, num_ctx: Optional[int]) 
     if not placement or placement["size"] <= 0:
         return None
     size, on_gpu = placement["size"], placement["size_vram"]
-    report: Dict[str, Any] = {**placement, "on_gpu_share": round(on_gpu / size, 3)}
+    report: Dict[str, Any] = {**placement, "on_gpu_share": round(on_gpu / size, 3), "num_ctx": num_ctx}
     if 0 < on_gpu < size * _ON_GPU_SHARE and num_ctx and int(num_ctx) > MIN_NUM_CTX:
         smaller = max(MIN_NUM_CTX, (int(num_ctx) // 2) // 1024 * 1024)
-        record_context_limit(model, smaller, f"spilled_to_cpu ({on_gpu / size:.0%} on the GPU at num_ctx={num_ctx})")
-        report["next_num_ctx"] = smaller
-        logger.warning(
-            "Ollama put only %.0f%% of %s on the GPU at num_ctx=%s; the next start uses num_ctx=%s",
-            100 * on_gpu / size, model, num_ctx, smaller,
-        )
+        result = _load_ollama_model(api_base, model, num_ctx=smaller)
+        report["reload"] = result
+        if result["ok"]:
+            smaller = result["num_ctx"]
+            record_context_limit(model, smaller, f"spilled_to_cpu ({on_gpu / size:.0%} on the GPU at num_ctx={num_ctx})")
+            report["next_num_ctx"] = smaller
+            logger.info("Ollama warmed %s with num_ctx=%s after a partial GPU load at num_ctx=%s", model, smaller, num_ctx)
     return report
 
 
@@ -199,10 +206,15 @@ async def warm_ai_runtime(
     report: Dict[str, Any] = {"agent_tree": tree_result}
     if model_result is not None:
         loaded_model = str(model_result.get("name") or ollama_model)
+        num_ctx = model_result.get("num_ctx", num_ctx)
         report["model"] = {**model_result, "name": loaded_model, "num_ctx": num_ctx}
         if model_result.get("ok") and context_sizing_mode() == "auto":
             placement = await asyncio.to_thread(limit_context_if_spilled, ollama_api_base, loaded_model, num_ctx)
             if placement is not None:
+                reload_result = placement.pop("reload", None)
+                if reload_result is not None:
+                    report["model"].update(reload_result)
+                    report["model"]["seconds"] = round(model_result.get("seconds", 0) + reload_result["seconds"], 1)
                 report["model"]["placement"] = placement
     if log is not None:
         log("Warmed the AI runtime at start: %s", report)

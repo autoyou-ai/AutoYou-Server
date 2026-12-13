@@ -124,8 +124,21 @@ def test_the_module_level_litellm_patch_holds_the_same_limit(auto_sizing, monkey
     assert sent == [8192]
 
 
-def test_a_model_that_spilled_onto_the_cpu_gets_half_the_window_next_start(auto_sizing, monkeypatch):
-    monkeypatch.setattr(ai_warmup, "_request", lambda url, *, payload=None, timeout: 200)
+@pytest.mark.parametrize("reload_fails", [False, True])
+def test_warmup_loads_the_smaller_window_before_recording_it(auto_sizing, monkeypatch, reload_fails):
+    warmed_windows = []
+
+    def request(_url, *, payload=None, timeout):
+        if payload is not None:
+            assert "prompt" not in payload
+            assert policy.context_limit(MODEL) is None
+            window = payload["options"]["num_ctx"]
+            warmed_windows.append(window)
+            if reload_fails and window == 16384:
+                raise OSError("synthetic reload failure")
+        return 200
+
+    monkeypatch.setattr(ai_warmup, "_request", request)
     placements = {"size": 10 * GIB, "size_vram": 7 * GIB}
     monkeypatch.setattr(
         ai_warmup, "_get_json", lambda url, *, timeout: {"models": [{"model": "synthetic-test:8b", **placements}]}
@@ -136,8 +149,38 @@ def test_a_model_that_spilled_onto_the_cpu_gets_half_the_window_next_start(auto_
         ollama_api_base="http://127.0.0.1:11434", ollama_model="synthetic-test:8b", num_ctx=32768,
     ))
 
-    assert report["model"]["placement"]["next_num_ctx"] == 16384
-    assert policy.context_limit("synthetic-test:8b") == 16384
+    assert warmed_windows == [32768, 16384]
+    assert report["model"]["placement"]["num_ctx"] == 32768
+    assert report["model"]["ok"] is not reload_fails
+    assert report["model"]["num_ctx"] == 16384
+    chat_options = root_agent_module._with_ollama_runtime_options(MODEL, {"num_ctx": 32768})
+    if reload_fails:
+        assert "next_num_ctx" not in report["model"]["placement"]
+        assert policy.context_limit(MODEL) is None and chat_options["num_ctx"] == 32768
+        assert report["model"]["error"] == "synthetic reload failure"
+    else:
+        assert report["model"]["placement"]["next_num_ctx"] == 16384
+        assert policy.context_limit(MODEL) == warmed_windows[-1] == chat_options["num_ctx"]
+
+
+def test_warmup_uses_the_same_cached_limit_as_chat(auto_sizing, monkeypatch):
+    policy.record_context_limit(MODEL, 4096, "test")
+    requests = []
+
+    def request(_url, *, payload=None, timeout):
+        if payload is not None:
+            requests.append(payload)
+        return 200
+
+    monkeypatch.setattr(ai_warmup, "_request", request)
+    monkeypatch.setattr(ai_warmup, "model_placement", lambda *_: {"size": 10 * GIB, "size_vram": 7 * GIB})
+
+    report = asyncio.run(ai_warmup.warm_ai_runtime(host="127.0.0.1", port=8081,
+                         ollama_api_base="http://127.0.0.1:11434", ollama_model="synthetic-test:8b", num_ctx=12288))
+
+    chat_options = root_agent_module._with_ollama_runtime_options(MODEL, {"num_ctx": 12288})
+    assert len(requests) == 1
+    assert requests[0]["options"]["num_ctx"] == report["model"]["num_ctx"] == chat_options["num_ctx"] == 4096
 
 
 @pytest.mark.parametrize("on_gpu", [10 * GIB, 0])

@@ -299,6 +299,8 @@ Automatic mode fails closed to **compact** for unknown models. It chooses **expa
 
 The context window (`num_ctx`) is recommended by `shared.ollama_context_policy.recommend_ollama_num_ctx()` from the host's available memory.
 
+Ollama warm-up loads the model at the context size used by chat. When part of the model spills onto the CPU, AutoYou warms a smaller window and remembers it after a successful load. With the default persona, a plain first greeting uses a short prompt with the clock and basic conversation rules, even when many specialists are enabled.
+
 ---
 
 ## 7. Modular System Instructions: `autoyou_agents/prompt.py`
