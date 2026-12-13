@@ -5,7 +5,7 @@
 # AUTOYOU-PROVENANCE-A-schedule-cae16b7457c06683047a6874
 
 # AutoYou Hosting Agent - guides publishing a local website + agent access to a
-# persistent public URL on the Public Proxy tier (one URL, bundled).
+# persistent public URL with Public Hosting in Premium and Creator.
 
 
 

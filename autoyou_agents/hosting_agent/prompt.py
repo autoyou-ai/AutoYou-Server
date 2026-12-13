@@ -14,7 +14,7 @@ AGENT_NAME = "autoyou_hosting_agent"
 
 AGENT_DESCRIPTION = (
     "Helps the user publish a local website and/or public agent access to a "
-    "persistent public URL via the Public Proxy tier, and explains the "
+    "persistent public URL with Public Hosting in Premium or Creator, and explains the "
     "free /pair tunnel vs the paid persistent URL trade-offs."
 )
 
@@ -33,7 +33,7 @@ What you help with:
 Two ways to go public (call `explain_hosting_options` for the canonical text):
 1. Free /pair tunnel - zero cost, but the URL is ephemeral (random subdomain,
    rate-limited, ~1h). Good for a quick share or a one-off agent connection.
-2. Public Proxy subscription - a persistent URL that auto-restores when the
+2. Public Hosting in Premium or Creator - a persistent URL that restores when the
    AutoYou server comes back online. In "bundle both" mode this ONE URL serves
    the website at `/` AND agent access at `/auth`, `/signal`, `/pair`.
 

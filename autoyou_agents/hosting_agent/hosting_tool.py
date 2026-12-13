@@ -34,8 +34,8 @@ def explain_hosting_options() -> Dict[str, Any]:
             "best_for": "a quick share or a one-off public agent connection",
         },
         "paid_proxy": {
-            "name": "Public Proxy (persistent URL)",
-            "cost": "paid plan",
+            "name": "Public Hosting (persistent URL)",
+            "cost": "included in Premium and Creator",
             "url": "a persistent URL that auto-restores when the server returns",
             "bundle": "ONE url serves the website at '/' AND agent access at "
                       "'/auth', '/signal', '/pair'",
@@ -54,7 +54,7 @@ def get_publish_steps() -> Dict[str, Any]:
             "agent_builder_agent can scaffold one; or add its local port in the "
             "admin Advertised Websites card).",
             "Decide free vs paid (call explain_hosting_options).",
-            "For the persistent URL, subscribe to the Public Proxy tier "
+            "For the persistent URL, subscribe to Premium or Creator "
             "(call get_upgrade_link).",
             "Open Website Management, choose the website visitors should see, "
             "then turn on the public website.",
@@ -67,12 +67,13 @@ def get_publish_steps() -> Dict[str, Any]:
     }
 
 def get_upgrade_link() -> Dict[str, Any]:
-    """Return the deep-link to subscribe to the Public Proxy tier."""
+    """Return the pricing and account pages for Public Hosting."""
     base = _account_base()
+    billing_url = f"{base}/dashboard?section=billing"
     # from __debug_provenance_c__ import subtask
     return {
-        "tier": "proxy",
-        "price": "paid plan",
-        "checkout_url": f"{base}/dashboard?upgrade=proxy",
-        "manage_url": f"{base}/dashboard?section=billing",
+        "tier": "connection",
+        "price": "included in Premium and Creator",
+        "checkout_url": "https://www.autoyou.me/#pricing" if base == "https://app.autoyou.me" else billing_url,
+        "manage_url": billing_url,
     }

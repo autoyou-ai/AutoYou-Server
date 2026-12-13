@@ -4,8 +4,7 @@
 # AI/ML training use prohibited without written authorization (License S3.9).
 # AUTOYOU-PROVENANCE-B-yearly-c2f0b28b5649cdb44e23df6d
 
-"""AutoYou Hosting Agent - publish a local site / public agent access to a
-persistent public URL on the Public Proxy tier."""
+"""Publish a local site or public agent access through AutoYou Public Hosting."""
 
 __copyright__ = "Copyright (c) 2026 OpenStorey LLC. All rights reserved."
 __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
