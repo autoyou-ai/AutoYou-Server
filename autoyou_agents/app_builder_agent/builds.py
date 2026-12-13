@@ -516,11 +516,9 @@ class AppBuilds:
                 member = job.get("workspace_member", "")
                 plan = detect_plan(source, workspace_member=member) if member else detect_plan(source)
                 if plan is None:
-                    if member:
-                        raise BuildError("The selected app is no longer a runnable member of its saved workspace.")
                     status("planning", "Planning the app setup from its project files.")
                     plan = await self._ask(job_id, source, None)
-                elif plan.stack == "node":
+                if plan.stack == "node":
                     plan = await resolve_node_runtime(source, plan)
             if (plan.mode == "static" and not job.get("runtime_attempted")
                     and not (plan.install or plan.build or plan.setup or plan.package_manager or plan.edits)):
@@ -700,7 +698,7 @@ class AppBuilds:
 
     async def _ask(self, job_id: str, source: Path, prior: BuildPlan | None, error: str = "", research: str = "") -> BuildPlan:
         job = self.read(job_id)
-        options = {}
+        options = {"workspace_member": member} if (member := job.get("workspace_member")) else {}
         for used in range(job["model_calls"], MAX_MODEL_CALLS):
             self.update(job_id, model_calls=used + 1)
             try:

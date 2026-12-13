@@ -254,15 +254,21 @@ async def _stage_archive(
 
 
 def _workspace_scope(root: Path, directory: Path) -> tuple[Path, str]:
-    from .plan import detect_plan
+    from .plan import detect_plan, workspace_stack
 
+    declared = None
     if directory.is_dir() and not (directory / "autoyou.app.json").is_file():
         for ancestor in directory.parents:
             if not ancestor.is_relative_to(root):
                 break
-            member = directory.relative_to(ancestor).as_posix()
-            if detect_plan(ancestor, workspace_member=member):
-                return ancestor, member
+            if workspace_stack(ancestor, directory):
+                member = directory.relative_to(ancestor).as_posix()
+                if detect_plan(ancestor, workspace_member=member):
+                    return ancestor, member
+                if declared is None:
+                    declared = ancestor, member
+    if declared and detect_plan(directory) is None:
+        return declared
     return directory, ""
 
 

@@ -25,7 +25,9 @@ from multidict import CIMultiDict
 from starlette.websockets import WebSocketDisconnect
 from yarl import URL
 
-from autoyou_agents.app_builder_agent import broker, browser_assets, builds, node_runtime, public_https, runner as runtime, source
+from autoyou_agents.app_builder_agent import (
+    broker, browser_assets, builds, node_runtime, public_https, repository, runner as runtime, source,
+)
 from autoyou_agents.app_builder_agent.builds import research_failure
 from autoyou_agents.app_builder_agent.container_plan import ContainerPlan, published_app_environment, published_app_secrets
 from autoyou_agents.app_builder_agent.fastapi_project import credentials as fastapi_credentials
@@ -2826,6 +2828,67 @@ async def test_planner_reuses_the_chat_models_window_and_retains_diagnostics(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["valid", "wrong_member", "mislabeled_runtime", "workspace_relative_script", "app_relative_script"])
+async def test_model_plans_the_linked_workspace_app_from_its_own_readme(tmp_path, monkeypatch, case):
+    from autoyou_agents import model_config
+    from shared import ollama_gateway
+
+    selected = tmp_path / "apps/site"
+    sibling = tmp_path / "apps/other"
+    for member in (selected, sibling):
+        member.mkdir(parents=True)
+        (member / "package.json").write_text('{"name":"' + member.name + '"}', encoding="ascii")
+    (tmp_path / "package.json").write_text('{"private":true,"packageManager":"pnpm@10.33.0"}', encoding="ascii")
+    (tmp_path / ".node-version").write_text("24.13.0\n", encoding="ascii")
+    (tmp_path / "pnpm-workspace.yaml").write_text('packages: ["apps/*"]\n', encoding="ascii")
+    (tmp_path / "pnpm-lock.yaml").write_text('lockfileVersion: "9.0"\n', encoding="ascii")
+    (tmp_path / "README.md").write_text("## Start\nRun `pnpm run start-other`.\n", encoding="ascii")
+    (selected / "README.md").write_text("## Start\nRun `pnpm run serve-local` to start the HTTP server.\n", encoding="ascii")
+    script = "apps/site/server.cjs"
+    if case in {"workspace_relative_script", "app_relative_script"}:
+        (tmp_path / script).touch()
+    if case == "app_relative_script":
+        (selected / script).parent.mkdir(parents=True)
+        (selected / script).touch()
+
+    async def probe(_base):
+        return {"models": ["synthetic:3b"]}
+
+    async def chat(**request):
+        notes = request["messages"][-1]["content"]
+        assert "apps/site" in notes and "pnpm run serve-local" in notes
+        assert "pnpm run start-other" not in notes
+        payload = {"stack": "node", "mode": "web", "port": 8000,
+                   "run": {"program": "pnpm", "args": ["run", "serve-local"]}, "install": None}
+        if case == "wrong_member":
+            payload["workdir"] = "apps/other"
+        if case == "mislabeled_runtime":
+            payload.update(stack="python", mode="cli", runtime_version="3.12")
+        if case in {"workspace_relative_script", "app_relative_script"}:
+            payload["run"] = {"program": "node", "args": [script, "--quiet"]}
+        return {"response": json.dumps(payload)}
+
+    monkeypatch.setattr(model_config, "resolve_ollama_num_ctx", lambda _: (2048, "fixture"))
+    monkeypatch.setattr(ollama_gateway, "probe_ollama", probe)
+    monkeypatch.setattr(ollama_gateway, "call_ollama_gateway", chat)
+    if case == "wrong_member":
+        with pytest.raises(InvalidModelPlan, match="selected workspace app"):
+            await suggested_plan(tmp_path, None, workspace_member="apps/site")
+    else:
+        plan = await suggested_plan(tmp_path, None, workspace_member="apps/site")
+        assert plan.stack == "node" and plan.mode == "web"
+        assert plan.workdir == "apps/site" and plan.install_workdir == "."
+        assert plan.package_manager == "pnpm@10.33.0" and plan.install == ["pnpm", "install", "--frozen-lockfile"]
+        if case == "workspace_relative_script":
+            assert plan.run == ["node", "server.cjs", "--quiet"]
+        elif case == "app_relative_script":
+            assert plan.run == ["node", script, "--quiet"]
+        else:
+            assert plan.run == ["pnpm", "run", "serve-local"]
+        assert plan.auto_port and plan.runtime_version == "24.13.0"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pin", ["", "npm@10.8.2", "pnpm@10.33.0"])
 async def test_runtime_repair_preserves_the_existing_package_manager_pin(tmp_path, monkeypatch, pin):
     from autoyou_agents import model_config
@@ -4149,14 +4212,54 @@ def test_repository_folder_saves_the_longest_ref_and_scopes_dependencies(tmp_pat
         assert calls == list(responses)
 
 
+@pytest.mark.parametrize("files", [
+    {"package.json": '{"private":true,"workspaces":["apps/*"]}',
+     "apps/selected/package.json": '{"name":"selected"}'},
+    {"pyproject.toml": '[tool.uv.workspace]\nmembers = ["apps/*"]', "uv.lock": "version = 1",
+     "apps/selected/pyproject.toml": '[project]\nname = "selected"\nversion = "1.0.0"'},
+    {"pom.xml": "<project><packaging>pom</packaging><modules><module>apps/selected</module></modules></project>",
+     "apps/selected/pom.xml": "<project><artifactId>selected</artifactId></project>"},
+])
+def test_declared_workspaces_are_retained_before_a_launch_plan_is_known(tmp_path, files):
+    for name, contents in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding="ascii")
+    selected = tmp_path / "apps/selected"
+    assert detect_plan(tmp_path, workspace_member="apps/selected") is None
+    assert repository._workspace_scope(tmp_path, selected) == (tmp_path, "apps/selected")
+
+    index = selected / "index.html"
+    index.write_text("<h1>Standalone site</h1>", encoding="ascii")
+    assert repository._workspace_scope(tmp_path, selected) == (selected, "")
+    index.unlink()
+    (selected / "autoyou.app.json").write_text("{}", encoding="ascii")
+    assert repository._workspace_scope(tmp_path, selected) == (selected, "")
+
+
+def test_explicit_workspace_member_selection_works_with_many_siblings(tmp_path):
+    (tmp_path / "package.json").write_text('{"private":true,"workspaces":["apps/*","!apps/ignored"]}', encoding="ascii")
+    for name in [*(str(index) for index in range(75)), "selected", "ignored"]:
+        folder = tmp_path / "apps" / name
+        folder.mkdir(parents=True)
+        (folder / "package.json").write_text('{"scripts":{"start":"node app.cjs"}}', encoding="ascii")
+    assert detect_plan(tmp_path) is None
+    assert detect_plan(tmp_path, workspace_member="apps/selected").workdir == "apps/selected"
+    assert detect_plan(tmp_path, workspace_member="apps/ignored") is None
+    assert repository._workspace_scope(tmp_path, tmp_path / "apps/selected") == (tmp_path, "apps/selected")
+
+
 @pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
-def test_repository_folder_builds_the_selected_workspace_member(tmp_path, monkeypatch):
+@pytest.mark.parametrize("needs_model", [False, True])
+def test_repository_folder_builds_the_selected_workspace_member(tmp_path, monkeypatch, needs_model):
     archive = repository_archive("workspace-fixture", "d" * 40, {
         "package.json": '{"name":"fixture","private":true,"workspaces":["apps/*","packages/*"]}',
         "apps/other/package.json": '{"name":"other","scripts":{"start":"node -e \'process.exit(1)\'"}}',
         "apps/selected/package.json": json.dumps({
-            "name": "selected", "scripts": {"start": "node server.cjs"}, "dependencies": {"fixture-shared": "1.0.0"},
+            "name": "selected", "scripts": {"serve-local" if needs_model else "start": "node server.cjs"},
+            "dependencies": {"fixture-shared": "1.0.0"},
         }),
+        "apps/selected/README.md": "## Run locally\nUse `npm run serve-local`.\n" if needs_model else "Run `npm start`.",
         "apps/selected/server.cjs": '''const http = require('node:http');
 const shared = require('fixture-shared');
 http.createServer((req, res) => {
@@ -4186,6 +4289,22 @@ http.createServer((req, res) => {
     monkeypatch.setattr(source, "open_public_https", https)
     monkeypatch.delenv(source.GITHUB_TOKEN_ENV, raising=False)
     monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+    if needs_model:
+        from shared import ollama_gateway
+
+        async def probe(_base):
+            return {"models": ["synthetic:3b"]}
+
+        async def chat(**request):
+            assert "apps/selected" in request["messages"][-1]["content"]
+            return {"response": json.dumps({
+                "stack": "node", "mode": "web", "port": 8000, "install": None,
+                "run": {"program": "npm", "args": ["run", "serve-local"]},
+            })}
+
+        monkeypatch.setattr(builds, "suggested_plan", suggested_plan)
+        monkeypatch.setattr(ollama_gateway, "probe_ollama", probe)
+        monkeypatch.setattr(ollama_gateway, "call_ollama_gateway", chat)
     manager = builds.AppBuilds(tmp_path / "builds")
     with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
         link = "https://github.com/example/workspace/tree/main/apps/selected"
@@ -4195,17 +4314,18 @@ http.createServer((req, res) => {
         path = f"/api/builds/{job_id}"
         try:
             job = wait_ready(client, path, seconds=180)
-            assert job["model_calls"] == 0 and client.get(path + "/verify").json() == {"ready": True}
+            assert job["model_calls"] == int(needs_model) and client.get(path + "/verify").json() == {"ready": True}
             record = manager.read(job_id)
             assert record["source_directory"] == "workspace-fixture" and record["workspace_member"] == "apps/selected"
             assert record["plan"]["install_workdir"] == "."
             runner = DockerRunner(job_id)
             for restart in (False, True):
                 if restart:
-                    runner.docker("stop", "--time", "2", runner.name)
+                    runner.docker("rm", "-f", runner.name)
                     monkeypatch.setattr(DockerRunner, "prepare", lambda *_args: pytest.fail("The workspace rebuilt during recovery"))
                     assert client.post(path + "/restart").status_code == 202
                     job = wait_ready(client, path)
+                    assert job["model_calls"] == 0
                 shell = client.get(job["launch_path"].removeprefix("/agent/app_builder_agent"))
                 preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
                 assert "Shared workspace package" in client.get(preview).text

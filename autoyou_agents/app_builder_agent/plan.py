@@ -159,6 +159,8 @@ README_WEB_APP = r"(?:https?|web)[ \t]+(?:server|app(?:lication)?)"
 README_WEB_SERVER = re.compile(
     r"\b(?:https?|web)\s+(?:server|app(?:lication)?)\s+(?:listens|binds|serves|runs)\s+(?:on|at)\s+"
     r"(?:localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b|\[::\]|(?:port\s+)?\d{4,5}\b)"
+    r"|^[ \t]*(?:[-*+][ \t]+)?(?:run|execute)[ \t]+[^\n]{1,220}?[ \t]+to[ \t]+(?:start|run|launch)[ \t]+"
+    rf"(?:the[ \t]+)?{README_WEB_APP}\b"
     r"|^[ \t]*#{1,6}[ \t]+(?:start(?:ing)?|run(?:ning)?|launch(?:ing)?)[ \t]+(?:the[ \t]+)?"
     rf"(?:(?:local|development)[ \t]+)?{README_WEB_APP}[ \t]*#*[ \t]*\r?$"
     r"|^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:to[ \t]+)?(?:start|run|launch)[ \t]+(?:the[ \t]+)?"
@@ -1059,9 +1061,14 @@ async def retry_node_runtime(source: Path, plan: BuildPlan, output: str) -> str:
     return version if version != current else ""
 
 
-def _workspace_directories(source: Path, patterns: object, manifest: str) -> list[Path]:
+def _workspace_directories(source: Path, patterns: object, manifest: str, member: Path | None = None) -> list[Path]:
     if not isinstance(patterns, list) or not 0 < len(patterns) <= 32:
         return []
+    member_path = None
+    if member is not None:
+        if not member.is_relative_to(source) or not (member / manifest).is_file():
+            return []
+        member_path = member.relative_to(source)
     included, excluded = set(), set()
     for pattern in patterns:
         if not isinstance(pattern, str):
@@ -1070,6 +1077,10 @@ def _workspace_directories(source: Path, patterns: object, manifest: str) -> lis
         if not WORKSPACE_PATTERN.fullmatch(relative):
             return []
         matches = excluded if pattern.startswith("!") else included
+        if member is not None and member_path is not None:
+            if len(member_path.parts) == len(Path(relative).parts) and member_path.match(relative):
+                matches.add(member)
+            continue
         for path in source.glob(relative):
             if (path / manifest).is_file():
                 matches.add(path)
@@ -1078,7 +1089,7 @@ def _workspace_directories(source: Path, patterns: object, manifest: str) -> lis
     return sorted(included - excluded)
 
 
-def _workspace_packages(source: Path, package: dict, manager: str) -> list[tuple[Path, dict]]:
+def _workspace_packages(source: Path, package: dict, manager: str, member: Path | None = None) -> list[tuple[Path, dict]]:
     if manager == "pnpm":
         patterns = read_yaml_mapping(source / "pnpm-workspace.yaml").get("packages")
     else:
@@ -1086,14 +1097,14 @@ def _workspace_packages(source: Path, package: dict, manager: str) -> list[tuple
         if isinstance(patterns, dict):
             patterns = patterns.get("packages")
     packages = []
-    for path in _workspace_directories(source, patterns, "package.json"):
+    for path in _workspace_directories(source, patterns, "package.json", member):
         metadata = _json_file(path / "package.json")
         if isinstance(metadata, dict):
             packages.append((path, metadata))
     return packages
 
 
-def _uv_workspace_directories(source: Path, metadata: dict) -> list[Path]:
+def _uv_workspace_directories(source: Path, metadata: dict, member: Path | None = None) -> list[Path]:
     tool = metadata.get("tool")
     settings = tool.get("uv") if isinstance(tool, dict) else None
     workspace = settings.get("workspace") if isinstance(settings, dict) else None
@@ -1103,7 +1114,7 @@ def _uv_workspace_directories(source: Path, metadata: dict) -> list[Path]:
     excluded = workspace.get("exclude", [])
     if not isinstance(members, list) or not isinstance(excluded, list) or any(not isinstance(item, str) for item in excluded):
         return []
-    return _workspace_directories(source, [*members, *(f"!{item}" for item in excluded)], "pyproject.toml")
+    return _workspace_directories(source, [*members, *(f"!{item}" for item in excluded)], "pyproject.toml", member)
 
 
 def _uv_package_install(metadata: dict) -> list[str]:
@@ -1265,8 +1276,7 @@ def _node_plan(source: Path, package: dict, member: Path | None = None) -> Build
         return None
     if member is None and (plan := _node_app_plan(source, source, package, pin, package)):
         return plan
-    workspaces = _workspace_packages(source, package, pin.partition("@")[0] or "npm")
-    candidates = [(path, metadata) for path, metadata in workspaces if member is None or path == member]
+    candidates = _workspace_packages(source, package, pin.partition("@")[0] or "npm", member)
     plans = [plan for path, metadata in candidates
              if (plan := _node_app_plan(source, path, metadata, pin, package))]
     if plans:
@@ -1578,8 +1588,8 @@ def _maven_plan(source: Path, member: Path | None = None) -> BuildPlan | None:
 
 def _uv_workspace_plan(source: Path, metadata: dict, member: Path | None = None) -> BuildPlan | None:
     candidates = []
-    for directory in _uv_workspace_directories(source, metadata):
-        if (member is not None and directory != member) or (directory / "autoyou.app.json").is_file():
+    for directory in _uv_workspace_directories(source, metadata, member):
+        if (directory / "autoyou.app.json").is_file():
             continue
         install = _uv_package_install(_python_metadata(directory))
         if not install:
@@ -1596,6 +1606,22 @@ def _uv_workspace_plan(source: Path, metadata: dict, member: Path | None = None)
             if len(candidates) > 1:
                 return None
     return candidates[0] if candidates else None
+
+
+def workspace_stack(source: Path, member: Path) -> str:
+    """Identify a declared workspace member independently of its launch command."""
+    package = _json_file(source / "package.json")
+    if isinstance(package, dict):
+        pin = _node_package_manager(source, package)
+        if pin is not None:
+            manager = pin.partition("@")[0] or "npm"
+            if _workspace_packages(source, package, manager, member):
+                return "node"
+    if (source / "uv.lock").is_file() and _uv_workspace_directories(source, _python_metadata(source), member):
+        return "python"
+    if (source / "pom.xml").is_file() and member != source and member in _maven_projects(source):
+        return "java"
+    return ""
 
 
 def detect_plan(source: Path, *, workspace_member: str = "") -> BuildPlan | None:
@@ -1900,7 +1926,7 @@ def _ollama_model() -> str:
 
 
 async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "", research: str = "",
-                         *, prefer_source_edits: bool = True) -> BuildPlan:
+                         *, prefer_source_edits: bool = True, workspace_member: str = "") -> BuildPlan:
     from autoyou_agents.litellm_ollama_adapter import fit_messages_to_context_window
     from autoyou_agents.model_config import resolve_ollama_num_ctx
     from autoyou_agents.shared_tools.builder_suite import resolve_builder_suite_ollama_model
@@ -1908,30 +1934,42 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
     from shared.ollama_capabilities import resolve_installed_ollama_model
     from shared.ollama_gateway import call_ollama_gateway, probe_ollama
 
-    files = sorted(source.iterdir())
-    readme = next((path for path in files if path.name.lower() in README_NAMES and path.is_file()), None)
-    context: dict[str, object] = {path.name: read_text(path, 1600) for path in files
+    project = source.joinpath(*relative_parts(workspace_member)) if workspace_member else source
+    workspace = workspace_stack(source, project) if workspace_member else ""
+    if workspace_member and not workspace:
+        raise BuildError("The selected app is no longer a declared member of its saved workspace.")
+    files = sorted(project.iterdir())
+    readme = _readme(project) or (_readme(source) if workspace_member else None)
+    context: dict[str, object] = {path.relative_to(source).as_posix(): read_text(path, 1600) for path in files
                                   if path.name.lower() in DOCUMENT_NAMES and path.is_file()}
-    compose = next((source / name for name in COMPOSE_FILES if (source / name).is_file()), None)
+    if workspace_member:
+        context.update({path.name: read_text(path, 1600) for path in sorted(source.iterdir())
+                        if path.name.lower() in DOCUMENT_NAMES and path.is_file()})
+    compose = next((folder / name for folder in dict.fromkeys((project, source))
+                    for name in COMPOSE_FILES if (folder / name).is_file()), None)
     if compose:
-        context[compose.name] = read_text(compose, 1600)
-    dotnet_projects = sorted(path for path in source.rglob("*.*proj") if path.suffix.lower() in DOTNET_PROJECT_TYPES)
+        context[compose.relative_to(source).as_posix()] = read_text(compose, 1600)
+    dotnet_projects = sorted(path for path in project.rglob("*.*proj") if path.suffix.lower() in DOTNET_PROJECT_TYPES)
     context.update({path.relative_to(source).as_posix(): read_text(path, 1000)
                     for path in dotnet_projects[:4] if path.is_file()})
     package = _json_file(source / "package.json")
     pin = ""
     if isinstance(package, dict):
         pin = _node_package_manager(source, package)
+        members = _workspace_packages(source, package, (pin or "").partition("@")[0] or "npm",
+                                      project if workspace_member else None)
         context["Node build metadata"] = {
             "package_manager": pin,
             "lockfiles": [name for name in NODE_LOCKS if (source / name).is_file()],
             "workspaces": [
                 {"directory": path.relative_to(source).as_posix(),
                  "scripts": excerpt_text(json.dumps(metadata.get("scripts", {}), ensure_ascii=False), 240)}
-                for path, metadata in _workspace_packages(source, package, (pin or "").partition("@")[0] or "npm")[:6]
+                for path, metadata in members[:6]
             ],
         }
-    discovered = discover_services(source)
+    discovered = discover_services(project)
+    if workspace_member and not discovered:
+        discovered = discover_services(source)
     if discovered:
         context["Managed database dependencies"] = [asdict(service) for service in discovered]
     setup = _readme_setup(readme) if readme else ""
@@ -1985,6 +2023,13 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
         )
     if prior is not None and prior.stack in NATIVE_IMAGE_PATTERNS:
         prompt += " For Python, Node, and Rust, native_toolchain selects the Linux runtime with compilers and development libraries."
+    if workspace_member:
+        prompt = (
+            f"The selected app belongs to a declared {workspace} workspace. Use the selected app for workdir. "
+            "Build, setup, and run paths are relative to workdir. "
+            "Install shared dependencies at the workspace root.\n"
+            + prompt
+        )
     if compose or (prior and prior.frontend):
         prompt += (" For a documented Node build with a separate HTTP API, use frontend.workdir, build, and directory. "
                    "Set frontend.api_prefix to the local mount with a trailing slash, such as /api/. "
@@ -2032,7 +2077,7 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
         user_content = "Build diagnostics\n" + json.dumps(diagnostics, ensure_ascii=False)
         response_format = SOURCE_REPAIR_FORMAT
     else:
-        user_content = (
+        user_content = (f"Selected workspace app: {json.dumps(workspace_member)}\n" if workspace_member else "") + (
             "Build diagnostics\n" + json.dumps(diagnostics, ensure_ascii=False)
             + "\nREADME\n" + setup
             + "\nProject files\n" + json.dumps([path.name for path in files[:80]], ensure_ascii=False)
@@ -2104,6 +2149,12 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
                 if command is None:
                     continue
                 payload[field] = _model_command(command, field)
+            if prior is None and workspace and (run := payload.get("run")) and isinstance(run[0], str):
+                # A small model can label a usable command with the wrong runtime.
+                stack = payload.get("stack")
+                if isinstance(stack, str) and run[0] in EXECUTABLES[workspace] and run[0] not in EXECUTABLES.get(stack, ()):
+                    payload["stack"] = workspace
+                    payload.pop("runtime_version", None)
             if isinstance(frontend := payload.get("frontend"), dict):
                 for field in ("install", "build"):
                     if frontend.get(field) is not None:
@@ -2115,6 +2166,24 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
                 if not isinstance(setup_commands, list) or len(setup_commands) > MAX_SETUP_COMMANDS:
                     raise BuildError("Use up to four commands for project setup.")
                 payload["setup"] = [_model_command(command, "setup") for command in setup_commands]
+            if prior is None and workspace_member:
+                payload.setdefault("workdir", workspace_member)
+                if payload.get("stack") == workspace == "node" and pin is not None:
+                    manager, _, version = pin.partition("@")
+                    manager = manager or "npm"
+                    payload["package_manager"] = pin
+                    payload["install_workdir"] = "."
+                    if not payload.get("install") or payload["install"][0] != manager:
+                        payload["install"] = _node_install(source, manager, version)
+                    if not payload.get("runtime_version") and isinstance(package, dict):
+                        runtime, ranges = _node_runtime_settings(project, _json_file(project / "package.json"), source, package)
+                        payload["runtime_version"] = runtime or planned_node_version(ranges or (), VERSIONS["node"])
+                elif payload.get("stack") == workspace == "python" and not payload.get("install"):
+                    if install := _uv_package_install(_python_metadata(project)):
+                        payload["install"] = install
+                        payload.setdefault("install_workdir", ".")
+                if mode == "web" and payload.get("stack") not in ("php", "container"):
+                    payload.setdefault("auto_port", True)
             if prior is not None:
                 if prior.edits and isinstance(payload.get("edits"), list):
                     payload["edits"] = [*(asdict(edit) for edit in prior.edits), *payload["edits"]]
@@ -2125,6 +2194,10 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
                     payload.setdefault("native_toolchain", False)
                 payload = {**prior.to_dict(), **payload}
         plan = BuildPlan.parse(payload, source)
+        if workspace_member:
+            if not (source / plan.workdir).is_relative_to(project):
+                raise BuildError("Use the selected workspace app as the plan's working directory.")
+            _normalize_workspace_run(source, plan)
         if plan.mode == "static" and not (plan.install or plan.build or plan.setup or plan.package_manager):
             plan.directory = _model_static_directory(source / plan.workdir, plan.directory, plan.health_path)
         elif plan.mode != "static" and plan.services is None:
@@ -2136,6 +2209,23 @@ async def suggested_plan(source: Path, prior: BuildPlan | None, error: str = "",
         raise InvalidModelPlan(str(exc)) from exc
     except ValueError as exc:
         raise InvalidModelPlan("The build plan must be one complete JSON object.") from exc
+
+
+def _normalize_workspace_run(source: Path, plan: BuildPlan) -> None:
+    run = plan.run
+    if not run or len(run) < 2 or run[0] not in {"node", "python", "python3"}:
+        return
+    path = run[1].removeprefix("./")
+    relative = path.removeprefix(f"{plan.workdir}/")
+    if not relative or relative == path:
+        return
+    try:
+        relative_parts(relative)
+    except BuildError:
+        return
+    # Keep an existing app-relative entry point when both paths are valid.
+    if (source / path).is_file() and not (source / plan.workdir / path).exists():
+        run[1] = f"./{relative}" if relative.startswith("-") else relative
 
 
 def _model_static_directory(workdir: Path, directory: str, health_path: str) -> str:
