@@ -1811,6 +1811,65 @@ def test_node_workspace_discovery_requires_one_runnable_package(tmp_path):
     assert detect_plan(tmp_path) is None
 
 
+@pytest.mark.parametrize("declaration,entry,manager", [
+    ("cli.mjs", "cli.mjs", ""),
+    ({"fixture-command": "cli.mjs", "alias": "./cli.mjs"}, "cli.mjs", "yarn@4.18.0"),
+    ({"fixture-command": "cli.mjs", "other-command": "other.mjs"}, "cli.mjs", "pnpm@10.33.0"),
+    ({"fixture-command": "bin/fixture command"}, "bin/fixture command", ""),
+])
+def test_node_console_uses_the_declared_javascript_command(tmp_path, declaration, entry, manager):
+    manifest = {"name": "@autoyou-fixture/fixture-command", "bin": declaration}
+    if manager:
+        manifest["packageManager"] = manager
+    (tmp_path / "package.json").write_text(json.dumps(manifest), encoding="ascii")
+    file = tmp_path / entry
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text('#!/usr/bin/env node\nconsole.log("fixture command");\n', encoding="ascii")
+
+    plan = detect_plan(tmp_path)
+    assert plan.mode == "cli"
+    prefix = ["yarn", "node"] if manager.startswith("yarn@") else ["node"]
+    assert plan.run == [*prefix, "./" + entry]
+    assert BuildPlan.parse(plan.to_dict(), tmp_path).package_manager == manager
+
+
+@pytest.mark.parametrize("declaration", [
+    {"one": "one.mjs", "two": "two.mjs"}, "../cli.mjs", "C:/cli.mjs", "missing.mjs",
+    "\ud800.mjs", "shell.js", "extensionless",
+])
+def test_node_console_skips_ambiguous_invalid_or_non_node_commands(tmp_path, declaration):
+    manifest = {"name": "fixture-command", "bin": declaration}
+    (tmp_path / "package.json").write_text(json.dumps(manifest), encoding="ascii")
+    (tmp_path / "shell.js").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    (tmp_path / "extensionless").write_text("exit 0\n", encoding="ascii")
+    for name in ("one.mjs", "two.mjs"):
+        (tmp_path / name).write_text('console.log("fixture command");\n', encoding="ascii")
+
+    assert detect_plan(tmp_path) is None
+
+
+def test_node_console_fallback_preserves_web_plans_and_explicit_workspace_selection(tmp_path):
+    (tmp_path / "package.json").write_text('{"private":true,"workspaces":["apps/*"]}', encoding="ascii")
+    tool = tmp_path / "apps" / "tool"
+    tool.mkdir(parents=True)
+    (tool / "package.json").write_text('{"bin":"dist/cli.mjs","scripts":{"build":"node build.mjs"}}', encoding="ascii")
+    assert detect_plan(tmp_path).mode == "cli"
+
+    for name in ("portal", "second"):
+        site = tmp_path / "apps" / name
+        site.mkdir()
+        (site / "package.json").write_text('{"scripts":{"start":"node server.js"}}', encoding="ascii")
+        if name == "portal":
+            assert detect_plan(tmp_path).mode == "web"
+    assert detect_plan(tmp_path) is None
+
+    plan = detect_plan(tmp_path, workspace_member="apps/tool")
+    assert plan.mode == "cli" and plan.run == ["node", "./dist/cli.mjs"]
+    assert plan.workdir == "apps/tool" and plan.install_workdir == "."
+    (tool / "README.md").write_text("## Start the web server\n", encoding="ascii")
+    assert detect_plan(tmp_path, workspace_member="apps/tool") is None
+
+
 @pytest.mark.parametrize("pin", ["", "pnpm@latest", "pnpm@https://example.test/tool.tgz", "yarn@4.18.0", "pnpm@10.33.0+sha224.1"])
 def test_node_plan_requires_a_matching_exact_tool_version(pin):
     with pytest.raises(source.BuildError, match="package.manager"):
@@ -4862,6 +4921,59 @@ def test_python_console_project_opens_and_restores_without_ollama(tmp_path, monk
             runner.docker("stop", runner.name)
             assert client.post(path + "/restart").status_code == 202
             assert wait_ready(client, path, seconds=180)["model_calls"] == 0
+            assert client.post(path + "/invoke", json={"arguments": '"restored command"'}).json() == {
+                "output": "RESTORED COMMAND",
+            }
+        finally:
+            assert client.delete(path).json() == {"removed": True}
+
+
+@pytest.mark.skipif(os.getenv("AUTOYOU_APP_BUILDER_LIVE_DOCKER") != "1", reason="requires a local Linux Docker engine")
+def test_node_console_project_builds_and_restores_without_ollama(tmp_path, monkeypatch):
+    project = tmp_path / "node-command"
+    command = project / "packages" / "command"
+    dependency = project / "packages" / "format"
+    for package in (command, dependency):
+        package.mkdir(parents=True)
+    (project / "package.json").write_text('{"private":true,"workspaces":["packages/*"]}', encoding="ascii")
+    (command / "package.json").write_text(json.dumps({
+        "name": "autoyou-fixture-command", "version": "1.0.0", "bin": "dist/cli.mjs",
+        "scripts": {"build": "node build.mjs"}, "dependencies": {"autoyou-fixture-format": "1.0.0"},
+    }), encoding="ascii")
+    (dependency / "package.json").write_text(json.dumps({
+        "name": "autoyou-fixture-format", "version": "1.0.0", "exports": "./index.mjs",
+    }), encoding="ascii")
+    (dependency / "index.mjs").write_text("export const format = (value) => value.toUpperCase();\n", encoding="ascii")
+    (command / "build.mjs").write_text(
+        'import {mkdirSync, writeFileSync} from "node:fs";\n'
+        'mkdirSync("dist", {recursive: true});\n'
+        'writeFileSync("dist/cli.mjs", `#!/usr/bin/env node\n'
+        'import {format} from "autoyou-fixture-format";\n'
+        'const value = process.argv[2];\n'
+        'console.log(value === "--help" ? "Usage: fixture-command TEXT" : format(value));\n'
+        '`);\n', encoding="ascii",
+    )
+    manager = builds.AppBuilds(tmp_path / "builds")
+    monkeypatch.setattr(website, "_describe_chat_auth_state", lambda *_: {"authenticated": True})
+
+    with TestClient(website.create_app(manager)) as client:
+        created = client.post("/api/builds", json={"kind": "folder", "source": str(project)})
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        path = f"/api/builds/{job_id}"
+        try:
+            assert wait_ready(client, path, seconds=180)["model_calls"] == 0
+            assert 'id="run-form"' in client.get(f"/apps/{job_id}/").text
+            assert client.get(path + "/verify").json() == {"ready": True}
+            assert client.post(path + "/invoke", json={"arguments": '"hello from node"'}).json() == {
+                "output": "HELLO FROM NODE",
+            }
+            saved = manager.read(job_id)["prepared_build"]["archive"]
+            runner = DockerRunner(job_id)
+            runner.docker("rm", "-f", runner.name)
+            assert client.post(path + "/restart").status_code == 202
+            assert wait_ready(client, path, seconds=180)["model_calls"] == 0
+            assert manager.read(job_id)["prepared_build"]["archive"] == saved
             assert client.post(path + "/invoke", json={"arguments": '"restored command"'}).json() == {
                 "output": "RESTORED COMMAND",
             }

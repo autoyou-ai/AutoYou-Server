@@ -23,6 +23,8 @@ If the full repository exceeds the import limits, App Builder retries the linked
 
 For JavaScript commands using pnpm, Yarn, or Bun, set `package_manager` to the repository's exact pin, such as `pnpm@10.33.0`. Include the pin's checksum when the repository declares one. For a workspace, set `install_workdir` to the dependency installation directory when it differs from `workdir`. For example, use `"."` for installation at the repository root and `"apps/web"` to build and run the app.
 
+For a JavaScript package with a declared `bin` entry, App Builder can verify `--help` and expose the command in a private form. In a supplied plan, set `mode` to `cli` and use a command such as `["node", "./bin/cli.mjs"]` for `run`. With Yarn, use `["yarn", "node", "./bin/cli.mjs"]` so dependencies resolve in Plug'n'Play projects.
+
 For Python projects with `uv.lock`, use `["uv", "sync", "--locked", "--no-dev"]` for `install` and run `python` directly from the prepared environment. For an app in a uv workspace, add `"--package"` and the member's project name to `install`, set `install_workdir` to `"."`, and set `workdir` to the member directory.
 
 For Python projects with `poetry.lock`, use `["poetry", "sync", "--only", "main", "--no-interaction", "--no-ansi"]` for `install` and run `python` directly from the prepared environment.

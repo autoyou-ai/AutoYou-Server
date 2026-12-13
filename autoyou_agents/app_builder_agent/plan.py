@@ -167,6 +167,8 @@ README_WEB_SERVER = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 NODE_MIGRATIONS = {"migrate", "db:migrate", "db:deploy", "migrate:deploy"}
+NODE_SCRIPT_SUFFIXES = {".js", ".cjs", ".mjs"}
+NODE_SHEBANG = re.compile(r"#![ \t]*(?:/usr/bin/env[ \t]+|/(?:usr/(?:local/)?)?bin/)node[ \t]*")
 NPM_LIFECYCLE = ("preinstall", "install", "postinstall", "prepare", "prebuild", "build", "postbuild", "prestart", "start")
 README_NODE_RUN = re.compile(
     r"(?m)(?:^[ \t]*(?:\$[ \t]+)?|`)((?:npm[ \t]+run)|pnpm|yarn)[ \t]+(?:run[ \t]+)?"
@@ -1112,22 +1114,70 @@ def _uv_package_install(metadata: dict) -> list[str]:
     return []
 
 
-def _node_app_plan(root: Path, source: Path, package: dict, pin: str, root_package: dict) -> BuildPlan | None:
+def _node_console_entry(source: Path, package: dict, has_build: bool) -> str:
+    executable = package.get("bin")
+    if isinstance(executable, dict):
+        if not executable or any(not isinstance(value, str) or not value for value in executable.values()):
+            return ""
+        paths = {value.removeprefix("./") for value in executable.values()}
+        if len(paths) == 1:
+            (executable,) = paths
+        else:
+            # npm exec uses the unscoped package name to disambiguate distinct commands.
+            name = package.get("name")
+            executable = executable.get(name.rsplit("/", 1)[-1]) if isinstance(name, str) else None
+    if not isinstance(executable, str):
+        return ""
+
+    relative = executable.removeprefix("./")
+    if len(relative) + 2 > MAX_ARGUMENT_LENGTH:
+        return ""
+    try:
+        entry = source.joinpath(*relative_parts(relative))
+        if not entry.resolve().is_relative_to(source.resolve()):
+            return ""
+        if entry.is_file():
+            first_line = read_text(entry, 256).partition("\n")[0].rstrip("\r")
+            if first_line.startswith("#!"):
+                return f"./{relative}" if NODE_SHEBANG.fullmatch(first_line) else ""
+        elif entry.exists() or not has_build:
+            return ""
+    except (BuildError, OSError, RuntimeError, UnicodeError):
+        return ""
+    return f"./{relative}" if entry.suffix.lower() in NODE_SCRIPT_SUFFIXES else ""
+
+
+def _node_app_plan(root: Path, source: Path, package: dict, pin: str, root_package: dict, *,
+                   console: bool = False) -> BuildPlan | None:
     scripts = package.get("scripts")
-    if not isinstance(scripts, dict):
+    if not isinstance(scripts, dict) and not console:
         return None
-    dependencies = {name for field in ("dependencies", "devDependencies")
-                    if isinstance(package.get(field), dict) for name in package[field]}
+    scripts = scripts if isinstance(scripts, dict) else {}
+    has_build = isinstance(scripts.get("build"), str)
+    entry = ""
+    if console:
+        entry = _node_console_entry(source, package, has_build and bool(scripts["build"].strip()))
+        if not entry:
+            return None
+        readme = _readme(source)
+        if readme is not None and README_WEB_SERVER.search(_readme_setup(readme)):
+            return None
+
     manager, _, version = pin.partition("@")
     manager = manager or "npm"
-    has_build = isinstance(scripts.get("build"), str)
-    start = scripts.get("start")
     workdir = source.relative_to(root).as_posix()
     runtime, ranges = _node_runtime_settings(source, package, root, root_package)
     runtime = runtime or planned_node_version(ranges or (), VERSIONS["node"])
     options = dict(workdir=workdir, install_workdir="." if workdir != "." else "", package_manager=pin,
                    install=_node_install(root, manager, version), runtime_version=runtime,
                    build=[manager, "run", "build"] if has_build else [])
+    if entry:
+        run = ["yarn", "node", entry] if manager == "yarn" else ["node", entry]
+        return BuildPlan("node", "cli", run=run, **options)
+
+    dependencies = {name for field in ("dependencies", "devDependencies")
+                    if isinstance(package.get(field), dict) for name in package[field]}
+    start = scripts.get("start")
     vite_preview = isinstance(start, str) and bool(re.match(r"^\s*vite(?:\s|$)", start))
     if "vite" in dependencies and has_build and "next" not in dependencies and (not start or vite_preview):
         return BuildPlan("node", "static", directory="dist", **options)
@@ -1147,10 +1197,17 @@ def _node_plan(source: Path, package: dict, member: Path | None = None) -> Build
         return None
     if member is None and (plan := _node_app_plan(source, source, package, pin, package)):
         return plan
-    candidates = _workspace_packages(source, package, pin.partition("@")[0] or "npm")
-    plans = [plan for path, metadata in candidates if (member is None or path == member)
-             and (plan := _node_app_plan(source, path, metadata, pin, package))]
-    return plans[0] if len(plans) == 1 else None
+    workspaces = _workspace_packages(source, package, pin.partition("@")[0] or "npm")
+    candidates = [(path, metadata) for path, metadata in workspaces if member is None or path == member]
+    plans = [plan for path, metadata in candidates
+             if (plan := _node_app_plan(source, path, metadata, pin, package))]
+    if plans:
+        return plans[0] if len(plans) == 1 else None
+    if member is None and (plan := _node_app_plan(source, source, package, pin, package, console=True)):
+        return plan
+    commands = [plan for path, metadata in candidates
+                if (plan := _node_app_plan(source, path, metadata, pin, package, console=True))]
+    return commands[0] if len(commands) == 1 else None
 
 
 def _version(path: Path, stack: str) -> str:
@@ -1719,11 +1776,11 @@ def _detect_plan(source: Path) -> BuildPlan | None:
     php = _php_plan(source, package)
     if php and php.framework:
         return php
-    if isinstance(package, dict):
-        if plan := _node_plan(source, package):
-            if php and php.mode == "web" and plan.mode == "static":
-                return php
-            return _with_native_tools(plan, deployment)
+    node = _node_plan(source, package) if isinstance(package, dict) else None
+    if node and node.mode != "cli":
+        if php and php.mode == "web" and node.mode == "static":
+            return php
+        return _with_native_tools(node, deployment)
 
     metadata = _python_metadata(source)
     install = _python_install(source, metadata)
@@ -1766,7 +1823,7 @@ def _detect_plan(source: Path) -> BuildPlan | None:
     docs = source / "docs"
     if (docs / ".nojekyll").is_file() and (docs / "index.html").is_file():
         return BuildPlan("python", "static", directory="docs")
-    return None
+    return _with_native_tools(node, deployment) if node else None
 
 
 def _ollama_model() -> str:
