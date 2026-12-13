@@ -4455,10 +4455,18 @@ http.createServer((req, res) => {
             assert client.delete(path).json() == {"removed": True}
 
 
-@pytest.mark.parametrize("result", ["ready", "private-submodule", "wrong-revision"])
+@pytest.mark.parametrize("result", [
+    "ready", "private-submodule", "wrong-revision", "approved-private-module", "approved-nested", "unrelated-root",
+    "unapproved-nested",
+])
 def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, monkeypatch, result):
-
     root_commit, module_commit, nested_commit = "a" * 40, "b" * 40, "c" * 40
+    approved = result in {"approved-private-module", "approved-nested", "unapproved-nested"}
+    private_module = approved or result == "unrelated-root"
+    private_nested = result in {"private-submodule", "approved-nested", "unapproved-nested"}
+    github_token, gitlab_token = "synthetic-test-token", "synthetic-gitlab-token"
+    access_env = "AUTOYOU_APP_BUILDER_SUBMODULE_ACCESS"
+    module_repo = "https://gitlab.com/example/tools/widget"
     root_url = "https://codeload.github.com/example/site/zip/HEAD"
     root_api = "https://api.github.com/repos/example/site/zipball"
     root_download = "https://codeload.github.com/example/site/legacy.zip/HEAD"
@@ -4466,7 +4474,14 @@ def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, mo
     module_base = "https://gitlab.com/api/v4/projects/example%2Ftools%2Fwidget/repository"
     module_url = module_base + f"/archive.zip?sha={module_commit}"
     module_tree = module_base + f"/tree?ref={module_commit}&per_page=100&page="
+    module_download = "https://archives.example.test/widget.zip?signature=archive"
+    module_lfs = module_base + f"/files/asset.bin/raw?ref={module_commit}&lfs=true"
+    lfs_download = "https://archives.example.test/asset.bin?signature=object"
+    asset = b"Private submodule asset"
     nested_url = f"https://codeload.github.com/example/shared/zip/{nested_commit}"
+    nested_api = f"https://api.github.com/repos/example/shared/zipball/{nested_commit}"
+    nested_batch = "https://github.com/example/shared.git/info/lfs/objects/batch"
+    nested_asset = "https://archives.example.test/message.js?signature=object"
     root = repository_archive("site", root_commit, {
         "README.md": "Open index.html.",
         "index.html": '<script src="/assets/vendor/extra/shared/message.js"></script><main>Fixture site</main>',
@@ -4476,6 +4491,7 @@ def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, mo
     module = repository_archive("widget", module_commit, {
         "README.md": "Widget fixture",
         ".gitmodules": '[submodule "shared"]\n  path = "extra/shared"\n  url = https://github.com/example/shared.git\n',
+        **({".gitattributes": "*.bin filter=lfs -text\n", "asset.bin": lfs_pointer(asset)} if private_module else {}),
     })
     payload = b"document.title = 'Pinned submodule fixture';"
     nested = repository_archive("shared", root_commit if result == "wrong-revision" else nested_commit, {
@@ -4489,25 +4505,48 @@ def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, mo
         root_tree: (200, {}, json.dumps({
             "truncated": False, "tree": [{"mode": "160000", "path": "assets/vendor", "sha": module_commit}],
         }).encode()),
-        module_url: (200, {}, module),
+        module_url: (302, {"Location": module_download}, b"") if private_module else (200, {}, module),
+    }
+    if approved:
+        replies.update({
+            module_download: (200, {}, module),
+            module_lfs: (302, {"Location": lfs_download}, b""),
+            lfs_download: (200, {}, asset),
+        })
+    replies.update({
         module_tree + "1&path=extra": (200, {}, json.dumps([
             {"mode": "100644", "path": f"extra/file-{index}"} for index in range(100)
         ]).encode()),
         module_tree + "2&path=extra": (200, {}, json.dumps([
             {"mode": "160000", "path": "extra/shared", "id": nested_commit},
         ]).encode()),
-        nested_url: (404, {}, b"") if result == "private-submodule" else (200, {}, nested),
-    }
-    if result == "ready":
+        nested_url: (404, {}, b"") if private_nested else (200, {}, nested),
+    })
+    ready = result in {"ready", "approved-private-module", "approved-nested"}
+    if result == "approved-nested":
+        replies.update({
+            nested_api: (200, {}, nested),
+            nested_batch: (200, {}, json.dumps({"objects": [{
+                "oid": hashlib.sha256(payload).hexdigest(), "size": len(payload),
+                "actions": {"download": {"href": nested_asset}},
+            }]}).encode()),
+            nested_asset: (200, {}, payload),
+        })
+    elif ready:
         replies[f"https://media.githubusercontent.com/media/example/shared/{nested_commit}/message.js"] = (200, {}, payload)
     calls = []
 
     @asynccontextmanager
     async def https(**_options):
         @asynccontextmanager
-        async def get(url, headers=None):
+        async def get(url, headers=None, *, json_body=None):
             calls.append((url, dict(headers or {})))
-            status, response_headers, body = replies[url]
+            if url == nested_batch:
+                assert json_body["objects"] == [{"oid": hashlib.sha256(payload).hexdigest(), "size": len(payload)}]
+            if private_module and url == module_url and not headers:
+                status, response_headers, body = 404, {}, b""
+            else:
+                status, response_headers, body = replies[url]
 
             async def chunks(_limit):
                 yield body
@@ -4517,8 +4556,14 @@ def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, mo
         yield get
 
     monkeypatch.setattr(source, "open_public_https", https)
-    monkeypatch.setenv(source.GITHUB_TOKEN_ENV, "synthetic-test-token")
-    monkeypatch.setenv(source.GITLAB_TOKEN_ENV, "synthetic-gitlab-token")
+    monkeypatch.setenv(source.GITHUB_TOKEN_ENV, github_token)
+    monkeypatch.setenv(source.GITLAB_TOKEN_ENV, gitlab_token)
+    monkeypatch.delenv(access_env, raising=False)
+    if private_module:
+        permitted_root = "https://GitHub.com/Example/Site.git" if approved else "https://github.com/example/other"
+        nested_repo = "https://github.com/example/shared"
+        dependencies = [module_repo, nested_repo] if result == "approved-nested" else [module_repo]
+        monkeypatch.setenv(access_env, json.dumps({permitted_root: dependencies, module_repo: [nested_repo]}))
     monkeypatch.setattr(builds, "DockerRunner", lambda *_args, **_kwargs: pytest.fail("The static site started Docker"))
     manager = builds.AppBuilds(tmp_path / "builds")
     with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
@@ -4526,13 +4571,15 @@ def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, mo
         assert reply.status_code == 202
         job_id = reply.json()["id"]
         status_path = f"/api/builds/{job_id}"
-        if result == "ready":
+        if ready:
             job = wait_ready(client, status_path)
             assert job["mode"] == "static" and job["model_calls"] == 0
             for _ in range(2):
                 shell = client.get(f"/apps/{job_id}/")
                 preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
                 assert client.get(preview + "assets/vendor/extra/shared/message.js").content == payload
+                if approved:
+                    assert client.get(preview + "assets/vendor/asset.bin").content == asset
                 assert client.post(status_path + "/restart").status_code == 202
                 wait_ready(client, status_path)
             assert (manager.path(job_id) / "snapshot.complete").is_file()
@@ -4543,12 +4590,30 @@ def test_repository_import_saves_pinned_submodules_before_the_build(tmp_path, mo
                 if job.get("phase") in {"failed", "ready"}:
                     break
                 time.sleep(0.1)
-            assert job["phase"] == "failed" and "submodule assets/vendor/extra/shared" in job["message"]
+            denied = "assets/vendor" if result == "unrelated-root" else "assets/vendor/extra/shared"
+            assert job["phase"] == "failed" and f"submodule {denied}." in job["message"]
+            if result != "wrong-revision":
+                assert access_env in job["message"]
             assert not (manager.path(job_id) / "snapshot.complete").exists()
             assert client.get(f"/apps/{job_id}/").status_code == 404
         assert not (manager.path(job_id) / "submodule-download.bin").exists()
-        assert [url for url, _ in calls] == list(replies)
-        assert {url for url, headers in calls if headers.get("Authorization")} == {root_api, root_tree}
+        assert github_token not in json.dumps(job) and gitlab_token not in json.dumps(job)
+        expected = list(replies)
+        module_index = expected.index(module_url)
+        if approved:
+            expected.insert(module_index, module_url)
+        elif result == "unrelated-root":
+            expected = expected[:module_index + 1]
+        assert [url for url, _ in calls] == expected
+        authorized = [(url, "Bearer " + github_token) for url in (root_api, root_tree)]
+        if approved:
+            authorized.extend((url, "Bearer " + gitlab_token) for url in (
+                module_url, module_lfs, module_tree + "1&path=extra", module_tree + "2&path=extra",
+            ))
+        if result == "approved-nested":
+            basic = base64.b64encode(f"x-access-token:{github_token}".encode()).decode()
+            authorized.extend([(nested_api, "Bearer " + github_token), (nested_batch, "Basic " + basic)])
+        assert [(url, headers["Authorization"]) for url, headers in calls if "Authorization" in headers] == authorized
 
 
 @pytest.mark.parametrize(("provider", "result"), [

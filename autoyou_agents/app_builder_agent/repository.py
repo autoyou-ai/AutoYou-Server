@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import configparser
 import json
+import os
 import re
 import tempfile
 import zipfile
@@ -24,6 +25,7 @@ MAX_SUBMODULES = 24
 MAX_SUBMODULE_DEPTH = 4
 MAX_TREE_BYTES = 8 * 1024 * 1024
 GITLAB_TREE_PAGE_SIZE = 100
+SUBMODULE_ACCESS_ENV = "AUTOYOU_APP_BUILDER_SUBMODULE_ACCESS"
 COMMIT = re.compile(r"[a-f0-9]{40}")
 
 
@@ -31,6 +33,10 @@ COMMIT = re.compile(r"[a-f0-9]{40}")
 class Repository:
     host: str
     path: str
+
+    @property
+    def access_key(self) -> tuple[str, str]:
+        return self.host, self.path.lower() if self.host == "github.com" else self.path
 
     def archive(self, commit: str) -> str:
         route = "commit" if self.host == "github.com" else "-/commit"
@@ -58,6 +64,16 @@ def _archive_repository(url: str) -> Repository | None:
     return Repository("gitlab.com", unquote(parts[4]))
 
 
+def _repository_url(remote: str) -> Repository:
+    url = source.https_url(remote)
+    parts = url.path.strip("/").removesuffix(".git").split("/")
+    if (url.query or url.hostname not in {"github.com", "gitlab.com"}
+            or (len(parts) != 2 if url.hostname == "github.com" else len(parts) < 2)
+            or any(not re.fullmatch(source.REPO_COMPONENT, part) for part in parts)):
+        raise BuildError("Submodules need GitHub or GitLab repository URLs. You can also upload an initialized checkout.")
+    return Repository(url.hostname, "/".join(parts))
+
+
 def _submodule_repository(parent: Repository, remote: str) -> Repository:
     if remote.startswith(("./", "../")):
         remote = urljoin(f"https://{parent.host}/{parent.path}.git/", remote)
@@ -65,13 +81,30 @@ def _submodule_repository(parent: Repository, remote: str) -> Repository:
         remote = re.sub(r"^(?:ssh://git@|git@)(github\.com|gitlab\.com)[:/]", r"https://\1/", remote)
         if remote.startswith("git://"):
             remote = "https://" + remote.removeprefix("git://")
-    url = source.https_url(remote)
-    parts = url.path.strip("/").removesuffix(".git").split("/")
-    if (url.query or url.hostname not in {"github.com", "gitlab.com"}
-            or (len(parts) != 2 if url.hostname == "github.com" else len(parts) < 2)
-            or any(not re.fullmatch(source.REPO_COMPONENT, part) for part in parts)):
-        raise BuildError("Submodules need public GitHub or GitLab repository URLs. You can also upload an initialized checkout.")
-    return Repository(url.hostname, "/".join(parts))
+    return _repository_url(remote)
+
+
+def _authorized_submodules(root: Repository) -> set[tuple[str, str]]:
+    raw = os.getenv(SUBMODULE_ACCESS_ENV, "").strip()
+    allowed = set()
+    if not raw:
+        return allowed
+    try:
+        if len(raw) > source.MAX_METADATA_BYTES:
+            raise ValueError
+        document = json.loads(raw)
+        if not isinstance(document, dict):
+            raise ValueError
+        for url, dependencies in document.items():
+            if not isinstance(dependencies, list) or any(not isinstance(child, str) for child in dependencies):
+                raise ValueError
+            parent = _repository_url(url)
+            children = {_repository_url(child).access_key for child in dependencies}
+            if parent.access_key == root.access_key:
+                allowed.update(children)
+    except (ValueError, RecursionError) as exc:
+        raise BuildError(f"{SUBMODULE_ACCESS_ENV} must map HTTPS repository URLs to lists of permitted HTTPS repository URLs.") from exc
+    return allowed
 
 
 def _submodules(path: Path) -> dict[str, str]:
@@ -391,6 +424,7 @@ async def _stage_dependencies(
     pending = [(root, repository, root_commit, 0, headers)]
     download = archive.with_name("submodule-download.bin")
     count = 0
+    authorized = None
     while pending:
         directory, parent, revision, depth, parent_headers = pending.pop()
         modules = await asyncio.to_thread(_submodules, directory / ".gitmodules")
@@ -417,21 +451,29 @@ async def _stage_dependencies(
         pins = scoped_pins if scoped_pins is not None else await _pinned_submodules(parent, revision, set(modules), parent_headers)
         if pins and (depth >= MAX_SUBMODULE_DEPTH or count + len(pins) > MAX_SUBMODULES):
             raise BuildError("The project exceeds the pinned submodule count or nesting limit.")
+        if pins and authorized is None:
+            authorized = _authorized_submodules(repository)
         count += len(pins)
         for name, pin in sorted(pins.items()):
             child = _submodule_repository(parent, modules[name])
+            allow_credentials = child.access_key in (authorized or ())
             location = directory.joinpath(*name.split("/"))
             download.unlink(missing_ok=True)
             try:
-                # A repository can name other repositories in its metadata.
-                # Only the root URL came from the owner and can use a token.
-                await source.download_archive(
-                    child.archive(pin), download, allow_credentials=False, max_bytes=remaining_bytes,
+                # Authorization stays with the requested root across the whole
+                # dependency tree. Each child uses its own provider's token.
+                child_headers = await source.download_archive(
+                    child.archive(pin), download, allow_credentials=allow_credentials,
+                    max_bytes=remaining_bytes,
                 )
                 remaining_bytes -= download.stat().st_size
                 await asyncio.to_thread(_extract_submodule, download, tree, location, pin)
+            except ArchiveUnavailable as exc:
+                hint = (f" To grant this root access to a private submodule, set {SUBMODULE_ACCESS_ENV} on the server."
+                        if not allow_credentials and exc.status in {401, 403, 404} else "")
+                raise BuildError(f"Could not import submodule {location.relative_to(root).as_posix()}. {exc}{hint}") from exc
             except BuildError as exc:
                 raise BuildError(f"Could not import submodule {location.relative_to(root).as_posix()}. {exc}") from exc
             finally:
                 download.unlink(missing_ok=True)
-            pending.append((location, child, pin, depth + 1, None))
+            pending.append((location, child, pin, depth + 1, child_headers))
