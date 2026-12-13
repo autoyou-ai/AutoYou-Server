@@ -25,6 +25,7 @@ from .project_edits import EDITS_FORMAT, ProjectEdit, edited_files, parse_edits,
 from .services import COMPOSE_FILES, SERVICES_FORMAT, CompanionService, compose_manifest, discover_services, parse_services, render_blueprint
 from .source import BuildError, is_runtime_entry, read_yaml_mapping, relative_parts
 from .static_site import verify_static_site
+from .vite_preview import vite_build_options
 
 
 NATIVE_APP = "/work/.autoyou-app"
@@ -1237,20 +1238,11 @@ def _astro_plan(source: Path, script: str, dependencies: set[str], manager: str,
 
 def _vite_plan(source: Path, script: str, version: str, manager: str, options: dict[str, Any]) -> BuildPlan:
     plan = BuildPlan("node", "static", directory="dist", **options)
-    # Extra script arguments go to the final command. Only adapt a direct Vite build.
-    command = re.search(r"(?:^|&&)[ \t]*vite[ \t]+build(?=$|[ \t])([^&|;<>`$#\r\n]*)$", script)
-    if not command:
+    cli_options = vite_build_options(script)
+    if cli_options is None:
         return plan
+    root_arg, overrides = cli_options
     try:
-        arguments = shlex.split(command[1])
-        if any(arg.partition("=")[0] in {"--", "--ssr", "--watch", "-w"} for arg in arguments):
-            return plan
-        root_arg = arguments[0] if arguments and not arguments[0].startswith("-") else ""
-        overrides = {}
-        for argument, following in zip(arguments, [*arguments[1:], ""]):
-            flag, equals, value = argument.partition("=")
-            if flag in {"--config", "-c", "--outDir", "--base"}:
-                overrides["--config" if flag == "-c" else flag] = value if equals else following
         if "--config" in overrides:
             config_file = source / _project_directory(overrides["--config"])
             config = _javascript_config(source, "vite", config_file)

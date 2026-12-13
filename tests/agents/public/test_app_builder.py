@@ -39,6 +39,7 @@ from autoyou_agents.app_builder_agent.plan import (
 from autoyou_agents.app_builder_agent.project_edits import edited_files
 from autoyou_agents.app_builder_agent.runner import PREVIEW_NETWORK_ENV, AppEndpoint, DockerRunner
 from autoyou_agents.app_builder_agent.services import CompanionService, service_password
+from autoyou_agents.app_builder_agent.vite_preview import vite_router_config
 from autoyou_agents.app_builder_agent.website.backend import app as website
 from shared import platform_runtime
 
@@ -1672,6 +1673,36 @@ def test_vite_keeps_its_original_command_when_the_build_cannot_accept_the_base(t
     plan = detect_plan(tmp_path)
     assert plan is not None and plan.directory == "dist"
     assert plan.build == ["npm", "run", "build"]
+
+
+@pytest.mark.parametrize(("script", "router", "version", "enabled"), [
+    ("tsc -b && vite build site --config config/site.mjs", "react-router-dom", "^6.30.1", True),
+    ("vite build site --config config/site.mjs", "react-router", "^7.9.6", True),
+    ("vite build site --config config/site.mjs", "vue-router", "~4.5.1", True),
+    ("vite build site --config config/site.mjs", "react-router", "^6.30.1", False),
+    ("vite build --ssr server.ts", "react-router-dom", "^6.30.1", False),
+    ("vite build && node finish.js", "vue-router", "^4.5.1", False),
+    ("vite build site --config ../outside.mjs", "vue-router", "^4.5.1", False),
+])
+def test_vite_router_config_is_limited_to_recognized_browser_builds(tmp_path, script, router, version, enabled):
+    manifest = {"scripts": {"build": script}, "dependencies": {router: version}, "devDependencies": {"vite": "7.2.2"}}
+    argv = ["npm", "run", "build", "--", "--base", "./", "--configLoader", "native"]
+    config = vite_router_config(tmp_path, argv, "npm", json.dumps(manifest).encode("ascii"))
+    if enabled:
+        assert config is not None
+        settings = json.loads(re.search(r"const settings = (.+);", config)[1])
+        assert settings == {"routers": [router], "root": "site", "file": "config/site.mjs", "loader": "native"}
+    else:
+        assert config is None
+
+
+def test_vite_router_config_accepts_the_current_directory_with_a_supported_config_api(tmp_path):
+    manifest = {"scripts": {"build": "vite build ./"}, "dependencies": {"vue-router": "^4.5.1"}}
+    argv = ["npm", "run", "build", "--", "--base", "./"]
+    for version in ("4.0.0", "5.0.0"):
+        manifest["devDependencies"] = {"vite": version}
+        config = vite_router_config(tmp_path, argv, "npm", json.dumps(manifest).encode("ascii"))
+        assert bool(config) == (version == "5.0.0")
 
 
 @pytest.mark.parametrize("start", ["", "astro dev", "astro preview --host 0.0.0.0"])

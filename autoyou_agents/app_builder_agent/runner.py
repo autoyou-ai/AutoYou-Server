@@ -44,6 +44,7 @@ from .project_edits import ProjectEdit, edited_files
 from .services import MYSQL_SERVICES, SERVICE_VERSIONS, CompanionService, service_password
 from .source import MAX_SOURCE_BYTES, BuildError, extract_archive, project_tar
 from .static_site import verify_static_site
+from .vite_preview import vite_router_config
 
 
 LOG_BYTES = 20_000
@@ -1235,6 +1236,20 @@ class DockerRunner:
                        workdir=plan.install_workdir, timeout=360)
             self._exec(plan, install, *environment, workdir=plan.install_workdir, timeout=360)
 
+    def _build_vite_preview(self, plan: BuildPlan, argv: list[str], options: list[str], config: str) -> None:
+        config_path = str(PurePosixPath("/work", plan.workdir, f".autoyou-preview-{secrets.token_hex(8)}.mjs"))
+        with tempfile.TemporaryFile() as stream:
+            stream.write(config.encode("utf-8"))
+            stream.seek(0)
+            self._exec(plan, ["/bin/sh", "-eu", "-c", 'umask 077; set -C; cat > "$1"', "vite-preview", config_path],
+                       "-i", stdin=stream)
+        separator = ["--"] if plan.node_manager == "npm" and argv[3:4] != ["--"] else []
+        try:
+            self._exec(plan, [*argv, *separator, "--config", config_path], *options, timeout=360)
+        finally:
+            with suppress(BuildError):
+                self._exec(plan, ["rm", "-f", "--", config_path])
+
     def prepare(self, source: Path, plan: BuildPlan, workspace: Path, update) -> None:
         self.container_cache = {}
         if plan.container:
@@ -1340,6 +1355,12 @@ class DockerRunner:
                             source_dir = source / plan.workdir
                             locked = any((source_dir / lock).is_file() for lock in ("package-lock.json", "npm-shrinkwrap.json"))
                             self._exec(plan, ["npm", "ci" if locked else "install", "--no-audit", "--no-fund"], *options, timeout=360)
+                        if stage == "building" and plan.stack == "node" and plan.mode == "static":
+                            manifest = replacements.get(PurePosixPath(plan.workdir, "package.json").as_posix())
+                            config = vite_router_config(source / plan.workdir, argv, plan.node_manager, manifest)
+                            if config:
+                                self._build_vite_preview(plan, argv, options, config)
+                                continue
                         self._exec(plan, argv, *options, workdir=plan.install_workdir if stage == "installing" else "", timeout=360)
                         if stage == "installing" and plan.node_manager == "bun":
                             # The installed packages live in /work. Release duplicate
