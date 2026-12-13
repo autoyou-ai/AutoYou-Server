@@ -1147,6 +1147,68 @@ def _node_console_entry(source: Path, package: dict, has_build: bool) -> str:
     return f"./{relative}" if entry.suffix.lower() in NODE_SCRIPT_SUFFIXES else ""
 
 
+def _astro_properties(config: str, name: str) -> list[re.Match[str]]:
+    return list(re.finditer(rf"""(?m)(?:^|[{{,])\s*["']?{name}["']?\s*:\s*""", config))
+
+
+def _astro_literal(config: str, name: str, default: str) -> str | None:
+    fields = _astro_properties(config, name)
+    if not fields:
+        return default
+    if len(fields) != 1:
+        return None
+    value = re.match(r"""(["'])([^"'\r\n]+)\1\s*(?=[,}]|$)""", config[fields[0].end():])
+    return value[2] if value else None
+
+
+def _astro_plan(source: Path, script: str, dependencies: set[str], manager: str,
+                options: dict[str, Any]) -> BuildPlan | None:
+    if (not re.search(r"(?:^|&&)\s*astro\s+build(?=\s|$)", script)
+            or re.search(r"--(?:config|root|outDir|base)(?=[=\s]|$)", script)):
+        return None
+    config_files = [source / f"astro.config.{ext}" for ext in ("mjs", "js", "cjs", "ts", "mts", "cts")]
+    configs = [path for path in config_files if path.is_file()]
+    if len(configs) > 1 or (configs and configs[0].stat().st_size > 20_000):
+        return None
+    config = re.sub(r"(?m)^[ \t]*//[^\n]*|/\*[\s\S]*?\*/", "", read_text(configs[0])) if configs else ""
+    output = _astro_literal(config, "output", "static")
+    out_dir = _astro_literal(config, "outDir", "dist")
+    base = _astro_literal(config, "base", "/")
+    if out_dir is None:
+        return None
+    try:
+        directory = "/".join(relative_parts(out_dir.removeprefix("./").removesuffix("/")))
+    except BuildError:
+        return None
+    if not all(is_runtime_entry(part) for part in directory.split("/")):
+        return None
+
+    if base != "/":
+        # App Builder mounts the compiled site at its private root. Apply the
+        # override only when the build command can receive Astro CLI arguments.
+        if not re.search(r"(?:^|&&)\s*astro\s+build\s*$", script):
+            return None
+        separator = ["--"] if manager == "npm" else []
+        options = {**options, "build": [*options["build"], *separator, "--base", "/"]}
+
+    adapters = _astro_properties(config, "adapter")
+    if output == "static" and not adapters:
+        return BuildPlan("node", "static", directory=directory, **options)
+    if output not in {"server", "hybrid"} or "@astrojs/node" not in dependencies or len(adapters) != 1:
+        return None
+    imported = re.search(r"""\bimport\s+([A-Za-z_$][\w$]*)\s+from\s+["']@astrojs/node["']""", config)
+    if not imported or not re.match(
+        rf"""{re.escape(imported[1])}\s*\(\s*\{{[^{{}}]*\bmode\s*:\s*["']standalone["']""",
+        config[adapters[0].end():],
+    ):
+        return None
+    entry = _astro_literal(config, "serverEntry", "entry.mjs")
+    if not entry or not re.fullmatch(r"[\w.-]+\.m?js", entry):
+        return None
+    command = ["yarn", "node"] if manager == "yarn" else ["node"]
+    return BuildPlan("node", "web", run=[*command, f"./{directory}/server/{entry}"], **options)
+
+
 def _node_app_plan(root: Path, source: Path, package: dict, pin: str, root_package: dict, *,
                    console: bool = False) -> BuildPlan | None:
     scripts = package.get("scripts")
@@ -1178,8 +1240,14 @@ def _node_app_plan(root: Path, source: Path, package: dict, pin: str, root_packa
     dependencies = {name for field in ("dependencies", "devDependencies")
                     if isinstance(package.get(field), dict) for name in package[field]}
     start = scripts.get("start")
+    astro_preview = isinstance(start, str) and bool(re.fullmatch(
+        r"\s*astro(?:\s+(?:dev|preview|start)(?:[ \t]+[^&|;<>\r\n]+)?)?\s*", start,
+    ))
+    if "astro" in dependencies and has_build and (not start or astro_preview):
+        if plan := _astro_plan(source, scripts["build"], dependencies, manager, options):
+            return plan
     vite_preview = isinstance(start, str) and bool(re.match(r"^\s*vite(?:\s|$)", start))
-    if "vite" in dependencies and has_build and "next" not in dependencies and (not start or vite_preview):
+    if "vite" in dependencies and has_build and not dependencies & {"next", "astro"} and (not start or vite_preview):
         return BuildPlan("node", "static", directory="dist", **options)
     if isinstance(start, str) and start.strip():
         run = ["npm", "start"] if manager == "npm" else [manager, "run", "start"]

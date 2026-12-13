@@ -1634,6 +1634,61 @@ def test_vite_build_uses_the_projects_production_server_when_present(tmp_path, s
         assert plan.directory == "dist" and not plan.auto_port
 
 
+@pytest.mark.parametrize("start", ["", "astro dev", "astro preview --host 0.0.0.0"])
+def test_astro_static_build_uses_the_published_site(tmp_path, start):
+    scripts = {"dev": "astro dev", "build": "astro check && astro build", "preview": "astro preview"}
+    if start:
+        scripts["start"] = start
+    (tmp_path / "package.json").write_text(json.dumps({
+        "scripts": scripts, "dependencies": {"astro": "^5.5.2"},
+    }), encoding="ascii")
+    (tmp_path / "astro.config.mjs").write_text(
+        "import { defineConfig } from 'astro/config';\n"
+        "export default defineConfig({output: 'static', outDir: './release/site', base: '/docs'});\n",
+        encoding="ascii",
+    )
+    plan = detect_plan(tmp_path)
+    assert plan is not None and (plan.stack, plan.mode, plan.directory) == ("node", "static", "release/site")
+    assert plan.build == ["npm", "run", "build", "--", "--base", "/"]
+    assert not plan.run and not plan.auto_port
+
+
+def test_astro_uses_the_standalone_node_bundle_for_server_output(tmp_path):
+    (tmp_path / "package.json").write_text(json.dumps({
+        "scripts": {"build": "astro build", "preview": "astro preview"},
+        "dependencies": {"astro": "^5.5.2", "@astrojs/node": "^9.2.1"},
+    }), encoding="ascii")
+    (tmp_path / "astro.config.mjs").write_text(
+        "import { defineConfig } from 'astro/config';\n"
+        "import nodeAdapter from '@astrojs/node';\n"
+        "export default defineConfig({output: 'server', adapter: nodeAdapter({mode: 'standalone'}), "
+        "outDir: 'site', build: {serverEntry: 'start.mjs'}});\n",
+        encoding="ascii",
+    )
+    plan = detect_plan(tmp_path)
+    assert plan is not None and (plan.stack, plan.mode) == ("node", "web")
+    assert plan.run == ["node", "./site/server/start.mjs"] and plan.auto_port
+    assert plan.build == ["npm", "run", "build"]
+
+
+@pytest.mark.parametrize("start", ["", "node server.mjs"])
+def test_astro_middleware_uses_an_explicit_server_when_provided(tmp_path, start):
+    (tmp_path / "package.json").write_text(json.dumps({
+        "scripts": {"build": "astro build", **({"start": start} if start else {})},
+        "dependencies": {"astro": "^5.5.2", "@astrojs/node": "^9.2.1", "vite": "^6.0.0"},
+    }), encoding="ascii")
+    (tmp_path / "astro.config.mjs").write_text(
+        "import node from '@astrojs/node';\n"
+        "export default {output: 'server', adapter: node({mode: 'middleware'})};\n",
+        encoding="ascii",
+    )
+    plan = detect_plan(tmp_path)
+    if start:
+        assert plan is not None and plan.mode == "web" and plan.run == ["npm", "start"]
+    else:
+        assert plan is None
+
+
 def test_project_listener_addresses_are_limited_to_the_app_interface_and_loopback():
     sockets = "\n".join([
         "0B00007F:9000",                          # Docker DNS
