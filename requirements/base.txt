@@ -51,9 +51,10 @@ av>=10.0.0
 # Personal wake word MFCC/DTW and PCM processing use NumPy directly.
 # The Intel macOS voice profile may narrow this to the compatible 1.x line.
 numpy>=2.5.5,<3
-# Floor raised past the 41.x/42.x lines that carried CVE-2023-50782 /
-# CVE-2024-26130 / CVE-2024-12797; pip resolves to the newest anyway.
-cryptography>=50.0.2
+# Floor 51.0.1: its wheels bundle OpenSSL 4.1.1, so aiortc (1.17.1 or newer)
+# negotiates DTLS 1.3 with the hybrid X25519MLKEM768 key exchange; older peers
+# still fall back to DTLS 1.2.
+cryptography>=51.0.1
 keyring>=25.7.0,<26.0.0
 pyotp>=2.12.4
 # CPace pairing handshake (ristretto255 + XChaCha20-Poly1305) - thin ctypes

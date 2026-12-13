@@ -1206,11 +1206,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "cryptography>=50.0.2"
+          "value": "cryptography>=51.0.1"
         },
         {
           "name": "specifier",
-          "value": ">=50.0.2"
+          "value": ">=51.0.1"
         },
         {
           "name": "autoyou:ecosystem",
@@ -4132,7 +4132,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-12-12T10:16:38+00:00",
+    "timestamp": "2026-12-13T17:06:13+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -4141,7 +4141,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:47e1473e-f562-4929-a50d-142c6ebeb101",
+  "serialNumber": "urn:uuid:09b1f0f2-6feb-4968-a365-4174d75dc1ee",
   "specVersion": "1.5",
   "version": 1
 }
