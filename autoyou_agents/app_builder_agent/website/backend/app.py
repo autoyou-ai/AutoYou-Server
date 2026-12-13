@@ -125,6 +125,17 @@ def _target_path(path: str) -> str:
     return "/" + quote(path.lstrip("/"), safe="/!$&'()*+,;=:@")
 
 
+def _static_document_path(location: str, requested: str) -> str:
+    if not location.startswith("/") or location.startswith("//") or len(location) > 2048:
+        return requested
+    # Managed static servers supply the file they actually served. Preserve the
+    # browser's route while resolving relative assets against that file.
+    with suppress(HTTPException, ValueError):
+        if urlsplit(location).path == location:
+            return _target_path(unquote(location, errors="strict"))
+    return requested
+
+
 def _preview_location(prefix: str, original_path: str, location: str, upstream_host: str) -> str:
     target = urlsplit(urljoin(f"http://upstream.invalid{original_path}", location))
     if (target.scheme not in {"http", "https"}
@@ -689,9 +700,12 @@ def create_app(builder: AppBuilds | None = None) -> FastAPI:
                 return Response(bytes(content), status_code=reply.status, headers=headers)
             if content and reply.content_type in {"text/html", "text/css"}:
                 browser_cookie = ""
+                document_path = target_path
                 if session_state.framework == "streamlit" and reply.content_type == "text/html" and not htmx_request:
                     browser_cookie = await _streamlit_preview_cookie(session, cookies, target, certificate)
-                content = _rewrite_document(bytes(content), reply.content_type, prefix, target_path, asset_folder,
+                if session_state.static and reply.status == 200 and reply.content_type == "text/html":
+                    document_path = _static_document_path(reply.headers.get("Content-Location", ""), target_path)
+                content = _rewrite_document(bytes(content), reply.content_type, prefix, document_path, asset_folder,
                                             htmx_request=htmx_request, upstream_authority=urlsplit(target).netloc,
                                             storage=session_state.storage, root_document_base=session_state.root_document_base,
                                             browser_cookie=browser_cookie)

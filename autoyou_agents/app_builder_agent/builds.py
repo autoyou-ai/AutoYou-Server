@@ -104,6 +104,7 @@ class PreviewGrant:
     storage: dict[str, dict[str, str]] = field(default_factory=dict)
     root_document_base: bool = False
     framework: str = ""
+    static: bool = False
 
 
 def builds_root() -> Path:
@@ -803,7 +804,7 @@ class AppBuilds:
         frontend = plan.get("frontend") or {}
         self.previews[token] = PreviewGrant(job["id"], now + 3600, job["updated"], host,
                                             root_document_base=bool(frontend.get("target_directory")),
-                                            framework=plan.get("framework", ""))
+                                            framework=plan.get("framework", ""), static=plan.get("mode") == "static")
         return token
 
     def preview_target(self, job_id: str, token: str) -> tuple[int, bytes, str] | Path:

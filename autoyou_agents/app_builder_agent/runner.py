@@ -313,6 +313,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if not Path(self.translate_path(self.path)).exists() and "text/html" in self.headers.get("Accept", ""):
             self.path = "/index.html"
         return super().send_head()
+    def end_headers(self):
+        if self.path == "/index.html":
+            self.send_header("Content-Location", self.path)
+        super().end_headers()
 http.server.ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
 '''
 NODE_STATIC = r'''
@@ -336,8 +340,12 @@ http.createServer((req, res) => {
     file = fs.realpathSync(file);
     const stat = fs.statSync(file);
     if (!file.startsWith(root + path.sep) || !stat.isFile()) return res.writeHead(404).end();
-    res.writeHead(200, {'content-type': types[path.extname(file)] || 'application/octet-stream',
-                        'content-length': stat.size});
+    const extension = path.extname(file);
+    const headers = {'content-type': types[extension] || 'application/octet-stream', 'content-length': stat.size};
+    if (extension === '.html') {
+      headers['content-location'] = '/' + path.relative(root, file).split(path.sep).map(encodeURIComponent).join('/');
+    }
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') return res.end();
     fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
   } catch (_) { res.writeHead(404).end(); }

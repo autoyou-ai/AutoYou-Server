@@ -3254,6 +3254,39 @@ def test_preview_passes_through_html_attachments_as_downloads(tmp_path, monkeypa
         assert client.get(route, headers=SHARED_REMOTE).status_code == 404
 
 
+@pytest.mark.parametrize(("mode", "reported_document", "asset_directory"), [
+    ("static", "/index.html", ""),
+    ("static", "/guide/start%20here/index.html", "guide/start%20here/"),
+    ("static", "//outside.example/other/page.html", "tickets/"),
+    ("static", "/%2e%2e/index.html", "tickets/"),
+    ("web", "/index.html", "tickets/"),
+])
+def test_preview_resolves_relative_assets_from_the_managed_document(tmp_path, monkeypatch, mode, reported_document,
+                                                                    asset_directory):
+    manager = builds.AppBuilds(tmp_path / "builds")
+    job_id = manager.create("upload", "Fixture", 64)["id"]
+    ready = manager.update(job_id, phase="ready", port=12345, fingerprint="00" * 32,
+                           plan={"stack": "node", "mode": mode})
+    route = f"/runtime/{job_id}/{manager.grant(ready)}/"
+    prefix = website.BASE.rstrip("/") + route
+
+    @asynccontextmanager
+    async def upstream(_session, _method, _target, **_options):
+        async def chunks(_size):
+            yield b'<html><head><script src="./assets/entry.js"></script></head></html>'
+
+        headers = CIMultiDict({"Content-Type": "text/html", "Content-Location": reported_document})
+        yield SimpleNamespace(status=200, content_type="text/html", content=SimpleNamespace(iter_chunked=chunks), headers=headers)
+
+    monkeypatch.setattr(website.aiohttp.ClientSession, "request", upstream)
+    with TestClient(website.create_app(manager), headers=OWN_REMOTE) as client:
+        page = client.get(route + "tickets/active")
+        assert page.status_code == 200
+        assert f'<base href="{prefix}{asset_directory}">' in page.text
+        assert "content-location" not in page.headers
+        assert "allow-same-origin" not in page.headers["content-security-policy"]
+
+
 def test_htmx_preview_relays_fragments_events_and_app_scoped_navigation(tmp_path, monkeypatch):
     manager = builds.AppBuilds(tmp_path / "builds")
     job_id = manager.create("upload", "Fixture", 64)["id"]
@@ -5099,9 +5132,10 @@ def test_multistage_docker_site_builds_from_a_folder_upload_and_restores(tmp_pat
         "Fixture/package.json": json.dumps(package).encode("ascii"),
         "Fixture/package-lock.json": json.dumps(lock).encode("ascii"),
         "Fixture/build.js": b"const fs = require('node:fs');\n"
-                            b"fs.mkdirSync('dist/public', {recursive: true});\n"
+                            b"fs.mkdirSync('dist/public/guide', {recursive: true});\n"
                             b"fs.writeFileSync('dist/public/index.html', '<h1>Built Docker site</h1>');\n"
-                            b"fs.writeFileSync('dist/public/style.css', 'h1 { color: green }');\n",
+                            b"fs.writeFileSync('dist/public/style.css', 'h1 { color: green }');\n"
+                            b"fs.writeFileSync('dist/public/guide/index.html', '<h1>Nested page</h1>');\n",
     })
     manager = builds.AppBuilds(tmp_path / "builds")
     monkeypatch.setattr(builds, "builds_root", lambda: manager.root)
@@ -5123,16 +5157,23 @@ def test_multistage_docker_site_builds_from_a_folder_upload_and_restores(tmp_pat
             def assert_built_site():
                 launch = job["launch_path"].removeprefix("/agent/app_builder_agent")
                 shell = client.get(launch)
-                preview = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1].removeprefix("/agent/app_builder_agent")
+                scoped_url = re.search(r'<iframe[^>]+src="([^"]+)"', shell.text)[1]
+                preview = scoped_url.removeprefix("/agent/app_builder_agent")
                 response = client.get(preview)
                 assert response.status_code == 200 and "Built Docker site" in response.text
+                fallback = client.get(preview + "tickets/active", headers={"Accept": "text/html"})
+                assert fallback.status_code == 200 and f'<base href="{scoped_url}">' in fallback.text
+                guide = client.get(preview + "guide")
+                assert guide.status_code == 200 and f'<base href="{scoped_url}guide/">' in guide.text
+                assert "Nested page" in guide.text
                 assert client.get(preview + "style.css").text == "h1 { color: green }"
+                assert client.get(preview + "tickets/active", headers={"Accept": "application/json"}).status_code == 404
                 assert client.get(preview + "build.js").status_code == 404
                 assert client.get(preview, headers=SHARED_REMOTE).status_code == 404
 
             assert_built_site()
             runner = DockerRunner(job_id)
-            runner.docker("stop", "--time", "3", runner.name)
+            runner.docker("rm", "-f", runner.name)
             assert client.post(path + "/restart").status_code == 202
             assert wait_ready(client, path, seconds=120)["model_calls"] == 0
             assert manager.read(job_id)["prepared_build"]["archive"] == saved_build
