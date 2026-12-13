@@ -6,7 +6,7 @@ setlocal
 
 cd /d "%~dp0"
 
-set "AUTOYOU_BUILD_VERSION=81.8.1"
+set "AUTOYOU_BUILD_VERSION=81.9.0"
 if exist "%~dp0VERSION" (
     set /p AUTOYOU_BUILD_VERSION=<"%~dp0VERSION"
 )

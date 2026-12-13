@@ -5,7 +5,7 @@ Separately distributed client applications connect to a running server and
 are not built from these directories.
 
 Every server package takes its version from the repository root `VERSION` file,
-currently `81.8.1`.
+currently `81.9.0`.
 
 - [Windows](windows/README.md)
 - [macOS](macos/README.md), including [Intel](macos/intel/README.md)
