@@ -4384,6 +4384,7 @@
             renderApp();
         }
         await loadAgentSecurityProfiles();
+        await loadTrustedDevices();
     }
 
     function clearAgentSecurityEnrolment() {
@@ -11207,7 +11208,7 @@
         var jailbreakStatus = state.jailbreak.status || {};
         var selectedSecurityMode = getByPath(state.forms, "security.mode", getByPath(cfg, "security.mode", "secure"));
         var securityHelp = SECURITY_MODE_HELP[selectedSecurityMode] || SECURITY_MODE_HELP.normal;
-        return "<div class=\"ayu-screen\"><div class=\"ayu-hero\"><div class=\"ayu-hero-copy\"><h1>Security</h1><p>Security mode, password rotation, authenticator sharing, Automatic Configuration export, and prompt override controls.</p></div></div><div class=\"ayu-grid-2\">" + panel("Security mode", "Switch between Normal, Secure Mode, Secure Professional, and Secure Professional Maximus.", field("Current mode", select("security.mode", securityModes.map(function (mode) { return { value: mode.id, label: mode.label }; })), securityHelp.description) + "<div class=\"ayu-note\">Current mode: <strong>" + escapeHtml(prettyLabel(getByPath(cfg, "security.mode", "secure"))) + "</strong></div><div class=\"ayu-inline-actions\">" + button("Save security mode", "security-save-mode", "primary", "save") + "</div>" + field("Pairing security tier", select("security.tier", SECURITY_TIER_OPTIONS), SECURITY_TIER_HELP[normalizeSecurityTier(getByPath(state.forms, "security.tier", getByPath(cfg, "security.tier", "B")))]) + "<div class=\"ayu-note\">Current tier: <strong>" + escapeHtml(savedSecurityTier() === "A" ? "Enhanced Pairing" : "Quick Pairing") + "</strong></div><div class=\"ayu-inline-actions\">" + button("Save pairing tier", "security-save-tier", "primary", "save") + "</div>") + panel("Password", "Rotate the admin server password used by pairing and secure-mode flows.", renderPasswordManagementBody()) + "</div><div class=\"ayu-grid-2\">" + panel("Authenticator QR", "Share the shared pairing authenticator setup as a QR or manual import.", renderTotpManagementBody()) + panel("Automatic Configuration Setup", "Create a client setup QR for supported Android and iOS flows.", renderZeroTouchPairingBody()) + "</div>" + panel("Prompt Override", "Advanced root prompt override management for locked runtimes.", "<div class=\"ayu-note ayu-note-" + escapeHtml(getByPath(jailbreakStatus, "active", false) ? "red" : "amber") + "\">" + escapeHtml(getByPath(jailbreakStatus, "active", false) ? "Prompt Override is active. Prompt overrides can change root behavior immediately after restart." : "Prompt Override is inactive.") + "</div>" + field("Override prompt", textarea("agentWorkbench.jailbreak_prompt", { rows: 10, extraClass: "ayu-mono" }), "This prompt only applies when Prompt Override is active.") + "<div class=\"ayu-inline-actions\">" + button("Activate", "jailbreak-activate", "danger", "bolt") + button("Deactivate", "jailbreak-deactivate", "secondary", "stop") + button("Save prompt", "jailbreak-save", "primary", "save") + "</div>") + panel("Per-Agent 2FA Profiles", "Issue independent 2FA profiles (derive-from-password, no stored secret, no 'show secret') and assign them to individual agent websites such as profile_agent. Recovery is by wipe + re-create.", renderAgentSecurityProfilesBody()) + "</div>";
+        return "<div class=\"ayu-screen\"><div class=\"ayu-hero\"><div class=\"ayu-hero-copy\"><h1>Security</h1><p>Security mode, password rotation, authenticator sharing, Automatic Configuration export, and prompt override controls.</p></div></div><div class=\"ayu-grid-2\">" + panel("Security mode", "Switch between Normal, Secure Mode, Secure Professional, and Secure Professional Maximus.", field("Current mode", select("security.mode", securityModes.map(function (mode) { return { value: mode.id, label: mode.label }; })), securityHelp.description) + "<div class=\"ayu-note\">Current mode: <strong>" + escapeHtml(prettyLabel(getByPath(cfg, "security.mode", "secure"))) + "</strong></div><div class=\"ayu-inline-actions\">" + button("Save security mode", "security-save-mode", "primary", "save") + "</div>" + field("Pairing security tier", select("security.tier", SECURITY_TIER_OPTIONS), SECURITY_TIER_HELP[normalizeSecurityTier(getByPath(state.forms, "security.tier", getByPath(cfg, "security.tier", "B")))]) + "<div class=\"ayu-note\">Current tier: <strong>" + escapeHtml(savedSecurityTier() === "A" ? "Enhanced Pairing" : "Quick Pairing") + "</strong></div><div class=\"ayu-inline-actions\">" + button("Save pairing tier", "security-save-tier", "primary", "save") + "</div>") + panel("Password", "Rotate the admin server password used by pairing and secure-mode flows.", renderPasswordManagementBody()) + "</div><div class=\"ayu-grid-2\">" + panel("Authenticator QR", "Share the shared pairing authenticator setup as a QR or manual import.", renderTotpManagementBody()) + panel("Automatic Configuration Setup", "Create a client setup QR for supported Android and iOS flows.", renderZeroTouchPairingBody()) + "</div>" + panel("Prompt Override", "Advanced root prompt override management for locked runtimes.", "<div class=\"ayu-note ayu-note-" + escapeHtml(getByPath(jailbreakStatus, "active", false) ? "red" : "amber") + "\">" + escapeHtml(getByPath(jailbreakStatus, "active", false) ? "Prompt Override is active. Prompt overrides can change root behavior immediately after restart." : "Prompt Override is inactive.") + "</div>" + field("Override prompt", textarea("agentWorkbench.jailbreak_prompt", { rows: 10, extraClass: "ayu-mono" }), "This prompt only applies when Prompt Override is active.") + "<div class=\"ayu-inline-actions\">" + button("Activate", "jailbreak-activate", "danger", "bolt") + button("Deactivate", "jailbreak-deactivate", "secondary", "stop") + button("Save prompt", "jailbreak-save", "primary", "save") + "</div>") + panel("Approved devices", "TVs you approved here connect on their own, with no password or code to type. Remove one to make it ask again.", renderTrustedDevicesBody()) + panel("Per-Agent 2FA Profiles", "Issue independent 2FA profiles (derive-from-password, no stored secret, no 'show secret') and assign them to individual agent websites such as profile_agent. Recovery is by wipe + re-create.", renderAgentSecurityProfilesBody()) + "</div>";
     }
 
     function bootSweepBoardEl() {
@@ -11842,6 +11843,102 @@
         return "<div class=\"ayu-modal\" role=\"presentation\"><button type=\"button\" class=\"ayu-modal-dismiss\" data-action=\"close-modal\" aria-label=\"Close dialog\"></button><div class=\"ayu-modal-card\" role=\"dialog\" aria-modal=\"true\" aria-label=\"" + escapeHtml(state.modal.title || "Details") + "\"><div class=\"ayu-modal-head\"><div><h2>" + escapeHtml(state.modal.title || "Details") + "</h2>" + (state.modal.description ? "<p>" + escapeHtml(state.modal.description) + "</p>" : "") + "</div>" + button("Close", "close-modal", "secondary", "close", "sm") + "</div>" + imageMarkup + htmlMarkup + textMarkup + helperMarkup + refreshButtonMarkup + (state.modal.copyValue ? "<div class=\"ayu-inline-actions\">" + button("Copy value", "modal-copy", "primary", "copy") + "</div>" : "") + "</div></div>";
     }
 
+    // ----- Approve-once device pairing (TVs) ---------------------------------
+    // A TV on this network asks to join and shows a 6-digit number; the same
+    // number appears here with Allow and Deny, on whichever page is open.
+    var deviceApproval = { waiting: [], key: "", devices: [], devicesLoaded: false, timer: null, failures: 0, ticks: 0 };
+
+    async function refreshDeviceRequests() {
+        if (document.visibilityState === "hidden") {
+            return;
+        }
+        try {
+            var payload = await requestJson("/admin/devices/requests");
+            var next = getByPath(payload, "requests", []) || [];
+            deviceApproval.failures = 0;
+            var key = next.map(function (r) { return String(r.request_id) + ":" + String(r.check_code); }).join("|");
+            if (key !== deviceApproval.key) {
+                deviceApproval.key = key;
+                deviceApproval.waiting = next;
+                renderApp();
+            }
+        } catch (error) {
+            // Locked or signed out: keep asking, just less often.
+            deviceApproval.failures += 1;
+        }
+    }
+
+    function startDeviceRequestWatch() {
+        if (deviceApproval.timer) {
+            return;
+        }
+        refreshDeviceRequests();
+        deviceApproval.timer = window.setInterval(function () {
+            deviceApproval.ticks += 1;
+            if (deviceApproval.failures > 3 && deviceApproval.ticks % 10 !== 0) {
+                return;
+            }
+            refreshDeviceRequests();
+        }, 3000);
+    }
+
+    async function loadTrustedDevices() {
+        try {
+            var payload = await requestJson("/admin/devices");
+            deviceApproval.devices = getByPath(payload, "devices", []) || [];
+        } catch (error) {
+            deviceApproval.devices = [];
+        }
+        deviceApproval.devicesLoaded = true;
+        renderApp();
+    }
+
+    function spacedCheckNumber(code) {
+        var digits = String(code || "");
+        return digits.length === 6 ? digits.slice(0, 3) + " " + digits.slice(3) : digits;
+    }
+
+    function devicePlatformLabel(platform) {
+        var value = String(platform || "").toLowerCase();
+        if (value === "tvos") return "Apple TV";
+        if (value === "androidtv" || value === "android-tv") return "Android TV";
+        return value ? prettyLabel(value) : "Device";
+    }
+
+    function renderDeviceApprovalAlert() {
+        var waiting = deviceApproval.waiting || [];
+        if (!waiting.length) {
+            return "";
+        }
+        return waiting.map(function (r) {
+            var id = String(r.request_id || "");
+            return "<div class=\"ayu-note ayu-note-amber\" role=\"alert\" style=\"margin-bottom:14px\">"
+                + "<strong>" + escapeHtml(r.name || "A device") + " (" + escapeHtml(devicePlatformLabel(r.platform)) + ") wants to connect</strong>"
+                + "<p style=\"margin:6px 0 0\">Allow it only if the TV shows this number:</p>"
+                + "<div class=\"ayu-totp-code\" aria-label=\"Check number " + escapeHtml(String(r.check_code || "").split("").join(" ")) + "\">" + escapeHtml(spacedCheckNumber(r.check_code)) + "</div>"
+                + (r.address ? "<div class=\"ayu-hint\">From " + escapeHtml(r.address) + " on this network</div>" : "")
+                + "<div class=\"ayu-inline-actions\" style=\"margin-top:10px\">" + button("Allow", "device-approve:" + id, "primary", "check", "sm") + button("Deny", "device-deny:" + id, "secondary", "close", "sm") + "</div>"
+                + "</div>";
+        }).join("");
+    }
+
+    function renderTrustedDevicesBody() {
+        if (!deviceApproval.devicesLoaded) {
+            return "<div class=\"ayu-empty\">Loading approved devices...</div>";
+        }
+        var devices = deviceApproval.devices || [];
+        if (!devices.length) {
+            return "<div class=\"ayu-empty\">No approved devices yet. On a TV, choose this computer; the request appears at the top of this page.</div>";
+        }
+        return "<div class=\"ayu-list\">" + devices.map(function (d) {
+            var id = String(d.device_id || "");
+            var seen = d.last_seen_at ? ", last connected " + formatTimestamp(d.last_seen_at) : ", not connected yet";
+            return "<div class=\"ayu-list-row\"><div class=\"ayu-list-copy\"><strong>" + escapeHtml(d.name || "Device") + "</strong>"
+                + "<small>" + escapeHtml(devicePlatformLabel(d.platform) + ", approved " + formatTimestamp(d.approved_at) + seen) + "</small></div>"
+                + button("Remove", "device-remove:" + id, "danger", "trash", "sm") + "</div>";
+        }).join("") + "</div>";
+    }
+
     function renderSecureStorageAlert() {
         // Surfaced on every screen: protected stores left sealed by a Secure
         // Professional Maximus downgrade read closed everywhere until the
@@ -11895,7 +11992,7 @@
         }
         var markup = assistantSetupView
             ? '<main class="ayu-assistant-embed">' + assistantPanelMarkup() + '</main>' + renderNotice() + renderModal()
-            : "<div class=\"ayu-shell" + (state.navOpen ? " nav-open" : "") + "\" data-screen=\"" + escapeHtml(state.screen) + "\">" + renderSidebar() + "<div class=\"ayu-backdrop\" data-action=\"close-nav\"></div><div class=\"ayu-main-wrap\">" + renderMobileBar() + "<main class=\"ayu-main\">" + renderSecureStorageAlert() + renderContextBar() + renderCurrentScreen() + "</main></div></div>" + renderNotice() + renderModal();
+            : "<div class=\"ayu-shell" + (state.navOpen ? " nav-open" : "") + "\" data-screen=\"" + escapeHtml(state.screen) + "\">" + renderSidebar() + "<div class=\"ayu-backdrop\" data-action=\"close-nav\"></div><div class=\"ayu-main-wrap\">" + renderMobileBar() + "<main class=\"ayu-main\">" + renderSecureStorageAlert() + renderDeviceApprovalAlert() + renderContextBar() + renderCurrentScreen() + "</main></div></div>" + renderNotice() + renderModal();
         // Polling often changes data that is not visible on the current screen.
         // Keep its DOM, scrolling, images, and file inputs mounted in that case.
         // Only a background render may be skipped. A render someone asked for must
@@ -14242,6 +14339,30 @@
             setNotice("success", "2FA requirement removed from " + unassignAgentName + ".");
             return;
         }
+        if (action.indexOf("device-approve:") === 0) {
+            await postJson("/admin/devices/requests/" + encodeURIComponent(action.slice("device-approve:".length)) + "/approve", {});
+            deviceApproval.key = "";
+            await refreshDeviceRequests();
+            await loadTrustedDevices();
+            setNotice("success", "Approved. The TV connects on its own from now on.");
+            return;
+        }
+        if (action.indexOf("device-deny:") === 0) {
+            await postJson("/admin/devices/requests/" + encodeURIComponent(action.slice("device-deny:".length)) + "/deny", {});
+            deviceApproval.key = "";
+            await refreshDeviceRequests();
+            setNotice("success", "Request denied.");
+            return;
+        }
+        if (action.indexOf("device-remove:") === 0) {
+            if (!window.confirm("Remove this device? It will have to be approved again before it can connect.")) {
+                return;
+            }
+            await postJson("/admin/devices/" + encodeURIComponent(action.slice("device-remove:".length)) + "/remove", {});
+            await loadTrustedDevices();
+            setNotice("success", "Device removed.");
+            return;
+        }
         if (action.indexOf("agent-2fa-wipe-profile:") === 0) {
             var wipeId = action.slice("agent-2fa-wipe-profile:".length);
             if (!window.confirm("Wipe this 2FA profile? Every agent website using it will lose its 2FA requirement, and you'll need to re-enrol from scratch.")) {
@@ -14746,6 +14867,7 @@
             return;
         }
         applyHashRoute();
+        startDeviceRequestWatch();
         refreshLocalAi();
         if (state.screen === "ai") {
             ensureAiData(false);

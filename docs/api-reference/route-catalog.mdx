@@ -11,7 +11,7 @@ This page lists every route declared in `routers/`: the FastAPI decorator routes
 
 A route registered on both the admin app and the auth app appears once for each. Summaries come from each handler's docstring, or its name when it has none. Paths in `{braces}` are path parameters. Request and response shapes are in the handlers; this catalog records which routes exist, not their payloads.
 
-Routes counted (Admin app: 345, Admin and auth apps: 3, AI Agent worker: 9, Auth app: 23).
+Routes counted (Admin app: 358, Admin and auth apps: 3, AI Agent worker: 9, Auth app: 23).
 
 ## Admin and configuration
 
@@ -210,6 +210,11 @@ First-run setup, unlock, device pairing, and WebRTC signaling. Source: `routers/
 
 | App | Method | Path | Summary |
 | :--- | :--- | :--- | :--- |
+| Admin app | `GET` | `/admin/devices` | Trusted devices list |
+| Admin app | `GET` | `/admin/devices/requests` | Device pair waiting |
+| Admin app | `POST` | `/admin/devices/requests/&#123;request_id&#125;/approve` | Device pair approve |
+| Admin app | `POST` | `/admin/devices/requests/&#123;request_id&#125;/deny` | Device pair deny |
+| Admin app | `POST` | `/admin/devices/&#123;device_id&#125;/remove` | Trusted device remove |
 | Admin app | `GET` | `/admin/security/totp/current-code` | Admin totp current code |
 | Admin app | `POST` | `/admin/security/totp/delete` | Admin totp delete |
 | Admin app | `POST` | `/admin/security/totp/generate` | Admin totp generate |
@@ -220,10 +225,18 @@ First-run setup, unlock, device pairing, and WebRTC signaling. Source: `routers/
 | Admin app | `POST` | `/api/autopair` | Autopair api |
 | Admin app | `POST` | `/api/autopair_hello` | First leg of the CPace handshake for Local Pair's direct-HTTP transport. |
 | Admin app | `GET` | `/api/bluetooth-pairing/status` | Bluetooth pairing status endpoint |
+| Admin app | `POST` | `/api/device-pair/reveal` | The device reveals its nonce; both sides now show the check number. |
+| Admin app | `POST` | `/api/device-pair/start` | A device asks to join: its X25519 key and a commitment to its nonce. |
+| Admin app | `GET` | `/api/device-pair/status` | Polled by the waiting device; returns its sealed secret once approved. |
 | Admin app | `POST` | `/api/live-pair` | Live pair api |
 | Admin app | `POST` | `/api/live-pair/scan` | Live pair scan |
 | Admin app | `GET` | `/api/live-pair/status` | Live pair status |
 | Admin app | `GET` | `/api/local-pair-info` | LAN connect details for the admin Home / Live View Local Pair cards. |
+| Admin app | `GET` | `/api/native/devices` | Trusted devices list |
+| Admin app | `GET` | `/api/native/devices/requests` | Device pair waiting |
+| Admin app | `POST` | `/api/native/devices/requests/&#123;request_id&#125;/approve` | Device pair approve |
+| Admin app | `POST` | `/api/native/devices/requests/&#123;request_id&#125;/deny` | Device pair deny |
+| Admin app | `POST` | `/api/native/devices/&#123;device_id&#125;/remove` | Trusted device remove |
 | Admin app | `GET` | `/api/settings/export-qr` | Return a QR code URL encoding all server settings for Automatic Configuration. |
 | Admin app | `POST` | `/change-password` | Change password endpoint |
 | Admin app | `POST` | `/save-security` | Persist security mode selection from Admin dashboard. |

@@ -7707,6 +7707,54 @@ def _configure_pairing_router_helpers() -> None:
         totp_hello_rate_limit_allowed=_autopair_totp_rate_limit_allowed,
         get_pairing_tier=get_pairing_tier,
     )
+    pairing_router._get_trusted_device_secret = _trusted_device_secret
+
+
+# ========= Approved devices (approve-once pairing, shared.device_approval) =========
+def _load_trusted_devices() -> List[Dict[str, Any]]:
+    cfg = STATE.config if isinstance(STATE.config, dict) else {}
+    entries = (cfg.get("security") or {}).get("trusted_devices")
+    return list(entries) if isinstance(entries, list) else []
+
+
+def _save_trusted_devices(entries: List[Dict[str, Any]]) -> None:
+    from shared.device_approval import DeviceApprovalError
+
+    cfg = STATE.config
+    if not isinstance(cfg, dict) or not _has_loaded_config_session():
+        raise DeviceApprovalError("Unlock AutoYou on this computer first.")
+    cfg.setdefault("security", {})["trusted_devices"] = list(entries)
+    _persist_state_config(cfg)
+
+
+def _trusted_device_store():
+    global _TRUSTED_DEVICE_STORE
+    if _TRUSTED_DEVICE_STORE is None:
+        from shared.device_approval import TrustedDeviceStore
+
+        _TRUSTED_DEVICE_STORE = TrustedDeviceStore(_load_trusted_devices, _save_trusted_devices)
+    return _TRUSTED_DEVICE_STORE
+
+
+def _device_approvals():
+    global _DEVICE_APPROVALS
+    if _DEVICE_APPROVALS is None:
+        from shared.device_approval import DeviceApprovalBroker
+
+        _DEVICE_APPROVALS = DeviceApprovalBroker(_trusted_device_store())
+    return _DEVICE_APPROVALS
+
+
+def _trusted_device_secret(device_id: str) -> Optional[str]:
+    try:
+        return _trusted_device_store().secret_for(device_id)
+    except Exception as exc:
+        LOGGER.warning("Approved-device lookup failed: %s", exc)
+        return None
+
+
+_TRUSTED_DEVICE_STORE = None
+_DEVICE_APPROVALS = None
 
 
 # ========= Rate Limiting =========
@@ -8742,7 +8790,9 @@ def _csrf_allows_native_local_pair_autopair_without_origin(
     requests, so a missing Origin cannot be a browser-forged request. Public
     (non-private) peers stay blocked.
     """
-    if raw_path != "/api/autopair":
+    # The approve-once join requests carry no session or password; the owner
+    # approves them on the admin page, where Origin is checked as usual.
+    if raw_path not in {"/api/autopair", "/api/device-pair/start", "/api/device-pair/reveal"}:
         return False
     return _csrf_peer_is_private_or_loopback(peer_host)
 

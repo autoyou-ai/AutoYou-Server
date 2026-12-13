@@ -23,6 +23,7 @@ __copyright__ = "Copyright (c) 2026 OpenStorey LLC. All rights reserved."
 __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 
 
+import dataclasses
 import json
 import logging
 import asyncio
@@ -193,6 +194,8 @@ class PairingRouter:
         # Distinct from the password:code concatenation the legacy /pair shortcut still
         # uses - this is a live, rate-limited check, never mixed into key derivation.
         self._verify_totp_code: Optional[Callable[[str, str], bool]] = None
+        # Approved devices (shared.device_approval): device id -> its own secret.
+        self._get_trusted_device_secret: Optional[Callable[[str], Optional[str]]] = None
         self._totp_hello_rate_limit_allowed: Optional[Callable[[str], bool]] = None
         # Security Tier ("A"/"B") - orthogonal to security mode. B accepts both
         # the cpace1 hello-first flow and a bare pake1 /autopair; A requires
@@ -1184,7 +1187,18 @@ class PairingRouter:
         except Exception as exc:
             return f"Invalid /autopair_hello payload: {exc}"
 
-        if is_secure_professional_mode(mode) or hello.totp_code:
+        cpace_secret = current_password
+        if hello.device_id:
+            # An approved device proves its own secret through the same CPace
+            # handshake. The owner's approval, given while signed in, stands in
+            # for the authenticator code, so none is asked for here.
+            device_secret = self._get_trusted_device_secret(hello.device_id) if self._get_trusted_device_secret else None
+            if not device_secret:
+                from shared.device_approval import NOT_APPROVED_MESSAGE
+
+                return NOT_APPROVED_MESSAGE
+            cpace_secret = device_secret
+        elif is_secure_professional_mode(mode) or hello.totp_code:
             allowed, error = await self._verify_autopair_totp_online(
                 platform, sender_id, hello.totp_code, identity_sender_id=identity_sender_id
             )
@@ -1192,10 +1206,12 @@ class PairingRouter:
                 return error or "Authentication failed"
 
         try:
-            answer_env, session = build_cpace_hello_answer(hello, current_password)
+            answer_env, session = build_cpace_hello_answer(hello, cpace_secret)
         except Exception as exc:
             LOGGER.warning("CPace hello-answer failed for %s:%s: %s", platform, redact_identifier(sender_id), exc)
             return "Authentication failed"
+        if hello.device_id:
+            session = dataclasses.replace(session, device_id=hello.device_id)
 
         self._remember_cpace_session(
             sender_id=str(sender_id),

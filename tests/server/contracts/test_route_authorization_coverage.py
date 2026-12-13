@@ -96,6 +96,16 @@ INTENTIONALLY_PUBLIC = {
     # invitation lives in the URL fragment, which a browser never sends here,
     # so the page has nothing to read, log or echo.
     "/peer/add",
+    # Approve-once TV pairing (shared/device_approval.py). A TV asks to join
+    # before it has any credential, so these cannot require one. They answer
+    # only callers on this computer or its private network (as Local Pair
+    # does), share the AutoPair rate limit, hold at most a few short-lived
+    # requests, and grant nothing: the owner must press Allow on the signed-in
+    # admin page, and the secret goes out sealed to the key that asked.
+    # Covered by tests/server/pairing/test_device_approval.py.
+    "/api/device-pair/start",
+    "/api/device-pair/reveal",
+    "/api/device-pair/status",
 }
 
 

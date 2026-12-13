@@ -573,12 +573,28 @@ def register_routes(
                 payload_platform = str(payload.get("_autoyou_pairing_platform") or "").strip().lower()
                 if server._is_bluetooth_pair_platform(payload_platform) and not server._is_bluetooth_pairing_enabled():
                     return server._bluetooth_pairing_disabled_response()
-                if not server.secrets.compare_digest(str(payload.get("hash") or ""), expected_hash):
+                trusted_device_id = getattr(session, "device_id", None) if isinstance(session, CPaceSessionKey) else None
+                payload_hash_expected = expected_hash
+                if trusted_device_id:
+                    # The handshake ran with this approved device's own secret;
+                    # the offer must name the same secret, not the password.
+                    device_secret = server._trusted_device_secret(trusted_device_id)
+                    if not device_secret:
+                        return JSONResponse({"error": "Authentication failed"}, status_code=401)
+                    payload_hash_expected = server._server_generate_hash(device_secret)
+                if not server.secrets.compare_digest(str(payload.get("hash") or ""), payload_hash_expected):
                     return JSONResponse({"error": "Authentication failed"}, status_code=401)
                 client_platform, client_sender_id = server._resolve_local_pair_client_identity(request, payload)
                 payload["_autoyou_pairing_platform"] = client_platform
                 payload["_autoyou_sender_id"] = client_sender_id
                 payload["_autoyou_pairing_mode"] = "totp_pair" if server._is_secure_professional_mode(mode) else "secure_pair"
+                payload.pop("_autoyou_trusted_device", None)
+                if trusted_device_id:
+                    payload["_autoyou_trusted_device"] = trusted_device_id
+                    try:
+                        await asyncio.to_thread(server._trusted_device_store().touch, trusted_device_id)
+                    except Exception as exc:
+                        server.LOGGER.debug("Could not record the approved device's visit: %s", exc)
                 if server._is_loopback_client_host(getattr(getattr(request, "client", None), "host", None)):
                     payload["_autoyou_loopback_pairing"] = True
                 payload["_autoyou_same_machine_audio"] = server._is_same_machine_audio_client(request)
@@ -684,6 +700,156 @@ def register_routes(
         if not response_text or not response_text.startswith(server.AUTOPAIR_HELLO_ANSWER_PREFIX):
             return JSONResponse({"error": response_text or "Unable to start secure pairing"}, status_code=400)
         return PlainTextResponse(response_text, status_code=200)
+
+    # ----- Approve-once pairing (shared.device_approval) -----------------------
+    # A TV asks to join; the owner approves it on the admin page; the TV then
+    # reconnects with its own secret through CPace. Nothing is typed on the TV.
+
+    def _device_pair_gate(request: Request, *, count_attempt: bool = True) -> Optional[JSONResponse]:
+        if server._require_login(request):
+            network_error = server._local_pair_network_error(request, count_attempt=count_attempt)
+            if network_error:
+                return network_error
+        if server.get_security_mode() == "normal":
+            return JSONResponse(
+                {"error": "Approving a device needs Secure mode on this computer."},
+                status_code=409,
+            )
+        return None
+
+    async def _device_pair_json(request: Request) -> Dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        return body if isinstance(body, dict) else {}
+
+    @admin_app.post("/api/device-pair/start")
+    async def device_pair_start(request: Request):
+        """A device asks to join: its X25519 key and a commitment to its nonce."""
+        gate = _device_pair_gate(request)
+        if gate is not None:
+            return gate
+        bucket, client_key = server._autopair_rate_limit_bucket(request)
+        if not server.AUTOPAIR_RATE_LIMITER.is_allowed(bucket):
+            server.LOGGER.warning("Device approval rate limit exceeded from %s", client_key)
+            return JSONResponse({"error": "Too many pairing attempts. Please wait a minute before trying again."}, status_code=429)
+        from shared.device_approval import DeviceApprovalError
+
+        body = await _device_pair_json(request)
+        try:
+            started = server._device_approvals().start(
+                name=body.get("name"),
+                platform=body.get("platform"),
+                public_key=body.get("public_key"),
+                commitment=body.get("commitment"),
+                address=str(getattr(getattr(request, "client", None), "host", "") or ""),
+            )
+        except DeviceApprovalError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
+            started["server_name"] = str(server.get_configured_server_name() or "")
+        except Exception:
+            started["server_name"] = ""
+        return server._json_response_no_store(started)
+
+    @admin_app.post("/api/device-pair/reveal")
+    async def device_pair_reveal(request: Request):
+        """The device reveals its nonce; both sides now show the check number."""
+        gate = _device_pair_gate(request)
+        if gate is not None:
+            return gate
+        from shared.device_approval import DeviceApprovalError
+
+        body = await _device_pair_json(request)
+        try:
+            revealed = server._device_approvals().reveal(request_id=body.get("request_id"), nonce=body.get("nonce"))
+        except DeviceApprovalError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        server.LOGGER.info("A device is waiting for approval on the admin page.")
+        return server._json_response_no_store(revealed)
+
+    @admin_app.get("/api/device-pair/status")
+    async def device_pair_status(request: Request):
+        """Polled by the waiting device; returns its sealed secret once approved."""
+        gate = _device_pair_gate(request, count_attempt=False)
+        if gate is not None:
+            return gate
+        return server._json_response_no_store(
+            server._device_approvals().poll(request.query_params.get("request_id"))
+        )
+
+    def _device_admin_guard(request: Request) -> Optional[JSONResponse]:
+        if server._require_login(request):
+            return JSONResponse({"success": False, "error": "Not authenticated"}, status_code=401)
+        if not server._has_loaded_config_session():
+            return JSONResponse({"success": False, "error": "Not logged in"}, status_code=401)
+        return None
+
+    @admin_app.get("/admin/devices/requests")
+    @admin_app.get("/api/native/devices/requests")
+    async def device_pair_waiting(request: Request):
+        gate = _device_admin_guard(request)
+        if gate is not None:
+            return gate
+        return server._json_response_no_store({"success": True, "requests": server._device_approvals().waiting()})
+
+    @admin_app.post("/admin/devices/requests/{request_id}/approve")
+    @admin_app.post("/api/native/devices/requests/{request_id}/approve")
+    async def device_pair_approve(request: Request, request_id: str):
+        gate = _device_admin_guard(request)
+        if gate is not None:
+            return gate
+        from shared.device_approval import DeviceApprovalError
+
+        try:
+            name = str(server.get_configured_server_name() or "")
+        except Exception:
+            name = ""
+        try:
+            device = await asyncio.to_thread(server._device_approvals().approve, request_id, server_name=name)
+        except DeviceApprovalError as exc:
+            return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
+        server.LOGGER.info("Approved a new device on the admin page (%s).", device.get("platform") or "device")
+        return server._json_response_no_store({"success": True, "device": device})
+
+    @admin_app.post("/admin/devices/requests/{request_id}/deny")
+    @admin_app.post("/api/native/devices/requests/{request_id}/deny")
+    async def device_pair_deny(request: Request, request_id: str):
+        gate = _device_admin_guard(request)
+        if gate is not None:
+            return gate
+        from shared.device_approval import DeviceApprovalError
+
+        try:
+            server._device_approvals().deny(request_id)
+        except DeviceApprovalError as exc:
+            return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
+        return server._json_response_no_store({"success": True})
+
+    @admin_app.get("/admin/devices")
+    @admin_app.get("/api/native/devices")
+    async def trusted_devices_list(request: Request):
+        gate = _device_admin_guard(request)
+        if gate is not None:
+            return gate
+        return server._json_response_no_store({"success": True, "devices": server._trusted_device_store().list_public()})
+
+    @admin_app.post("/admin/devices/{device_id}/remove")
+    @admin_app.post("/api/native/devices/{device_id}/remove")
+    async def trusted_device_remove(request: Request, device_id: str):
+        gate = _device_admin_guard(request)
+        if gate is not None:
+            return gate
+        from shared.device_approval import DeviceApprovalError
+
+        try:
+            removed = await asyncio.to_thread(server._trusted_device_store().remove, device_id)
+        except DeviceApprovalError as exc:
+            return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
+        if not removed:
+            return JSONResponse({"success": False, "error": "That device is not on the list."}, status_code=404)
+        return server._json_response_no_store({"success": True})
 
     @admin_app.post("/change-password")
     async def change_password_endpoint(request: Request, new_password: str = Form(...), confirm_password: str = Form(...)):
@@ -1221,6 +1387,14 @@ def register_routes(
         "autopair_api": autopair_api,
         "live_pair_api": live_pair_api,
         "autopair_hello_api": autopair_hello_api,
+        "device_pair_start": device_pair_start,
+        "device_pair_reveal": device_pair_reveal,
+        "device_pair_status": device_pair_status,
+        "device_pair_waiting": device_pair_waiting,
+        "device_pair_approve": device_pair_approve,
+        "device_pair_deny": device_pair_deny,
+        "trusted_devices_list": trusted_devices_list,
+        "trusted_device_remove": trusted_device_remove,
         "change_password_endpoint": change_password_endpoint,
         "save_security_endpoint": save_security_endpoint,
         "admin_totp_generate": admin_totp_generate,

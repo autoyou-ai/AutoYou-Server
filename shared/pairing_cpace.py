@@ -98,6 +98,9 @@ class CPaceHelloMessage:
     sid: bytes
     client_public_share: bytes
     totp_code: Optional[str]
+    # An approved device (see shared.device_approval) names itself so the
+    # server runs CPace with that device's own secret instead of the password.
+    device_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +111,7 @@ class CPaceSessionKey:
     purpose: str
     sid: bytes
     session_key: bytes
+    device_id: Optional[str] = None
 
 
 def is_cpace_hello(value: Any) -> bool:
@@ -127,6 +131,7 @@ def build_cpace_hello(
     *,
     purpose: str = "autopair",
     totp_code: Optional[str] = None,
+    device_id: Optional[str] = None,
 ) -> tuple[str, CPaceClientHandshake]:
     """Client: start a new handshake. `totp_code` is sent in the clear - it is
     verified online by the server before any CPace processing happens, and is
@@ -144,6 +149,8 @@ def build_cpace_hello(
     }
     if totp_code:
         payload["totp"] = str(totp_code)
+    if device_id:
+        payload["device"] = str(device_id)
 
     handshake = CPaceClientHandshake(
         purpose=purpose,
@@ -167,11 +174,15 @@ def parse_cpace_hello(envelope: str) -> CPaceHelloMessage:
         raise ValueError("invalid CPace hello lengths")
     totp_code = payload.get("totp")
     totp_code = str(totp_code).strip() if totp_code else None
+    device_id = str(payload.get("device") or "").strip() or None
+    if device_id is not None and (len(device_id) > 80 or not device_id.isascii()):
+        raise ValueError("invalid device id")
     return CPaceHelloMessage(
         purpose=purpose,
         sid=sid,
         client_public_share=client_public_share,
         totp_code=totp_code,
+        device_id=device_id,
     )
 
 
