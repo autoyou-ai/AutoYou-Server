@@ -1633,7 +1633,7 @@
     };
 
     var SETTINGS_PANEL_AREAS = {
-        "AutoYou AI": "responses", "Memory & history": "behavior",
+        "AutoYou AI": "responses", "Memory & history": "behavior", "Approved devices": "pairing",
         "Websites & Browser settings": "access", "Browser forwarding": "browser", "Browser routes": "routes",
         "Connected client control": "tools", "Send through Telegram Bot": "tools", "Send to Saved Messages": "tools", "Send through Signal": "tools", "Send through WhatsApp": "tools",
         "Computer audio and video devices": "sources", "Playback and input sources": "calls", "Display and capture quality": "sources", "Recording folders & format": "recording", "Current audio mix": "calls",
@@ -11846,7 +11846,8 @@
     // ----- Approve-once device pairing (TVs) ---------------------------------
     // A TV on this network asks to join and shows a 6-digit number; the same
     // number appears here with Allow and Deny, on whichever page is open.
-    var deviceApproval = { waiting: [], key: "", devices: [], devicesLoaded: false, timer: null, failures: 0, ticks: 0 };
+    // key is null until the first answer, and after Allow/Deny, so an empty list always repaints.
+    var deviceApproval = { waiting: [], key: null, devices: [], devicesLoaded: false, timer: null, failures: 0, ticks: 0 };
 
     async function refreshDeviceRequests() {
         if (document.visibilityState === "hidden") {
@@ -14341,7 +14342,7 @@
         }
         if (action.indexOf("device-approve:") === 0) {
             await postJson("/admin/devices/requests/" + encodeURIComponent(action.slice("device-approve:".length)) + "/approve", {});
-            deviceApproval.key = "";
+            deviceApproval.key = null;
             await refreshDeviceRequests();
             await loadTrustedDevices();
             setNotice("success", "Approved. The TV connects on its own from now on.");
@@ -14349,7 +14350,7 @@
         }
         if (action.indexOf("device-deny:") === 0) {
             await postJson("/admin/devices/requests/" + encodeURIComponent(action.slice("device-deny:".length)) + "/deny", {});
-            deviceApproval.key = "";
+            deviceApproval.key = null;
             await refreshDeviceRequests();
             setNotice("success", "Request denied.");
             return;
