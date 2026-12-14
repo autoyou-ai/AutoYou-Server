@@ -407,7 +407,7 @@
       "properties": [
         {
           "name": "specifier",
-          "value": "^2.4.3"
+          "value": "^2.4.4"
         },
         {
           "name": "autoyou:ecosystem",
@@ -418,9 +418,9 @@
           "value": "node/tunnelmole/package.json"
         }
       ],
-      "purl": "pkg:npm/tunnelmole@2.4.3",
+      "purl": "pkg:npm/tunnelmole@2.4.4",
       "type": "library",
-      "version": "2.4.3"
+      "version": "2.4.4"
     },
     {
       "licenses": [
@@ -4110,7 +4110,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-12-13T17:06:13+00:00",
+    "timestamp": "2026-12-14T02:24:56+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -4119,7 +4119,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:b40f1e57-244a-46a5-bceb-07d9f3b7e597",
+  "serialNumber": "urn:uuid:3d1a7d95-676f-4605-bad0-eb23781bcc1d",
   "specVersion": "1.5",
   "version": 1
 }
