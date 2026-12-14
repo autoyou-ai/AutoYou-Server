@@ -45,7 +45,7 @@ SQLAlchemy==2.1.9
 websockets>=15.0.1
 qrcode>=7.4.2
 aiortc>=1.17.2,<2.0.0
-av>=10.0.0
+av>=19.0.2
 cryptography>=51.0.1
 keyring>=25.7.0,<26.0.0
 pyotp>=2.12.4

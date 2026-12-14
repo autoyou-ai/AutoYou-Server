@@ -47,7 +47,7 @@ docker>=7.2.0
 aiortc>=1.17.2,<2.0.0
 # Native desktop Lobby discovery uses the mobile Bonjour service contract.
 zeroconf==0.154.0
-av>=10.0.0
+av>=19.0.2
 # Personal wake word MFCC/DTW and PCM processing use NumPy directly.
 # The Intel macOS voice profile may narrow this to the compatible 1.x line.
 numpy>=2.5.5,<3
