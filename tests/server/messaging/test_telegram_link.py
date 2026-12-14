@@ -62,6 +62,13 @@ def link_cfg(**link):
     return cfg
 
 
+def approved_cfg(**link):
+    """A computer whose owner already approved the test device bot."""
+    cfg = link_cfg(**link)
+    telegram_link.approve_device(cfg, str(DEVICE_BOT_ID), DEVICE_BOT, now=1)
+    return cfg
+
+
 def reassemble(sent, request_id):
     assembler = FrameAssembler()
     result = None
@@ -169,13 +176,13 @@ async def test_messages_from_people_are_left_for_the_normal_handlers():
 @pytest.mark.asyncio
 async def test_ping_answers_the_device_bot_by_username():
     bot = RecordingBot()
-    service = make_service(link_cfg(), process=None)
+    service = make_service(approved_cfg(), process=None)
     [frame] = encode_frames("00000000000000aa", "/ayl_ping")
     assert await service.handle_update(bot_update(frame), bot) is True
     assert bot.sent[0]["chat_id"] == f"@{DEVICE_BOT}"
     reply = reassemble(bot.sent, "00000000000000aa")
     assert reply.startswith(PONG_COMMAND + "\n")
-    assert json.loads(reply.split("\n", 1)[1]) == {"v": 1, "enrolled": False}
+    assert json.loads(reply.split("\n", 1)[1]) == {"v": 1, "enrolled": True}
 
 
 @pytest.mark.asyncio
@@ -204,7 +211,7 @@ async def test_other_commands_are_refused_without_reaching_the_pairing_router():
         calls.append(text)
         return "never"
 
-    service = make_service(link_cfg(), process)
+    service = make_service(approved_cfg(), process)
     [frame] = encode_frames("00000000000000ac", "/pair")
     await service.handle_update(bot_update(frame), bot)
     assert calls == []
@@ -219,7 +226,7 @@ async def test_new_device_bots_are_rate_limited_and_errors_are_not_repeated():
         return "/autopair_hello_answer\nok"
 
     clock = Clock()
-    service = make_service(link_cfg(), process, clock=clock)
+    service = make_service(link_cfg(require_approval=False), process, clock=clock)
     for attempt in range(telegram_link.NEW_DEVICE_LIMIT[0] + 3):
         [frame] = encode_frames(f"{attempt:016x}", "/autopair_hello\nhello")
         await service.handle_update(bot_update(frame), bot)
@@ -291,7 +298,7 @@ async def test_tier_a_pairing_round_trip_through_two_bots():
     async def process(text, sender):
         return await router.process_message(text, platform="telegram", sender_id=sender)
 
-    cfg = link_cfg(enabled=True, allow_new_devices=True, devices={})
+    cfg = approved_cfg()
     remembered = []
     service = make_service(cfg, process, remembered=remembered)
     computer_bot = RecordingBot()
@@ -351,7 +358,7 @@ async def test_wrong_password_gets_an_error_and_is_not_remembered():
         return await router.process_message(text, platform="telegram", sender_id=sender)
 
     remembered = []
-    service = make_service(link_cfg(), process, remembered=remembered)
+    service = make_service(approved_cfg(), process, remembered=remembered)
     bot = RecordingBot()
     hello, handshake = build_cpace_hello("wrong-password", purpose="autopair")
     [frame] = encode_frames("3333333333333333", f"/autopair_hello\n{hello}")
@@ -366,6 +373,127 @@ async def test_wrong_password_gets_an_error_and_is_not_remembered():
     reply = reassemble(bot.sent, "4444444444444444")
     assert not reply.startswith("/autopair_answer\n")
     assert remembered == []
+
+
+# ── Owner approval ─────────────────────────────────────────────────────────
+
+
+async def send_command(service, bot, request_id, command, **sender):
+    bot.sent.clear()
+    [frame] = encode_frames(request_id, command)
+    await service.handle_update(bot_update(frame, **sender), bot)
+    return reassemble(bot.sent, request_id) if bot.sent else None
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_bot_waits_for_approval_and_never_reaches_pairing():
+    calls = []
+
+    async def process(text, sender):
+        calls.append(text)
+        return "/autopair_answer\nx"
+
+    cfg = link_cfg()
+    service = make_service(cfg, process)
+    bot = RecordingBot()
+
+    pong = await send_command(service, bot, "00000000000000b1", "/ayl_ping")
+    assert json.loads(pong.split("\n", 1)[1]) == {"v": 1, "enrolled": False, "approval": "required"}
+    refused = await send_command(service, bot, "00000000000000b2", "/autopair\npayload")
+    assert refused == f"{ERROR_COMMAND}\napproval_required"
+    assert calls == []
+    [request] = service.pending_requests()
+    assert request["bot_id"] == str(DEVICE_BOT_ID) and request["username"] == DEVICE_BOT
+    # Nothing a stranger sends is written into the configuration.
+    assert "link" not in cfg["telegram"]
+
+    telegram_link.approve_device(cfg, str(DEVICE_BOT_ID), service.pending_username(str(DEVICE_BOT_ID)))
+    service.clear_request(str(DEVICE_BOT_ID))
+    assert service.pending_requests() == []
+    assert await send_command(service, bot, "00000000000000b3", "/autopair\npayload") == "/autopair_answer\nx"
+    assert calls == ["/autopair\npayload"]
+
+
+@pytest.mark.asyncio
+async def test_strangers_cannot_flood_requests_or_replies():
+    clock = Clock()
+    service = make_service(link_cfg(), process=None, clock=clock)
+    bot = RecordingBot()
+    for index in range(100):
+        [frame] = encode_frames(f"{index:016x}", "/ayl_ping")
+        await service.handle_update(bot_update(frame, bot_id=6000 + index, username=f"ay_flood_{index}_bot"), bot)
+    assert len(service.pending_requests()) == telegram_link.MAX_REQUESTS
+    assert len(bot.sent) == telegram_link.STRANGER_REPLY_POOL_LIMIT[0]
+    clock.now += telegram_link.REQUEST_TTL_SECONDS + 1
+    assert service.pending_requests() == []
+
+
+@pytest.mark.asyncio
+async def test_one_stranger_gets_only_a_few_replies_and_chatter_is_not_listed():
+    service = make_service(link_cfg(), process=None)
+    bot = RecordingBot()
+    assert await send_command(service, bot, "00000000000000b4", "/pair") is None
+    assert service.pending_requests() == []
+    replies = [await send_command(service, bot, f"{index:016x}", "/ayl_ping") for index in range(10)]
+    assert sum(1 for reply in replies if reply) == telegram_link.STRANGER_REPLY_LIMIT[0]
+
+
+@pytest.mark.asyncio
+async def test_locked_link_lists_no_requests():
+    service = make_service(link_cfg(allow_new_devices=False), process=None)
+    bot = RecordingBot()
+    assert await send_command(service, bot, "00000000000000b5", "/ayl_ping") is None
+    assert service.pending_requests() == []
+
+
+def test_approval_is_on_for_new_and_existing_settings():
+    assert telegram_link.needs_approval(link_cfg(), str(DEVICE_BOT_ID)) is True
+    # A configuration saved before approval existed is covered too.
+    saved_earlier = link_cfg(enabled=True, allow_new_devices=True, devices={})
+    assert telegram_link.needs_approval(saved_earlier, str(DEVICE_BOT_ID)) is True
+    assert telegram_link.needs_approval(approved_cfg(), str(DEVICE_BOT_ID)) is False
+
+
+def test_admin_approves_only_a_bot_that_asked(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    original_config = server.STATE.config
+    original_sessions = dict(server.ADMIN_SESSIONS)
+
+    def fake_save(cfg, **_kwargs):
+        server.STATE.config = cfg
+        return cfg
+
+    try:
+        server.STATE.config = link_cfg()
+        service = make_service(server.STATE.config, process=None)
+        service._note_request(str(DEVICE_BOT_ID), DEVICE_BOT)
+        monkeypatch.setattr(server, "_get_telegram_link_service", lambda: service)
+        monkeypatch.setattr(server, "_config_write_block_reason", lambda: None)
+        monkeypatch.setattr(server, "_save_and_reload_state_config", fake_save)
+        monkeypatch.setattr(server, "_loaded_config_for_update",
+                            lambda copy_config=False: json.loads(json.dumps(server.STATE.config)))
+        monkeypatch.setattr(server.STATE, "telegram_app", None)
+        server.ADMIN_SESSIONS["test-admin-session"] = True
+        client = TestClient(server.admin_app)
+        client.cookies.set("admin_session", "test-admin-session")
+        client.headers.update({"Origin": "http://testserver", "Referer": "http://testserver/admin"})
+
+        assert client.get("/api/telegram/link").json()["requests"][0]["username"] == DEVICE_BOT
+        refused = client.post("/api/telegram/link", json={"approve_device": str(OTHER_BOT_ID)})
+        assert refused.status_code == 404
+        approved = client.post("/api/telegram/link", json={"approve_device": str(DEVICE_BOT_ID)}).json()
+        assert approved["requests"] == []
+        assert [item["bot_id"] for item in approved["devices"]] == [str(DEVICE_BOT_ID)]
+        assert approved["devices"][0]["pair_count"] == 0
+
+        service._note_request(str(OTHER_BOT_ID), "ay_test_tablet_bot")
+        ignored = client.post("/api/telegram/link", json={"dismiss_request": str(OTHER_BOT_ID)}).json()
+        assert ignored["requests"] == [] and len(ignored["devices"]) == 1
+    finally:
+        server.STATE.config = original_config
+        server.ADMIN_SESSIONS.clear()
+        server.ADMIN_SESSIONS.update(original_sessions)
 
 
 # ── Server wiring ──────────────────────────────────────────────────────────

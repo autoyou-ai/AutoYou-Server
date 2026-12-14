@@ -129,7 +129,7 @@ def register_routes(
 
     @admin_app.post("/api/telegram/link")
     async def admin_telegram_link_update(request: Request):
-        """Telegram Link settings: on/off, accept new device bots, forget a device bot."""
+        """Telegram Link settings: on/off, new device requests, approve or forget a device bot."""
         auth_error = server._require_api_login(request)
         if auth_error:
             return auth_error
@@ -153,11 +153,29 @@ def register_routes(
                 link_cfg["enabled"] = server._coerce_enabled_flag(payload.get("enabled"))
             if "allow_new_devices" in payload:
                 link_cfg["allow_new_devices"] = server._coerce_enabled_flag(payload.get("allow_new_devices"))
+            if "require_approval" in payload:
+                link_cfg["require_approval"] = server._coerce_enabled_flag(payload.get("require_approval"))
+            service = server._get_telegram_link_service()
+            dismiss_id = str(payload.get("dismiss_request") or "").strip()
+            if dismiss_id:
+                service.clear_request(dismiss_id)
+            approve_id = str(payload.get("approve_device") or "").strip()
+            if approve_id:
+                # Only a bot that actually asked can be approved.
+                username = service.pending_username(approve_id)
+                if not username:
+                    return JSONResponse(status_code=404, content={
+                        "success": False,
+                        "error": "That request has expired. Press Save and test in the app, then refresh.",
+                    })
+                telegram_link.approve_device(cfg, approve_id, username)
             removed = False
             remove_id = str(payload.get("remove_device") or "").strip()
             if remove_id:
                 removed = telegram_link.remove_device(cfg, remove_id)
             server.STATE.config = server._save_and_reload_state_config(cfg)
+            if approve_id:
+                service.clear_request(approve_id)
             app = getattr(server.STATE, "telegram_app", None)
             if app is not None and "enabled" in payload:
                 if link_cfg["enabled"]:
@@ -169,6 +187,8 @@ def register_routes(
                         server.LOGGER.info("Telegram Link could not turn off Bot-to-Bot Communication Mode: %s", type(exc).__name__)
                     server._get_telegram_link_service().bot_to_bot = {"state": "off"}
             message = "Device bot removed." if removed else "Telegram Link settings saved."
+            if approve_id:
+                message = "Device approved. Connect from the app now."
             return server._json_response_no_store({**server._telegram_link_status_payload(), "success": True, "message": message})
         except Exception as exc:
             server.LOGGER.error("admin_telegram_link_update failed: %s", exc, exc_info=True)

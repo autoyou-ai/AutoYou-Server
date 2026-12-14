@@ -8594,14 +8594,21 @@
             : "Telegram delivers other bots' messages only while this is on.";
         var devices = Array.isArray(getByPath(link, "devices", [])) ? getByPath(link, "devices", []) : [];
         var botName = String(getByPath(link, "bot_username", "") || "");
+        var needsApproval = Boolean(getByPath(link, "require_approval", true));
+        var requests = enabled && allowNew && Array.isArray(getByPath(link, "requests", [])) ? getByPath(link, "requests", []) : [];
+        var requestList = requests.length ? "<div class=\"ayu-note ayu-note-amber\">Approve only a bot name you recognise as your own device's.</div><div class=\"ayu-list\">" + requests.map(function (request) {
+            var id = String(getByPath(request, "bot_id", "") || "");
+            var name = String(getByPath(request, "username", "") || "");
+            return "<div class=\"ayu-list-row\"><div class=\"ayu-list-copy\"><strong>@" + escapeHtml(name) + " wants to connect</strong><p>" + escapeHtml("Bot ID " + id + " | Asked " + formatTimestamp(getByPath(request, "requested_at", 0))) + "</p></div><div class=\"ayu-inline-actions\">" + button("Approve", "telegram-link-approve:" + id, "primary", "check", "sm") + button("Ignore", "telegram-link-dismiss:" + id, "ghost", "x", "sm") + "</div></div>";
+        }).join("") + "</div>" : "";
         var rows = renderStatusRows([
-            { label: "Telegram Link", value: enabled ? "On" : "Off", help: enabled ? (allowNew ? "New device bots can pair with your pairing password." : "Only the device bots below can pair.") : "Device bots are ignored." },
+            { label: "Telegram Link", value: enabled ? "On" : "Off", help: enabled ? (allowNew ? (needsApproval ? "A new device appears above for you to approve. It then needs your pairing password." : "New device bots can pair with your pairing password.") : "Only the device bots below can pair.") : "Device bots are ignored." },
             { label: "Bot-to-Bot Communication Mode", value: botToBotLabel, help: botToBotHelp },
             { label: "Computer bot", value: botName ? "@" + botName : "Saved", help: "Enter this username in each AutoYou app's Telegram Link setup." },
-            { label: "Device bots", value: String(devices.length), help: devices.length ? "Paired at least once." : "None has paired yet." }
+            { label: "Device bots", value: String(devices.length), help: devices.length ? "Approved to connect." : "None is approved yet." }
         ]);
-        var note = "<div class=\"ayu-note ayu-note-blue\">Each phone, tablet, browser or computer creates its own bot in @BotFather and enters that bot's token once in its AutoYou app. When you connect, that bot sends the usual AutoPair request to this computer's bot in the background, and the reply comes back the same way. In Secure and Secure Professional modes the request and reply are encrypted with your pairing password, so Telegram only carries ciphertext. Telegram Serverless is not used: its endpoints only answer Mini Apps opened inside Telegram.</div>";
-        var actions = "<div class=\"ayu-inline-actions\">" + button(enabled ? "Turn off Telegram Link" : "Turn on Telegram Link", "telegram-link-toggle", enabled ? "ghost" : "primary", enabled ? "x" : "check", actionSize) + (enabled ? button(allowNew ? "Only allow these devices" : "Accept new devices", "telegram-link-allow-new", "secondary", allowNew ? "key" : "plus", actionSize) : "") + button("Refresh", "telegram-link-refresh", "ghost", "refresh", actionSize) + "</div>";
+        var note = "<div class=\"ayu-note ayu-note-blue\">Each phone, tablet, browser or computer creates its own bot in @BotFather and enters that bot's token once in its AutoYou app. Approve it here the first time, after pressing Save and test in the app. When you connect, that bot sends the usual AutoPair request to this computer's bot in the background, and the reply comes back the same way. In Secure and Secure Professional modes the request and reply are encrypted with your pairing password, so Telegram only carries ciphertext. Telegram Serverless is not used: its endpoints only answer Mini Apps opened inside Telegram.</div>";
+        var actions = "<div class=\"ayu-inline-actions\">" + button(enabled ? "Turn off Telegram Link" : "Turn on Telegram Link", "telegram-link-toggle", enabled ? "ghost" : "primary", enabled ? "x" : "check", actionSize) + (enabled ? button(allowNew ? "Stop new device requests" : "Accept new device requests", "telegram-link-allow-new", "secondary", allowNew ? "key" : "plus", actionSize) : "") + button("Refresh", "telegram-link-refresh", "ghost", "refresh", actionSize) + "</div>";
         var list = devices.length ? "<div class=\"ayu-list\">" + devices.map(function (device) {
             var id = String(getByPath(device, "bot_id", "") || "");
             var name = String(getByPath(device, "username", "") || "");
@@ -8609,10 +8616,11 @@
             if (getByPath(device, "last_paired_at", 0)) {
                 details.push("Last paired " + formatTimestamp(getByPath(device, "last_paired_at", 0)));
             }
-            details.push(String(Number(getByPath(device, "pair_count", 0)) || 0) + " pairings");
+            var pairings = Number(getByPath(device, "pair_count", 0)) || 0;
+            details.push(pairings ? pairings + (pairings === 1 ? " pairing" : " pairings") : "Approved, not connected yet");
             return "<div class=\"ayu-list-row\"><div class=\"ayu-list-copy\"><strong>" + escapeHtml(name ? "@" + name : "Device bot " + id) + "</strong><p>" + escapeHtml(details.join(" | ")) + "</p></div><div class=\"ayu-inline-actions\">" + button("Forget", "telegram-link-forget:" + id, "ghost", "trash", "sm") + "</div></div>";
         }).join("") + "</div>" : "";
-        return heading + errorMarkup + rows + note + actions + list;
+        return heading + errorMarkup + requestList + rows + note + actions + list;
     }
 
     async function updateTelegramLink(payload, fallbackMessage) {
@@ -13629,7 +13637,15 @@
         }
         if (action === "telegram-link-allow-new") {
             var acceptingNew = Boolean(getByPath(state.operations, "telegramLink.allow_new_devices", true));
-            await updateTelegramLink({ allow_new_devices: !acceptingNew }, acceptingNew ? "Only the listed device bots can pair now." : "New device bots can pair again.");
+            await updateTelegramLink({ allow_new_devices: !acceptingNew }, acceptingNew ? "Only the listed device bots can pair now." : "New devices can ask to connect again.");
+            return;
+        }
+        if (action.indexOf("telegram-link-approve:") === 0) {
+            await updateTelegramLink({ approve_device: action.slice("telegram-link-approve:".length) }, "Device approved. Connect from the app now.");
+            return;
+        }
+        if (action.indexOf("telegram-link-dismiss:") === 0) {
+            await updateTelegramLink({ dismiss_request: action.slice("telegram-link-dismiss:".length) }, "Request ignored.");
             return;
         }
         if (action.indexOf("telegram-link-forget:") === 0) {

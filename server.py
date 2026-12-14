@@ -20583,6 +20583,7 @@ def _telegram_link_status_payload() -> Dict[str, Any]:
         cfg,
         bot_username=str((cfg.get("telegram") or {}).get("bot_username") or ""),
         bot_to_bot=service.bot_to_bot,
+        requests=service.pending_requests(),
     )
 
 

@@ -22,6 +22,11 @@ reuses it. A command longer than one frame is split into at most
 ``MAX_FRAMES`` parts in order. Only pairing commands are accepted:
 ``/autopair_hello``, ``/autopair`` and the ``/ayl_ping`` reachability check.
 
+A device bot this computer does not know yet cannot start pairing. Its first
+message is listed for the owner as a request (bot id and @username, kept in
+memory only), and pairing is accepted once the owner approves it in the admin
+page. The pairing password is still required after that.
+
 Telegram Serverless is deliberately not used: its endpoints answer only a
 Mini App opened inside Telegram, and turning it on for a bot moves that
 bot's updates away from this computer.
@@ -63,6 +68,16 @@ KNOWN_DEVICE_LIMIT = (30, 600.0)
 NEW_DEVICE_LIMIT = (6, 600.0)
 NEW_DEVICE_POOL_LIMIT = (30, 600.0)
 ERROR_REPLY_INTERVAL_SECONDS = 60.0
+
+# Requests from bots the owner has not approved. They cost this computer no
+# storage, and every reply to them comes out of one shared pool.
+APPROVAL_ERROR = "approval_required"
+MAX_REQUESTS = 16
+REQUEST_TTL_SECONDS = 1800.0
+STRANGER_REPLY_LIMIT = (6, 600.0)
+STRANGER_REPLY_POOL_LIMIT = (60, 600.0)
+# Bound for per-sender bookkeeping, which strangers can otherwise grow.
+MAX_TRACKED_SENDERS = 256
 
 _FRAME_RE = re.compile(r"^AYL1 ([0-9a-f]{16})\.([1-9][0-9]?)/([1-9][0-9]?)\n", re.DOTALL)
 _REQUEST_ID_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -185,7 +200,7 @@ class SlidingWindowLimiter:
 
 
 def default_link_config() -> Dict[str, Any]:
-    return {"enabled": True, "allow_new_devices": True, "devices": {}}
+    return {"enabled": True, "allow_new_devices": True, "require_approval": True, "devices": {}}
 
 
 def apply_default_link_config(cfg: Dict[str, Any]) -> bool:
@@ -219,6 +234,7 @@ def link_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if isinstance(raw, dict):
         merged["enabled"] = bool(raw.get("enabled", True))
         merged["allow_new_devices"] = bool(raw.get("allow_new_devices", True))
+        merged["require_approval"] = bool(raw.get("require_approval", True))
         devices = raw.get("devices")
         merged["devices"] = {str(key): dict(value) for key, value in devices.items()
                              if isinstance(value, dict)} if isinstance(devices, dict) else {}
@@ -243,18 +259,36 @@ def sender_allowed(cfg: Optional[Dict[str, Any]], bot_id: str) -> bool:
     return str(bot_id) in settings["devices"] or settings["allow_new_devices"]
 
 
-def record_device(cfg: Dict[str, Any], bot_id: str, username: str, *, now: Optional[float] = None) -> Dict[str, Any]:
-    """Remember a device bot after it completed a pairing. Mutates ``cfg``."""
+def needs_approval(cfg: Optional[Dict[str, Any]], bot_id: str) -> bool:
+    settings = link_config(cfg)
+    return settings["require_approval"] and str(bot_id) not in settings["devices"]
+
+
+def _device_entry(cfg: Dict[str, Any], bot_id: str, stamp: int) -> Dict[str, Any]:
     apply_default_link_config(cfg)
     devices = cfg["telegram"][CONFIG_SECTION]["devices"]
-    stamp = int(time.time() if now is None else now)
     entry = devices.get(str(bot_id)) if isinstance(devices.get(str(bot_id)), dict) else None
     if entry is None:
         if len(devices) >= MAX_DEVICES:
-            oldest = min(devices, key=lambda key: int((devices[key] or {}).get("last_paired_at") or 0))
+            oldest = min(devices, key=lambda key: int((devices[key] or {}).get("last_paired_at")
+                                                      or (devices[key] or {}).get("first_paired_at") or 0))
             devices.pop(oldest, None)
         entry = {"first_paired_at": stamp, "pair_count": 0}
         devices[str(bot_id)] = entry
+    return entry
+
+
+def approve_device(cfg: Dict[str, Any], bot_id: str, username: str, *, now: Optional[float] = None) -> Dict[str, Any]:
+    """Allow a device bot the owner approved, before its first pairing. Mutates ``cfg``."""
+    entry = _device_entry(cfg, bot_id, int(time.time() if now is None else now))
+    entry["username"] = normalize_bot_username(username)
+    return entry
+
+
+def record_device(cfg: Dict[str, Any], bot_id: str, username: str, *, now: Optional[float] = None) -> Dict[str, Any]:
+    """Remember a device bot after it completed a pairing. Mutates ``cfg``."""
+    stamp = int(time.time() if now is None else now)
+    entry = _device_entry(cfg, bot_id, stamp)
     entry["username"] = normalize_bot_username(username)
     entry["last_paired_at"] = stamp
     entry["pair_count"] = int(entry.get("pair_count") or 0) + 1
@@ -266,8 +300,8 @@ def remove_device(cfg: Dict[str, Any], bot_id: str) -> bool:
     return cfg["telegram"][CONFIG_SECTION]["devices"].pop(str(bot_id), None) is not None
 
 
-def public_status(cfg: Optional[Dict[str, Any]], *, bot_username: str = "", bot_to_bot: Optional[Dict[str, Any]] = None
-                  ) -> Dict[str, Any]:
+def public_status(cfg: Optional[Dict[str, Any]], *, bot_username: str = "", bot_to_bot: Optional[Dict[str, Any]] = None,
+                  requests: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """What the admin page shows. Never includes a token."""
     settings = link_config(cfg)
     telegram_cfg = (cfg or {}).get("telegram") if isinstance(cfg, dict) else {}
@@ -288,6 +322,8 @@ def public_status(cfg: Optional[Dict[str, Any]], *, bot_username: str = "", bot_
         "bot_username": normalize_bot_username(bot_username or (telegram_cfg or {}).get("bot_username")),
         "enabled": settings["enabled"],
         "allow_new_devices": settings["allow_new_devices"],
+        "require_approval": settings["require_approval"],
+        "requests": list(requests or []),
         "devices": devices,
         "bot_to_bot": dict(bot_to_bot or {"state": "unknown"}),
     }
@@ -329,6 +365,9 @@ class TelegramLinkService:
         self._new_pool = SlidingWindowLimiter(*NEW_DEVICE_POOL_LIMIT, clock=clock)
         self._last_error_reply: Dict[str, float] = {}
         self._sender_locks: Dict[str, asyncio.Lock] = {}
+        self._requests: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._stranger_limiter = SlidingWindowLimiter(*STRANGER_REPLY_LIMIT, clock=clock)
+        self._stranger_pool = SlidingWindowLimiter(*STRANGER_REPLY_POOL_LIMIT, clock=clock)
         self.bot_to_bot: Dict[str, Any] = {"state": "unknown"}
 
     @staticmethod
@@ -342,6 +381,61 @@ class TelegramLinkService:
     def is_bot_update(cls, update: Any) -> bool:
         sender = cls.update_sender(update)
         return bool(sender is not None and getattr(sender, "is_bot", False))
+
+    def _expire_requests(self) -> None:
+        now = self._clock()
+        for bot_id in [key for key, entry in self._requests.items() if now - entry["seen"] > REQUEST_TTL_SECONDS]:
+            self._requests.pop(bot_id, None)
+
+    def _note_request(self, bot_id: str, username: str) -> None:
+        self._expire_requests()
+        entry = self._requests.pop(bot_id, None)
+        if entry is None:
+            while len(self._requests) >= MAX_REQUESTS:
+                self._requests.popitem(last=False)
+            entry = {"requested_at": int(time.time())}
+            LOGGER.info("Telegram Link: @%s is asking to connect. Approve it under Messaging Partners.", username)
+        entry["username"] = username
+        entry["seen"] = self._clock()
+        self._requests[bot_id] = entry  # most recently seen last
+
+    def pending_requests(self) -> List[Dict[str, Any]]:
+        """Device bots waiting for the owner's approval, newest first."""
+        self._expire_requests()
+        return [{"bot_id": bot_id, "username": entry["username"], "requested_at": entry["requested_at"]}
+                for bot_id, entry in reversed(self._requests.items())]
+
+    def pending_username(self, bot_id: str) -> str:
+        self._expire_requests()
+        entry = self._requests.get(str(bot_id))
+        return str(entry["username"]) if entry else ""
+
+    def clear_request(self, bot_id: str) -> bool:
+        self._last_error_reply.pop(str(bot_id), None)
+        return self._requests.pop(str(bot_id), None) is not None
+
+    async def _handle_stranger(self, bot: Any, bot_id: str, username: str, request_id: str, command: str) -> None:
+        text = command.replace("\r\n", "\n")
+        ping = text.strip() == PING_COMMAND
+        if not ping and not text.startswith(PAIRING_PREFIXES):
+            return
+        self._note_request(bot_id, username)
+        if not (self._stranger_limiter.allow(bot_id) and self._stranger_pool.allow("strangers")):
+            return
+        if ping:
+            pong = json.dumps({"v": PROTOCOL_VERSION, "enrolled": False, "approval": "required"}, separators=(",", ":"))
+            await self.send(bot, username, request_id, f"{PONG_COMMAND}\n{pong}")
+        else:
+            await self.send(bot, username, request_id, f"{ERROR_COMMAND}\n{APPROVAL_ERROR}")
+
+    def _trim_senders(self) -> None:
+        if len(self._sender_locks) > MAX_TRACKED_SENDERS:
+            for key in [key for key, lock in self._sender_locks.items() if not lock.locked()]:
+                self._sender_locks.pop(key, None)
+        if len(self._last_error_reply) > MAX_TRACKED_SENDERS:
+            self._last_error_reply.clear()
+        if len(self._known_limiter._events) > 4096 or len(self._stranger_limiter._events) > 4096:
+            self._stranger_limiter._events.clear()
 
     def _rate_allowed(self, cfg: Optional[Dict[str, Any]], bot_id: str) -> bool:
         if is_known_device(cfg, bot_id):
@@ -364,6 +458,10 @@ class TelegramLinkService:
             return True
         command = self._assembler.add(bot_id, frame)
         if command is None:
+            return True
+        self._trim_senders()
+        if needs_approval(cfg, bot_id):
+            await self._handle_stranger(bot, bot_id, username, frame.request_id, command)
             return True
         lock = self._sender_locks.setdefault(bot_id, asyncio.Lock())
         async with lock:

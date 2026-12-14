@@ -18,6 +18,7 @@ ensure_repo_on_path()
 import server
 from pairing_router import PairingRouter
 from shared.pairing_cpace import build_cpace_hello, complete_cpace_handshake, decrypt_cpace_message, encrypt_cpace_message
+from shared import telegram_link
 from shared.telegram_link import FrameAssembler, encode_frames, parse_frame
 from tests.support.telegram_bot_api_standin import BotApiStandIn
 
@@ -125,7 +126,13 @@ async def test_device_bot_pairs_through_the_running_computer_bot(monkeypatch):
             await device.call(client, "setMySettings", can_communicate_with_bots=True)
 
             pong = await device.exchange(client, "00000000000000a1", "/ayl_ping")
-            assert pong.startswith("/ayl_pong\n") and json.loads(pong.split("\n", 1)[1])["v"] == 1
+            assert json.loads(pong.split("\n", 1)[1])["approval"] == "required"
+            # The owner approves the request the ping created.
+            service = server._get_telegram_link_service()
+            [request] = service.pending_requests()
+            assert request["username"] == DEVICE_BOT
+            telegram_link.approve_device(server.STATE.config, request["bot_id"], request["username"])
+            service.clear_request(request["bot_id"])
 
             hello, handshake = build_cpace_hello("synthetic-pairing-password", purpose="autopair")
             hello_answer = await device.exchange(client, "00000000000000a2", f"/autopair_hello\n{hello}")
