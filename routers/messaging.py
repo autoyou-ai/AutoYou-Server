@@ -155,6 +155,19 @@ def register_routes(
                 link_cfg["allow_new_devices"] = server._coerce_enabled_flag(payload.get("allow_new_devices"))
             if "require_approval" in payload:
                 link_cfg["require_approval"] = server._coerce_enabled_flag(payload.get("require_approval"))
+            if "policy" in payload:
+                try:
+                    telegram_link.apply_policy(link_cfg, str(payload.get("policy") or ""))
+                except ValueError as exc:
+                    return JSONResponse(status_code=400, content={"success": False, "error": str(exc)})
+            added_name = ""
+            if str(payload.get("add_device_username") or "").strip():
+                try:
+                    added_name = telegram_link.add_username(cfg, str(payload.get("add_device_username")))
+                except ValueError as exc:
+                    return JSONResponse(status_code=400, content={"success": False, "error": str(exc)})
+            if str(payload.get("remove_added_username") or "").strip():
+                telegram_link.remove_added_username(cfg, str(payload.get("remove_added_username")))
             service = server._get_telegram_link_service()
             dismiss_id = str(payload.get("dismiss_request") or "").strip()
             if dismiss_id:
@@ -189,6 +202,8 @@ def register_routes(
             message = "Device bot removed." if removed else "Telegram Link settings saved."
             if approve_id:
                 message = "Device approved. Connect from the app now."
+            elif added_name:
+                message = f"@{added_name} can connect now. It is remembered by its bot id the first time it writes."
             return server._json_response_no_store({**server._telegram_link_status_payload(), "success": True, "message": message})
         except Exception as exc:
             server.LOGGER.error("admin_telegram_link_update failed: %s", exc, exc_info=True)

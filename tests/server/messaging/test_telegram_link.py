@@ -588,3 +588,121 @@ def test_admin_can_lock_new_devices_and_forget_one(monkeypatch):
         server.STATE.config = original_config
         server.ADMIN_SESSIONS.clear()
         server.ADMIN_SESSIONS.update(original_sessions)
+
+
+# ── Who can connect ────────────────────────────────────────────────────────
+
+
+def test_policy_maps_to_the_stored_switches():
+    for policy, allow_new, approval in (("approve", True, True), ("listed", False, True), ("anyone", True, False)):
+        link = {"allow_new_devices": True, "require_approval": True}
+        telegram_link.apply_policy(link, policy)
+        if policy != "listed":
+            assert link == {"allow_new_devices": allow_new, "require_approval": approval}
+        assert telegram_link.link_policy(link_cfg(**link)) == policy
+    with pytest.raises(ValueError):
+        telegram_link.apply_policy({}, "everyone")
+
+
+@pytest.mark.asyncio
+async def test_a_bot_added_by_name_connects_without_a_request_and_is_pinned_to_its_id():
+    calls = []
+
+    async def process(text, sender):
+        calls.append(sender)
+        return "/autopair_hello_answer\nok"
+
+    cfg = link_cfg(allow_new_devices=False, require_approval=True)
+    telegram_link.add_username(cfg, "@" + DEVICE_BOT)
+    bound = []
+
+    def bind(bot_id, username):
+        telegram_link.bind_added_device(cfg, bot_id, username)
+        bound.append((bot_id, username))
+
+    service = TelegramLinkService(process_pairing=process, get_config=lambda: cfg, remember_device=lambda *_: None,
+                                  bind_device=bind, clock=Clock())
+    bot = RecordingBot()
+    assert await send_command(service, bot, "00000000000000e1", "/autopair_hello\nhello") == "/autopair_hello_answer\nok"
+    assert bound == [(str(DEVICE_BOT_ID), DEVICE_BOT)]
+    assert telegram_link.public_status(cfg)["added_usernames"] == []
+    assert telegram_link.is_known_device(cfg, str(DEVICE_BOT_ID))
+    # Another bot that later takes the same name is a stranger.
+    assert await send_command(service, bot, "00000000000000e2", "/autopair_hello\nhello", bot_id=OTHER_BOT_ID) is None
+    assert calls == [str(DEVICE_BOT_ID)]
+
+
+@pytest.mark.asyncio
+async def test_a_strangers_later_frames_never_reach_the_reassembly_buffer():
+    service = make_service(link_cfg(), process=None)
+    bot = RecordingBot()
+    frames = encode_frames("00000000000000e3", "/autopair\n" + "A" * 9000)
+    for frame in frames[1:]:
+        await service.handle_update(bot_update(frame), bot)
+    assert service._assembler.pending_count() == 0 and bot.sent == []
+    await service.handle_update(bot_update(frames[0]), bot)
+    assert reassemble(bot.sent, "00000000000000e3") == f"{ERROR_COMMAND}\napproval_required"
+    assert service._assembler.pending_count() == 0
+
+
+def test_admin_sets_the_policy_and_adds_a_device_by_name(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    original_config = server.STATE.config
+    original_sessions = dict(server.ADMIN_SESSIONS)
+
+    def fake_save(cfg, **_kwargs):
+        server.STATE.config = cfg
+        return cfg
+
+    try:
+        server.STATE.config = link_cfg()
+        monkeypatch.setattr(server, "_config_write_block_reason", lambda: None)
+        monkeypatch.setattr(server, "_save_and_reload_state_config", fake_save)
+        monkeypatch.setattr(server, "_loaded_config_for_update",
+                            lambda copy_config=False: json.loads(json.dumps(server.STATE.config)))
+        monkeypatch.setattr(server.STATE, "telegram_app", None)
+        server.ADMIN_SESSIONS["test-admin-session"] = True
+        client = TestClient(server.admin_app)
+        client.cookies.set("admin_session", "test-admin-session")
+        client.headers.update({"Origin": "http://testserver", "Referer": "http://testserver/admin"})
+
+        assert client.get("/api/telegram/link").json()["policy"] == "approve"
+        body = client.post("/api/telegram/link", json={"policy": "listed"}).json()
+        assert body["policy"] == "listed" and body["allow_new_devices"] is False
+        assert client.post("/api/telegram/link", json={"policy": "everyone"}).status_code == 400
+        body = client.post("/api/telegram/link", json={"add_device_username": "https://t.me/" + DEVICE_BOT}).json()
+        assert body["added_usernames"] == [DEVICE_BOT]
+        assert client.post("/api/telegram/link", json={"add_device_username": "bad name"}).status_code == 400
+        body = client.post("/api/telegram/link", json={"remove_added_username": "@" + DEVICE_BOT}).json()
+        assert body["added_usernames"] == []
+    finally:
+        server.STATE.config = original_config
+        server.ADMIN_SESSIONS.clear()
+        server.ADMIN_SESSIONS.update(original_sessions)
+
+
+def test_the_first_pairing_after_approval_is_saved(monkeypatch):
+    original = server.STATE.config
+    saved = []
+    try:
+        cfg = link_cfg()
+        telegram_link.approve_device(cfg, str(DEVICE_BOT_ID), DEVICE_BOT, now=1)
+        server.STATE.config = cfg
+        monkeypatch.setattr(server, "_config_write_block_reason", lambda: None)
+        monkeypatch.setattr(server, "_loaded_config_for_update",
+                            lambda copy_config=False: json.loads(json.dumps(server.STATE.config)))
+
+        def fake_save(new_cfg, **_kwargs):
+            saved.append(new_cfg)
+            return new_cfg
+
+        monkeypatch.setattr(server, "_save_and_reload_state_config", fake_save)
+        server._remember_telegram_link_device(str(DEVICE_BOT_ID), DEVICE_BOT)
+        assert len(saved) == 1
+        assert telegram_link.link_config(server.STATE.config)["devices"][str(DEVICE_BOT_ID)]["pair_count"] == 1
+        # Later pairings only refresh the counters in memory.
+        server._remember_telegram_link_device(str(DEVICE_BOT_ID), DEVICE_BOT)
+        assert len(saved) == 1
+    finally:
+        server.STATE.config = original

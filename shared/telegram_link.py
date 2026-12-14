@@ -22,10 +22,18 @@ reuses it. A command longer than one frame is split into at most
 ``MAX_FRAMES`` parts in order. Only pairing commands are accepted:
 ``/autopair_hello``, ``/autopair`` and the ``/ayl_ping`` reachability check.
 
-A device bot this computer does not know yet cannot start pairing. Its first
-message is listed for the owner as a request (bot id and @username, kept in
-memory only), and pairing is accepted once the owner approves it in the admin
-page. The pairing password is still required after that.
+Who may ask (``policy``):
+
+* ``approve`` (default): a device bot this computer does not know yet cannot
+  start pairing. Its first message is listed for the owner as a request (bot id
+  and @username, kept in memory only), and pairing is accepted once the owner
+  approves it in the admin page.
+* ``listed``: only device bots the owner approved or added by @username. Others
+  get no reply.
+* ``anyone``: any device bot may try; the pairing password decides.
+
+The pairing password is still required in every case. A bot added by @username
+is pinned to its bot id the first time it writes.
 
 Telegram Serverless is deliberately not used: its endpoints answer only a
 Mini App opened inside Telegram, and turning it on for a bot moves that
@@ -199,8 +207,15 @@ class SlidingWindowLimiter:
 # ── Configuration ───────────────────────────────────────────────────────────
 
 
+POLICY_APPROVE = "approve"
+POLICY_LISTED = "listed"
+POLICY_ANYONE = "anyone"
+POLICIES = (POLICY_APPROVE, POLICY_LISTED, POLICY_ANYONE)
+MAX_ADDED_USERNAMES = 32
+
+
 def default_link_config() -> Dict[str, Any]:
-    return {"enabled": True, "allow_new_devices": True, "require_approval": True, "devices": {}}
+    return {"enabled": True, "allow_new_devices": True, "require_approval": True, "devices": {}, "added_usernames": []}
 
 
 def apply_default_link_config(cfg: Dict[str, Any]) -> bool:
@@ -223,6 +238,9 @@ def apply_default_link_config(cfg: Dict[str, Any]) -> bool:
     if not isinstance(link.get("devices"), dict):
         link["devices"] = {}
         changed = True
+    if not isinstance(link.get("added_usernames"), list):
+        link["added_usernames"] = []
+        changed = True
     return changed
 
 
@@ -238,7 +256,65 @@ def link_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         devices = raw.get("devices")
         merged["devices"] = {str(key): dict(value) for key, value in devices.items()
                              if isinstance(value, dict)} if isinstance(devices, dict) else {}
+        added = raw.get("added_usernames")
+        names: List[str] = []
+        for item in added if isinstance(added, list) else []:
+            name = normalize_bot_username(item)
+            if name and name.lower() not in {existing.lower() for existing in names}:
+                names.append(name)
+        merged["added_usernames"] = names[:MAX_ADDED_USERNAMES]
     return merged
+
+
+def link_policy(cfg: Optional[Dict[str, Any]]) -> str:
+    settings = link_config(cfg)
+    if not settings["allow_new_devices"]:
+        return POLICY_LISTED
+    return POLICY_APPROVE if settings["require_approval"] else POLICY_ANYONE
+
+
+def apply_policy(link_cfg: Dict[str, Any], policy: str) -> None:
+    """Set the two stored switches from one of ``POLICIES``. Mutates ``link_cfg``."""
+    if policy not in POLICIES:
+        raise ValueError("Choose who can connect.")
+    link_cfg["allow_new_devices"] = policy != POLICY_LISTED
+    link_cfg["require_approval"] = policy == POLICY_APPROVE
+
+
+def added_username_match(cfg: Optional[Dict[str, Any]], username: str) -> bool:
+    lower = normalize_bot_username(username).lower()
+    return bool(lower) and any(name.lower() == lower for name in link_config(cfg)["added_usernames"])
+
+
+def add_username(cfg: Dict[str, Any], username: str) -> str:
+    """Allow a device bot by @username before it has written. Mutates ``cfg``."""
+    name = normalize_bot_username(username)
+    if not name:
+        raise ValueError("Enter a bot username, such as @my_phone_autoyou_bot.")
+    apply_default_link_config(cfg)
+    link = cfg["telegram"][CONFIG_SECTION]
+    if any(str((entry or {}).get("username") or "").lower() == name.lower() for entry in link["devices"].values()):
+        return name
+    names = [item for item in link["added_usernames"] if normalize_bot_username(item).lower() != name.lower()]
+    if len(names) >= MAX_ADDED_USERNAMES:
+        raise ValueError("Remove a device bot before adding another.")
+    link["added_usernames"] = names + [name]
+    return name
+
+
+def remove_added_username(cfg: Dict[str, Any], username: str) -> bool:
+    apply_default_link_config(cfg)
+    link = cfg["telegram"][CONFIG_SECTION]
+    lower = normalize_bot_username(username).lower()
+    before = len(link["added_usernames"])
+    link["added_usernames"] = [item for item in link["added_usernames"] if normalize_bot_username(item).lower() != lower]
+    return len(link["added_usernames"]) != before
+
+
+def bind_added_device(cfg: Dict[str, Any], bot_id: str, username: str) -> None:
+    """A bot added by @username wrote for the first time: pin it to its bot id. Mutates ``cfg``."""
+    remove_added_username(cfg, username)
+    approve_device(cfg, bot_id, username)
 
 
 def link_enabled(cfg: Optional[Dict[str, Any]]) -> bool:
@@ -252,11 +328,12 @@ def is_known_device(cfg: Optional[Dict[str, Any]], bot_id: str) -> bool:
     return str(bot_id) in link_config(cfg)["devices"]
 
 
-def sender_allowed(cfg: Optional[Dict[str, Any]], bot_id: str) -> bool:
+def sender_allowed(cfg: Optional[Dict[str, Any]], bot_id: str, username: str = "") -> bool:
     if not link_enabled(cfg):
         return False
     settings = link_config(cfg)
-    return str(bot_id) in settings["devices"] or settings["allow_new_devices"]
+    return (str(bot_id) in settings["devices"] or settings["allow_new_devices"]
+            or (bool(username) and added_username_match(cfg, username)))
 
 
 def needs_approval(cfg: Optional[Dict[str, Any]], bot_id: str) -> bool:
@@ -323,6 +400,8 @@ def public_status(cfg: Optional[Dict[str, Any]], *, bot_username: str = "", bot_
         "enabled": settings["enabled"],
         "allow_new_devices": settings["allow_new_devices"],
         "require_approval": settings["require_approval"],
+        "policy": link_policy(cfg),
+        "added_usernames": list(settings["added_usernames"]),
         "requests": list(requests or []),
         "devices": devices,
         "bot_to_bot": dict(bot_to_bot or {"state": "unknown"}),
@@ -349,6 +428,7 @@ class TelegramLinkService:
         process_pairing: ProcessPairing,
         get_config: Callable[[], Optional[Dict[str, Any]]],
         remember_device: Callable[[str, str], None],
+        bind_device: Optional[Callable[[str, str], None]] = None,
         fragment_consumed: str = "__autopair_fragment_consumed__",
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -356,6 +436,7 @@ class TelegramLinkService:
         self._process_pairing = process_pairing
         self._get_config = get_config
         self._remember_device = remember_device
+        self._bind_device = bind_device
         self._fragment_consumed = fragment_consumed
         self._sleep = sleep
         self._clock = clock
@@ -429,13 +510,12 @@ class TelegramLinkService:
             await self.send(bot, username, request_id, f"{ERROR_COMMAND}\n{APPROVAL_ERROR}")
 
     def _trim_senders(self) -> None:
+        # Strangers can grow per-sender bookkeeping; keep it bounded.
         if len(self._sender_locks) > MAX_TRACKED_SENDERS:
             for key in [key for key, lock in self._sender_locks.items() if not lock.locked()]:
                 self._sender_locks.pop(key, None)
         if len(self._last_error_reply) > MAX_TRACKED_SENDERS:
             self._last_error_reply.clear()
-        if len(self._known_limiter._events) > 4096 or len(self._stranger_limiter._events) > 4096:
-            self._stranger_limiter._events.clear()
 
     def _rate_allowed(self, cfg: Optional[Dict[str, Any]], bot_id: str) -> bool:
         if is_known_device(cfg, bot_id):
@@ -454,14 +534,25 @@ class TelegramLinkService:
         cfg = self._get_config()
         # Bots that are not speaking this protocol, or are not allowed, get
         # nothing back: no reply means no bot-to-bot loop and no oracle.
-        if frame is None or not bot_id or not username or not sender_allowed(cfg, bot_id):
+        if frame is None or not bot_id or not username or not sender_allowed(cfg, bot_id, username):
+            return True
+        if not is_known_device(cfg, bot_id) and added_username_match(cfg, username):
+            # Added by @username: the first bot with that name is the one, from now on by id.
+            if self._bind_device is not None:
+                try:
+                    self._bind_device(bot_id, username)
+                except Exception as exc:
+                    LOGGER.warning("Telegram Link could not save the added device bot: %s", type(exc).__name__)
+            cfg = self._get_config()
+        self._trim_senders()
+        if needs_approval(cfg, bot_id) and not is_known_device(cfg, bot_id):
+            # A stranger is only told to wait for approval, so its first frame is
+            # enough; it never gets space in the reassembly buffer.
+            if frame.index == 1:
+                await self._handle_stranger(bot, bot_id, username, frame.request_id, frame.chunk)
             return True
         command = self._assembler.add(bot_id, frame)
         if command is None:
-            return True
-        self._trim_senders()
-        if needs_approval(cfg, bot_id):
-            await self._handle_stranger(bot, bot_id, username, frame.request_id, command)
             return True
         lock = self._sender_locks.setdefault(bot_id, asyncio.Lock())
         async with lock:

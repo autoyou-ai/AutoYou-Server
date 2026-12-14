@@ -20511,9 +20511,12 @@ def _remember_telegram_link_device(bot_id: str, username: str) -> None:
     if STATE.config is None:
         return
     if telegram_link.is_known_device(STATE.config, bot_id):
-        # Known devices only refresh their counters; skip the keystore write.
-        telegram_link.record_device(STATE.config, bot_id, username)
-        return
+        entry = telegram_link.link_config(STATE.config)["devices"].get(str(bot_id)) or {}
+        if int(entry.get("pair_count") or 0) > 0:
+            # Known devices only refresh their counters; skip the keystore write.
+            telegram_link.record_device(STATE.config, bot_id, username)
+            return
+        # Approved before it ever paired: its first pairing is worth saving.
     if _config_write_block_reason():
         telegram_link.record_device(STATE.config, bot_id, username)
         LOGGER.info("Telegram Link paired a new device bot; it is remembered until restart because the configuration is locked.")
@@ -20524,6 +20527,19 @@ def _remember_telegram_link_device(bot_id: str, username: str) -> None:
     LOGGER.info("Telegram Link remembered a new device bot after it paired.")
 
 
+def _bind_telegram_link_added_device(bot_id: str, username: str) -> None:
+    """A device bot the owner added by @username wrote for the first time: pin it to its id."""
+    if STATE.config is None:
+        return
+    if _config_write_block_reason():
+        telegram_link.bind_added_device(STATE.config, bot_id, username)
+        return
+    cfg = _loaded_config_for_update(copy_config=True)
+    telegram_link.bind_added_device(cfg, bot_id, username)
+    STATE.config = _save_and_reload_state_config(cfg)
+    LOGGER.info("Telegram Link: a device bot added by name wrote for the first time and is now allowed by id.")
+
+
 def _get_telegram_link_service() -> telegram_link.TelegramLinkService:
     global _TELEGRAM_LINK_SERVICE
     if _TELEGRAM_LINK_SERVICE is None:
@@ -20531,6 +20547,7 @@ def _get_telegram_link_service() -> telegram_link.TelegramLinkService:
             process_pairing=_telegram_link_process_pairing,
             get_config=lambda: STATE.config,
             remember_device=_remember_telegram_link_device,
+            bind_device=_bind_telegram_link_added_device,
             fragment_consumed=pairing_router.FRAGMENT_CONSUMED,
         )
     return _TELEGRAM_LINK_SERVICE
