@@ -34,11 +34,11 @@ halo==0.0.31
 websocket-client==1.9.2
 soundfile==0.14.0
 scipy==1.18.1
-ctranslate2>=4.9.1
+ctranslate2>=4.9.2
 onnxruntime>=1.32.0
 log_symbols>=0.0.14
 spinners>=0.0.24
-termcolor>=1.1.0
+termcolor>=3.4.0
 colorama>=0.3.9
 coloredlogs>=15.0.1
 flatbuffers>=2.0
@@ -46,4 +46,4 @@ flatbuffers>=2.0
 # - it pulls stanza via transitive deps and introduced a CVE path in scanning.
 # - sentence-stream is the minimal-risk API-level replacement when streaming segmentation is needed.
 azure-cognitiveservices-speech>=1.53.1
-elevenlabs>=2.81.0
+elevenlabs>=2.82.0
