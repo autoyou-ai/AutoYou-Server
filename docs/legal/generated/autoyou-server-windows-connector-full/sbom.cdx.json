@@ -535,7 +535,7 @@
       "properties": [
         {
           "name": "specifier",
-          "value": "^8.23.0"
+          "value": "^8.23.2"
         },
         {
           "name": "autoyou:ecosystem",
@@ -546,9 +546,9 @@
           "value": "node/whatsapp/package.json"
         }
       ],
-      "purl": "pkg:npm/ws@8.23.0",
+      "purl": "pkg:npm/ws@8.23.2",
       "type": "library",
-      "version": "8.23.0"
+      "version": "8.23.2"
     },
     {
       "licenses": [
@@ -4184,7 +4184,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-12-13T17:06:13+00:00",
+    "timestamp": "2026-12-14T02:24:53+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -4193,7 +4193,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:9dc7e1b8-5072-4b0a-890c-bbcb5fc517a2",
+  "serialNumber": "urn:uuid:f70f07c2-a469-4b11-a2fb-662aec0edb82",
   "specVersion": "1.5",
   "version": 1
 }
