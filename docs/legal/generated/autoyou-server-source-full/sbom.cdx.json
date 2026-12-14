@@ -887,11 +887,11 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "av>=10.0.0"
+          "value": "av>=19.0.2"
         },
         {
           "name": "specifier",
-          "value": ">=10.0.0"
+          "value": ">=19.0.2"
         },
         {
           "name": "autoyou:ecosystem",
@@ -4110,7 +4110,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-12-13T17:06:13+00:00",
+    "timestamp": "2026-12-14T02:34:32+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -4119,7 +4119,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:b40f1e57-244a-46a5-bceb-07d9f3b7e597",
+  "serialNumber": "urn:uuid:b2d46ffa-1542-489e-8f13-a17e2ea7bccc",
   "specVersion": "1.5",
   "version": 1
 }
