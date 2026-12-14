@@ -17,5 +17,5 @@ safetensors>=0.4.3
 # CUDA 4-bit loading is optional. It is not required by the CPU, ROCm, or
 # Apple MPS paths and does not ship a portable macOS runtime.
 bitsandbytes>=0.43.0; platform_system == "Linux" or platform_system == "Windows"
-sentencepiece>=0.2.1
+sentencepiece>=0.2.3
 psutil>=5.9.0
