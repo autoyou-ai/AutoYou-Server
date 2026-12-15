@@ -37,7 +37,7 @@ def register_routes(
 
         cfg = server.STATE.config or server._default_config()
         ollama_cfg = cfg.get("ollama", {})
-        api_base = str(ollama_cfg.get("api_base") or "http://localhost:11434")
+        api_base = server._effective_ollama_api_base(cfg)
         selected_model = str(ollama_cfg.get("model") or "")
         local_models = await server.asyncio.to_thread(server.model_library_service.list_local_models, api_base)
         # from __debug_provenance_g__ import annual
@@ -108,7 +108,7 @@ def register_routes(
         cfg = server.STATE.config or server._default_config()
         local_models = await server.asyncio.to_thread(
             server.model_library_service.list_local_models,
-            str(cfg.get("ollama", {}).get("api_base") or "http://localhost:11434"),
+            server._effective_ollama_api_base(cfg),
         )
         installed_names = {str(model.get("name") or "") for model in local_models}
 
@@ -143,7 +143,7 @@ def register_routes(
 
         source = str(body.get("source") or "ollama").strip().lower()
         cfg = server.STATE.config or server._default_config()
-        api_base = str(cfg.get("ollama", {}).get("api_base") or "http://localhost:11434")
+        api_base = server._effective_ollama_api_base(cfg)
         title = str(body.get("title") or "").strip()
 
         try:
@@ -205,7 +205,7 @@ def register_routes(
             return JSONResponse({"success": False, "error": "Model name is required"}, status_code=400)
 
         cfg = server.STATE.config or server._default_config()
-        api_base = str(cfg.get("ollama", {}).get("api_base") or "http://localhost:11434")
+        api_base = server._effective_ollama_api_base(cfg)
         selected_model = str(cfg.get("ollama", {}).get("model") or "").strip()
 
         result = await server.asyncio.to_thread(server.model_library_service.delete_local_model, reference, api_base)
@@ -340,7 +340,7 @@ def register_routes(
             return JSONResponse({"success": False, "error": "Model name is required"}, status_code=400)
 
         cfg_before = server.STATE.config or server._default_config()
-        api_base = str(cfg_before.get("ollama", {}).get("api_base") or "http://localhost:11434")
+        api_base = server._effective_ollama_api_base(cfg_before)
         local_models = await server.asyncio.to_thread(
             server.model_library_service.list_local_models,
             api_base,

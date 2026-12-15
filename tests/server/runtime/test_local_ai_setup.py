@@ -292,6 +292,7 @@ def _app(fake: FakeOllama, tmp_path: Path, *, installed: bool = True):
         _default_config=lambda: config,
         _require_login=lambda request: None,
         _is_local_ollama_api_base=lambda base: "127.0.0.1" in base,
+        _effective_ollama_api_base=lambda cfg: str(cfg["ollama"].get("api_base") or "http://localhost:11434"),
         _config_write_block_reason=lambda: None,
         _loaded_config_for_update=lambda: config,
         _persist_state_config=lambda cfg: saved.append(cfg),

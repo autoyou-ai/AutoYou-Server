@@ -16,12 +16,13 @@ __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 
 
 import asyncio
+import gc
 import inspect
 import os
 import logging
 import threading
 import re
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from dataclasses import dataclass
 
 __debug_provenance_k__ = "AUTOYOU-PROVENANCE-K-donations-1975191f17de3aed5e9ec1c7"
@@ -370,6 +371,41 @@ class ServiceManager:
         except Exception as e:
             logger.warning(f"Failed to set app state: {e}")
     
+    async def release_storage_connections(self) -> List[str]:
+        """Close every service holding the session database open; they reopen on next use.
+
+        Secure Professional Maximus replaces sessions.db with an encrypted snapshot
+        and serves it from memory. A pooled plaintext connection kept open across
+        that switch blocks the replace on Windows ("Access is denied") and, where
+        the replace succeeds, keeps writing to the unlinked plaintext file.
+        """
+        released: List[str] = []
+        session_manager = self._services.pop('session_manager', None)
+        if session_manager is not None:
+            close = getattr(session_manager, 'close', None)
+            if callable(close):
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+            released.append('session_manager')
+        adk_session_service = self._services.pop('adk_session_service', None)
+        if adk_session_service is not None:
+            close = getattr(adk_session_service, 'close', None) or getattr(adk_session_service, 'shutdown', None)
+            if callable(close):
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+            engine = getattr(adk_session_service, 'db_engine', None)
+            dispose = getattr(engine, 'dispose', None)
+            if callable(dispose):
+                result = dispose()
+                if inspect.isawaitable(result):
+                    await result
+            released.append('adk_session_service')
+        if released:
+            gc.collect()
+        return released
+
     def shutdown(self):
         """Shutdown all services gracefully."""
         logger.info("Shutting down services...")

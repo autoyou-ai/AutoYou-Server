@@ -1378,9 +1378,25 @@ def register_routes(
             # unseal_secure_storage stages+swaps atomically and only then tears the
             # in-memory adapter down, so a failure here leaves Maximus fully intact.
             storage_unsealed = None
+            await server._release_storage_connections_for_transition(mode)
             if mode != server.SECURE_PROFESSIONAL_MAXIMUS_MODE and server.secure_storage_enabled():
                 storage_unsealed = server.unseal_secure_storage(scan_roots=server._secure_storage_scan_roots())
-            server.STATE.config = server._save_and_reload_state_config(cfg)
+            entering_maximus = (
+                mode == server.SECURE_PROFESSIONAL_MAXIMUS_MODE and not server.secure_storage_enabled()
+            )
+            previous_cfg = server.copy.deepcopy(server.STATE.config) if entering_maximus else None
+            try:
+                server.STATE.config = server._save_and_reload_state_config(cfg)
+            except Exception:
+                # The config was written as Maximus before sealing failed; left so,
+                # every later unlock and sign-in re-runs the failed seal. Put the
+                # previous mode back (storage was already stepped back).
+                if previous_cfg is not None and not server.secure_storage_enabled():
+                    try:
+                        server.STATE.config = server._save_and_reload_state_config(previous_cfg)
+                    except Exception as restore_error:
+                        server.LOGGER.error("Could not restore the previous security mode: %s", restore_error)
+                raise
             # _save_and_reload_state_config runs the stranded-envelope sweep for
             # the case this branch cannot see: Maximus sealed stores in an earlier
             # process, so the boundary was never live here and the unseal above was

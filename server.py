@@ -5629,6 +5629,37 @@ def _log_secure_storage_recovery_outcome() -> None:
         )
 
 
+def _storage_transition_pending(target_mode: Optional[str]) -> bool:
+    """True when saving target_mode switches the encrypted storage boundary on or off."""
+    if not target_mode:
+        return False
+    entering = _normalize_security_mode(target_mode, default="") == SECURE_PROFESSIONAL_MAXIMUS_MODE
+    return entering != bool(secure_storage_enabled())
+
+
+async def _release_storage_connections_for_transition(target_mode: Optional[str]) -> List[str]:
+    """Close this process's long-lived session database connections before Maximus is switched.
+
+    Seen 2026-12-15 in the packaged Windows app: after one chat, enabling Maximus
+    failed with HTTP 500 because the pooled ADK session engine still held
+    sessions.db open, so the encrypted snapshot could not replace it.
+    """
+    if not _storage_transition_pending(target_mode):
+        return []
+    manager = getattr(STATE, "service_manager", None)
+    release = getattr(manager, "release_storage_connections", None)
+    if not callable(release):
+        return []
+    try:
+        released = await release()
+    except Exception as exc:
+        LOGGER.warning("Could not release session database connections before the storage change: %s", exc)
+        return []
+    if released:
+        LOGGER.info("Released %s before changing encrypted storage", ", ".join(released))
+    return list(released or [])
+
+
 def _secure_storage_recovery_status() -> Dict[str, Any]:
     """Summarise the last stranded-envelope sweep for the admin UI.
 
@@ -5743,7 +5774,21 @@ def _configure_secure_storage_for_config(
         if not storage_was_enabled:
             disable_secure_storage()
         raise
-    _migrate_secure_control_files()
+    try:
+        _migrate_secure_control_files()
+    except Exception:
+        # A switch into Maximus that cannot seal every eager store must not leave
+        # this process half-converted: every later request (sign-in included)
+        # would retry the seal and fail. Restore what was sealed and step back.
+        if not storage_was_enabled:
+            try:
+                unseal_secure_storage(scan_roots=_secure_storage_scan_roots())
+            except Exception as rollback_error:
+                LOGGER.error("Could not restore storage after a failed Maximus switch: %s", rollback_error)
+            finally:
+                if secure_storage_enabled():
+                    disable_secure_storage()
+        raise
     return status
 
 
@@ -6820,6 +6865,26 @@ def _is_native_gateway_provider(provider: Optional[str] = None) -> bool:
     return str(selected or "").strip().lower() in _NATIVE_GATEWAY_PROVIDERS
 
 
+def _effective_ollama_api_base(cfg: Optional[Dict[str, Any]] = None) -> str:
+    """The Ollama endpoint every caller must use: the AI provider, Model Library and Local AI.
+
+    A packaged deployment (Docker, WSL service, native app) may point the server at
+    another Ollama with OLLAMA_API_BASE (Docker Compose: host.docker.internal). That
+    wins while the saved setting is still the default; an explicit saved address wins
+    otherwise. Model downloads must reach the same Ollama the AI uses, or a model
+    pulled in the admin page never appears to the assistant.
+    """
+    default_api_base = "http://localhost:11434"
+    source = cfg if isinstance(cfg, dict) else (STATE.config or {})
+    ollama_cfg = source.get("ollama") if isinstance(source.get("ollama"), dict) else {}
+    configured = str(ollama_cfg.get("api_base") or "").strip()
+    env_api_base = str(os.getenv("OLLAMA_API_BASE") or "").strip()
+    packaged = str(os.getenv("AUTOYOU_PACKAGED_RUNTIME") or "").strip().lower() in {"1", "true", "yes", "on"}
+    if env_api_base and (not configured or (packaged and configured == default_api_base)):
+        return env_api_base
+    return configured or default_api_base
+
+
 def _apply_google_api_config_to_env() -> None:
     """Apply all AI provider settings from configuration to environment variables.
 
@@ -6834,21 +6899,10 @@ def _apply_google_api_config_to_env() -> None:
     ai_prov_config = STATE.config.get("ai_provider", {})
 
     # ── Ollama / Google (legacy section) ─────────────────────────────────────
-    configured_ollama_api_base = str(ollama_config.get("api_base") or "").strip()
     configured_ollama_model = str(ollama_config.get("model") or "").strip()
-    env_ollama_api_base = str(os.getenv("OLLAMA_API_BASE") or "").strip()
     env_ollama_model = str(os.getenv("OLLAMA_MODEL") or "").strip()
     preserve_packaged_env = str(os.getenv("AUTOYOU_PACKAGED_RUNTIME") or "").strip().lower() in {"1", "true", "yes", "on"}
-    default_ollama_api_base = "http://localhost:11434"
-
-    if (
-        preserve_packaged_env
-        and env_ollama_api_base
-        and (not configured_ollama_api_base or configured_ollama_api_base == default_ollama_api_base)
-    ):
-        ollama_api_base = env_ollama_api_base
-    else:
-        ollama_api_base = configured_ollama_api_base or default_ollama_api_base
+    ollama_api_base = _effective_ollama_api_base(STATE.config)
 
     if (
         preserve_packaged_env
@@ -8147,6 +8201,9 @@ async def _apply_admin_ui_config_update(
             )
         updated_cfg.setdefault("security", {})["mode"] = mode
 
+    await _release_storage_connections_for_transition(
+        ((updated_cfg.get("security") or {}) if isinstance(updated_cfg.get("security"), dict) else {}).get("mode")
+    )
     previous_page_bind_host = _page_service_bind_host(STATE.config or {})
     STATE.config = _save_and_reload_state_config(updated_cfg)
 

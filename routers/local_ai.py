@@ -36,7 +36,7 @@ def local_ai_settings(server: Any) -> SetupSettings:
     ollama_cfg = cfg.get("ollama") if isinstance(cfg.get("ollama"), dict) else {}
     provider_cfg = cfg.get("ai_provider") if isinstance(cfg.get("ai_provider"), dict) else {}
     provider = str(provider_cfg.get("provider") or server.os.getenv("AI_PROVIDER") or "ollama").strip().lower()
-    api_base = str(ollama_cfg.get("api_base") or server.os.getenv("OLLAMA_API_BASE") or "http://localhost:11434").strip()
+    api_base = str(server._effective_ollama_api_base(cfg)).strip()
     configured = normalize_ollama_model_name(ollama_cfg.get("model") or server.os.getenv("OLLAMA_MODEL") or "")
     setup_cfg = cfg.get("local_ai_setup") if isinstance(cfg.get("local_ai_setup"), dict) else {}
     return SetupSettings(

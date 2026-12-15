@@ -251,3 +251,30 @@ def test_ensure_local_ollama_runtime_ready_skips_remote_api_base(monkeypatch):
     server._ensure_local_ollama_runtime_ready()
 
     assert launches == []
+
+
+def test_model_library_and_local_ai_use_the_same_ollama_as_the_assistant(monkeypatch):
+    """Docker Compose points OLLAMA_API_BASE at the host; the saved setting is still the default.
+
+    Before 2026-12-14 the Model Library read only the saved setting, so inside Docker it listed,
+    pulled and deleted models on the container's own localhost while the assistant used the host.
+    """
+    from routers.local_ai import local_ai_settings
+
+    default_cfg = {"ollama": {"api_base": "http://localhost:11434", "model": "qwen3.5:4b"}}
+    monkeypatch.setenv("AUTOYOU_PACKAGED_RUNTIME", "1")
+    monkeypatch.setenv("OLLAMA_API_BASE", "http://host.docker.internal:11434")
+    monkeypatch.setattr(server.STATE, "config", default_cfg)
+
+    assert server._effective_ollama_api_base(default_cfg) == "http://host.docker.internal:11434"
+    assert local_ai_settings(server).api_base == "http://host.docker.internal:11434"
+
+    explicit = {"ollama": {"api_base": "http://192.0.2.10:11434"}}
+    assert server._effective_ollama_api_base(explicit) == "http://192.0.2.10:11434"
+
+    monkeypatch.delenv("AUTOYOU_PACKAGED_RUNTIME")
+    assert server._effective_ollama_api_base(default_cfg) == "http://localhost:11434"
+    assert server._effective_ollama_api_base({"ollama": {}}) == "http://host.docker.internal:11434"
+
+    routes = (Path(server.__file__).resolve().parent / "routers" / "models.py").read_text(encoding="utf-8")
+    assert "localhost:11434" not in routes

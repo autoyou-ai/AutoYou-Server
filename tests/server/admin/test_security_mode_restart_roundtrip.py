@@ -176,3 +176,171 @@ def test_security_upgrade_kill_restart_downgrade_kill_restart(tmp_path, packaged
                 process.stdout.close()
         assert result, stderr_path.read_text(encoding="utf-8")
         assert json.loads(result) == {"mode": expected_mode, "data_preserved": True}
+
+
+OPEN_SESSION_DB_WORKER = r'''
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+output = sys.stdout
+sys.stdout = sys.stderr
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(1, str(Path(sys.argv[1]).parent))
+
+import server
+import service_manager
+from fastapi.testclient import TestClient
+from shared import secure_storage
+
+secure_storage.keyring_available = lambda: False
+password = "synthetic-open-db-password"
+server._require_api_login = lambda request: None
+server._config_write_block_reason = lambda: None
+
+async def bootstrap_payload():
+    return {"config": {"security": {"mode": server.get_security_mode()}}}
+
+server._build_admin_ui_bootstrap_payload = bootstrap_payload
+config = server._default_config()
+config["security"]["mode"] = "secure"
+config["ai_agent"]["memory_backend"] = "legacy"
+server._save_and_reload_state_config(config, server_password=password, preferred_store=server.CONFIG_STORE_ENCRYPTED)
+asyncio.run(server.bootstrap_password_and_config())
+
+db_path = server._CONFIG_DIR / "sessions.db"
+manager = service_manager.ServiceManager(service_manager.ServiceConfig(db_path=str(db_path), adk_db_path=str(db_path)))
+server.STATE.service_manager = manager
+
+with TestClient(server.admin_app) as client:
+    adk = manager.initialize_adk_services()
+    # A chat turn: the pooled engine now holds sessions.db (and its WAL) open.
+    created = client.portal.call(lambda: adk.create_session(app_name="synthetic", user_id="synthetic-user", session_id="synthetic-session"))
+    response = client.post("/api/admin/security/mode", json={"mode": server.SECURE_PROFESSIONAL_MAXIMUS_MODE})
+    assert response.status_code == 200, response.text
+    assert db_path.read_bytes().startswith(secure_storage.SQLITE_HEADER)
+    reopened = manager.initialize_adk_services()
+    session = client.portal.call(lambda: reopened.get_session(app_name="synthetic", user_id="synthetic-user", session_id="synthetic-session"))
+    output.write(json.dumps({"mode": server.get_security_mode(), "session_kept": session is not None and session.id == created.id}) + "\n")
+    output.flush()
+'''
+
+
+def test_maximus_switch_succeeds_while_the_session_database_is_open(tmp_path):
+    """Seen 2026-12-15 in the packaged Windows app: Maximus after a chat returned HTTP 500 (WinError 5 on sessions.db)."""
+    pytest.importorskip("google.adk.sessions")
+    worker = tmp_path / "open_db_worker.py"
+    worker.write_text(OPEN_SESSION_DB_WORKER, encoding="utf-8")
+    env = os.environ.copy()
+    env["AUTOYOU_TEST_ROOT"] = str(tmp_path / "runtime")
+    clear_test_runtime_state_overrides(env)
+    env["AUTOYOU_SERVER_PASSWORD"] = "synthetic-open-db-password"
+    env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
+    env["PYTHON_DOTENV_DISABLED"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+    env.pop("AUTOYOU_PACKAGED_RUNTIME", None)
+    completed = subprocess.run(
+        [sys.executable, str(worker), str(SERVER_ROOT)],
+        cwd=SERVER_ROOT, env=env, capture_output=True, text=True, timeout=180,
+        **process_spawn_kwargs(hide_window=True),
+    )
+    lines = [line for line in completed.stdout.splitlines() if line.startswith("{")]
+    assert lines, completed.stderr[-4000:]
+    assert json.loads(lines[-1]) == {"mode": "secure_professional_maximus", "session_kept": True}
+
+
+FAILED_SEAL_WORKER = r'''
+import asyncio
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+output = sys.stdout
+sys.stdout = sys.stderr
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(1, str(Path(sys.argv[1]).parent))
+
+import server
+from fastapi.testclient import TestClient
+from shared import secure_storage
+
+secure_storage.keyring_available = lambda: False
+password = "synthetic-failed-seal-password"
+server._require_api_login = lambda request: None
+server._config_write_block_reason = lambda: None
+
+async def bootstrap_payload():
+    return {"config": {"security": {"mode": server.get_security_mode()}}}
+
+server._build_admin_ui_bootstrap_payload = bootstrap_payload
+config = server._default_config()
+config["security"]["mode"] = "secure"
+config["ai_agent"]["memory_backend"] = "legacy"
+server._save_and_reload_state_config(config, server_password=password, preferred_store=server.CONFIG_STORE_ENCRYPTED)
+asyncio.run(server.bootstrap_password_and_config())
+
+db_path = server._CONFIG_DIR / "sessions.db"
+connection = sqlite3.connect(db_path)
+connection.execute("CREATE TABLE records (value TEXT NOT NULL)")
+connection.execute("INSERT INTO records VALUES ('synthetic-kept-record')")
+connection.commit()
+connection.close()
+
+real_seal = secure_storage.seal_secure_paths
+def seal_then_fail(paths):
+    real_seal([p for p in paths if Path(p).name != "sessions.db"])
+    raise PermissionError("synthetic: sessions.db is held open by another handle")
+server.seal_secure_paths = seal_then_fail if hasattr(server, "seal_secure_paths") else None
+secure_storage.seal_secure_paths = seal_then_fail
+
+with TestClient(server.admin_app) as client:
+    failed = client.post("/api/admin/security/mode", json={"mode": server.SECURE_PROFESSIONAL_MAXIMUS_MODE})
+secure_storage.seal_secure_paths = real_seal
+if hasattr(server, "seal_secure_paths"):
+    server.seal_secure_paths = real_seal
+
+saved = server._load_config_from_store(server.CONFIG_STORE_ENCRYPTED, password=password) or {}
+# A restart or sign-in reloads the saved mode; before the fix it said Maximus and every unlock re-ran the failed seal.
+plain = sqlite3.connect(db_path)
+try:
+    kept = plain.execute("SELECT value FROM records").fetchall()
+finally:
+    plain.close()
+output.write(json.dumps({
+    "failed_status": failed.status_code,
+    "storage_enabled": secure_storage.secure_storage_enabled(),
+    "mode": server.get_security_mode(),
+    "saved_mode": ((saved.get("security") or {}).get("mode")),
+    "kept": kept,
+}) + "\n")
+output.flush()
+'''
+
+
+def test_a_failed_maximus_switch_rolls_back_instead_of_wedging_the_server(tmp_path):
+    """After the 2026-12-15 failure every later request retried the seal; sign-in itself then failed."""
+    worker = tmp_path / "failed_seal_worker.py"
+    worker.write_text(FAILED_SEAL_WORKER, encoding="utf-8")
+    env = os.environ.copy()
+    env["AUTOYOU_TEST_ROOT"] = str(tmp_path / "runtime")
+    clear_test_runtime_state_overrides(env)
+    env["AUTOYOU_SERVER_PASSWORD"] = "synthetic-failed-seal-password"
+    env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
+    env["PYTHON_DOTENV_DISABLED"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+    env.pop("AUTOYOU_PACKAGED_RUNTIME", None)
+    completed = subprocess.run(
+        [sys.executable, str(worker), str(SERVER_ROOT)],
+        cwd=SERVER_ROOT, env=env, capture_output=True, text=True, timeout=180,
+        **process_spawn_kwargs(hide_window=True),
+    )
+    lines = [line for line in completed.stdout.splitlines() if line.startswith("{")]
+    assert lines, completed.stderr[-4000:]
+    result = json.loads(lines[-1])
+    assert result["failed_status"] == 500
+    assert result["storage_enabled"] is False
+    assert result["mode"] == "secure"
+    assert result["saved_mode"] == "secure"
+    assert result["kept"] == [["synthetic-kept-record"]]

@@ -280,6 +280,7 @@ def test_local_model_selection_keeps_native_ollama_gateway():
         ollama_service=FakeOllamaService(),
         LOGGER=SimpleNamespace(warning=lambda *_args, **_kwargs: None),
         _require_login=lambda _request: None,
+        _effective_ollama_api_base=lambda config: str(config["ollama"].get("api_base") or "http://localhost:11434"),
         _config_write_block_reason=lambda: "",
         _json_config_write_blocked_response=lambda reason: (_ for _ in ()).throw(AssertionError(reason)),
         _default_config=lambda: copy.deepcopy(cfg),
