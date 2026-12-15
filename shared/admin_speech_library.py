@@ -202,7 +202,7 @@ class SpeechDownloadJob:
 class SpeechModelLibraryService:
     def __init__(self) -> None:
         self._jobs: Dict[str, SpeechDownloadJob] = {}
-        self._jobs_lock = threading.Lock()
+        self._jobs_lock = threading.RLock()
 
     def uses_faster_whisper(self) -> bool:
         return bool(snapshot_download and scan_cache_dir and tqdm and _FASTER_WHISPER_MODELS)
@@ -420,14 +420,22 @@ class SpeechModelLibraryService:
         percent = 0.0
         if total > 0:
             percent = max(0.0, min(1.0, completed / total))
-        self._update_job(
-            job_id,
-            status="running",
-            message=message,
-            completed_bytes=completed,
-            total_bytes=total,
-            progress=percent,
-        )
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+            # huggingface_hub 1.x (hf_xet) keeps refreshing its progress bars on
+            # background threads after snapshot_download returns. A late refresh
+            # must not reopen a finished job, or the admin and native apps poll a
+            # completed download as "running" forever.
+            if job is None or job.status in {"completed", "failed"}:
+                return
+            self._update_job(
+                job_id,
+                status="running",
+                message=message,
+                completed_bytes=completed,
+                total_bytes=total,
+                progress=percent,
+            )
 
     def start_download_job(self, model_name: str) -> Dict[str, Any]:
         if not self.is_supported():

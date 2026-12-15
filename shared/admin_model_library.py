@@ -45,6 +45,8 @@ LOGGER = logging.getLogger("autoyou.admin.model_library")
 
 OLLAMA_SEARCH_URL = "https://ollama.com/search"
 OLLAMA_LIBRARY_URL = "https://ollama.com/library/{slug}"
+# Parameter-size badges: 8b, 0.8b, e4b, 8x7b, 1.2t, 22m.
+_OLLAMA_SIZE_TAG = re.compile(r"^(?:e|a)?\d+(?:\.\d+)?(?:x\d+(?:\.\d+)?)?[kmbt]$", re.I)
 HUGGINGFACE_MODEL_URL = "https://huggingface.co/{repo_id}"
 OLLAMA_DOWNLOAD_URL = "https://ollama.com/download"
 HF_TOKEN_ENV_NAMES = ("HF_TOKEN", "HUGGINGFACE_TOKEN")
@@ -460,10 +462,28 @@ class ModelLibraryService:
                 for el in link.find_all(attrs={"x-test-size": True})
             ]
 
+            # ollama.com renders capability, cloud and size badges as rounded
+            # chips. As of 2026-12 the title row (name plus "2mo") is the first
+            # gap-2 div, so a positional div lookup reads the wrong spans.
+            chips = [
+                (" ".join(chip.get("class") or []), " ".join(chip.get_text(" ", strip=True).split()))
+                for chip in link.find_all("span", class_=re.compile(r"(^|\s)rounded-md(\s|$)"))
+                if not chip.find("span")
+            ]
+            chips = [(classes, text) for classes, text in chips if text]
+
             if legacy_caps or legacy_sizes:
                 capabilities = legacy_caps
                 sizes = legacy_sizes
                 has_cloud_badge = any(cap.lower() == "cloud" for cap in capabilities)
+            elif chips:
+                for classes, text in chips:
+                    if "#ddf4ff" in classes or _OLLAMA_SIZE_TAG.match(text):
+                        sizes.append(text)
+                    else:
+                        capabilities.append(text)
+                        if text.lower() == "cloud":
+                            has_cloud_badge = True
             else:
                 meta_div = link.find("div", class_=re.compile(r"mt-3|gap-2"))
                 if meta_div:
@@ -485,7 +505,11 @@ class ModelLibraryService:
             pulls_el = (
                 link.find(attrs={"x-test-pull-count": True})
                 or link.find(attrs={"title": re.compile(r"downloads|pulls", re.I)})
-                or link.find("span", class_=re.compile(r"tabular-nums"))
+                or link.find(
+                    lambda tag: tag.name == "span"
+                    and "tabular-nums" in (tag.get("class") or [])
+                    and not re.match(r"^\s*Updated\b", tag.get("title") or "", re.I)
+                )
             )
             pull_count = ""
             if pulls_el:
@@ -496,7 +520,13 @@ class ModelLibraryService:
                     pull_count = pulls_el.get_text(" ", strip=True)
 
             tag_count_el = link.find(attrs={"x-test-tag-count": True})
-            updated_el = link.find(attrs={"x-test-updated": True})
+            tag_count = tag_count_el.get_text(" ", strip=True) if tag_count_el else ""
+            if not tag_count:
+                tag_span = link.find("span", string=re.compile(r"^\s*\d[\d,]*\s+tags?\s*$", re.I))
+                tag_count = " ".join(tag_span.get_text(" ", strip=True).split()) if tag_span else ""
+            updated_el = link.find(attrs={"x-test-updated": True}) or link.find(
+                attrs={"title": re.compile(r"^\s*Updated\b", re.I)}
+            )
 
             items.append(
                 {
@@ -506,7 +536,7 @@ class ModelLibraryService:
                     "capabilities": capabilities,
                     "sizes": sizes,
                     "pull_count": pull_count,
-                    "tag_count": tag_count_el.get_text(" ", strip=True) if tag_count_el else "",
+                    "tag_count": tag_count,
                     "updated": updated_el.get_text(" ", strip=True) if updated_el else "",
                     "url": f"https://ollama.com{href}",
                     "has_cloud_badge": has_cloud_badge,

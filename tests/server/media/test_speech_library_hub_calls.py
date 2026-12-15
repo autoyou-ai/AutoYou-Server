@@ -43,3 +43,36 @@ def test_stt_download_passes_only_arguments_the_installed_hub_accepts(monkeypatc
     finished = service.get_job(job.job_id)
     assert finished["status"] == "completed", finished["error"]
     assert finished["local_path"] == str(tmp_path / "snapshot")
+
+
+def test_late_progress_refresh_does_not_reopen_a_finished_download(monkeypatch, tmp_path):
+    """hf_xet refreshes its bars on background threads after snapshot_download returns.
+
+    Seen live on 2026-12-14: Whisper tiny finished, then a "Reconstruction complete"
+    refresh set the job back to "running", so every poller spun forever.
+    """
+    late_bars = []
+
+    def snapshot_download_with_lingering_bar(*args, tqdm_class=None, **kwargs):
+        bar = tqdm_class(total=100, desc="Reconstructing", disable=True)
+        bar.update(100)
+        late_bars.append(bar)
+        return str(tmp_path / "snapshot")
+
+    monkeypatch.setattr(admin_speech_library, "snapshot_download", snapshot_download_with_lingering_bar)
+    service = admin_speech_library.SpeechModelLibraryService()
+    monkeypatch.setattr(service, "uses_faster_whisper", lambda: True)
+    monkeypatch.setattr(service, "cache_dir", lambda: str(tmp_path / "hub"))
+    job = admin_speech_library.SpeechDownloadJob(
+        job_id="synthetic-late-bar", model_name="tiny", repo_id="synthetic/whisper-tiny", title="tiny"
+    )
+    service._jobs[job.job_id] = job
+
+    service._download_worker(job_id=job.job_id)
+    late_bars[0].set_description("Reconstruction complete:")
+    late_bars[0].refresh()
+    late_bars[0].close()
+
+    finished = service.get_job(job.job_id)
+    assert finished["status"] == "completed"
+    assert finished["message"] == "STT model cached locally"

@@ -239,6 +239,65 @@ def test_parse_ollama_search_results_handles_modern_layout():
     assert has_more is True
 
 
+def test_parse_ollama_search_results_handles_december_2026_layout():
+    """ollama.com moved the age into the title row; the first gap-2 div is no longer the chips.
+
+    Seen live 2026-12-14: capabilities came back as ["qwen3.5", "2mo"] and sizes as [].
+    """
+    service = ModelLibraryService()
+    html = """
+    <ul>
+      <li>
+        <a class="group grid grid-cols-1 gap-x-4 px-4 py-6" href="/library/synthetic-local">
+          <div class="flex min-w-0 items-baseline gap-2.5">
+            <h2 class="min-w-0 truncate text-xl" title="synthetic-local"><span>synthetic-local</span></h2>
+            <span class="flex-none text-[15px] tabular-nums text-muted" title="Updated October 13, 2026">2mo</span>
+          </div>
+          <div class="order-last mt-3 flex flex-wrap items-center gap-2 text-[13px]">
+            <span class="inline-flex items-center rounded-md bg-indigo-50 px-2 text-indigo-600">vision</span>
+            <span class="inline-flex items-center rounded-md bg-indigo-50 px-2 text-indigo-600">tools</span>
+          </div>
+          <p class="mt-1 line-clamp-2 text-[15px]">A synthetic local model.</p>
+          <div class="mt-3 flex flex-wrap items-center gap-2 text-sm">
+            <span class="inline-flex items-center gap-1.5 tabular-nums" title="2,500,000 downloads"><svg></svg><span>2.5M</span></span>
+            <span class="inline-flex items-center gap-1.5 tabular-nums"><svg></svg><span>12 tags</span></span>
+            <span class="inline-flex items-center rounded-md bg-[#ddf4ff] px-2 text-blue-600">0.8b</span>
+            <span class="inline-flex items-center rounded-md bg-[#ddf4ff] px-2 text-blue-600">e4b</span>
+            <span class="inline-flex items-center rounded-md bg-[#ddf4ff] px-2 text-blue-600">8x7b</span>
+          </div>
+        </a>
+      </li>
+      <li>
+        <a class="group grid" href="/library/synthetic-cloud">
+          <div class="flex min-w-0 items-baseline gap-2.5">
+            <h2 title="synthetic-cloud"><span>synthetic-cloud</span></h2>
+            <span class="flex-none tabular-nums text-muted" title="Updated December 14, 2026">9h</span>
+          </div>
+          <div class="order-last mt-3 flex flex-wrap gap-2">
+            <span class="inline-flex rounded-md bg-indigo-50 text-indigo-600">thinking</span>
+            <span class="inline-flex rounded-md bg-cyan-50 text-cyan-500">cloud</span>
+          </div>
+          <p class="mt-1">A synthetic cloud model.</p>
+        </a>
+      </li>
+    </ul>
+    """
+
+    items, _ = service._parse_ollama_search_results(html, 1)
+
+    local, cloud = items
+    assert local["capabilities"] == ["vision", "tools"]
+    assert local["sizes"] == ["0.8b", "e4b", "8x7b"]
+    assert local["pull_count"] == "2,500,000"
+    assert local["tag_count"] == "12 tags"
+    assert local["updated"] == "2mo"
+    assert local["has_cloud_badge"] is False
+    assert cloud["capabilities"] == ["thinking", "cloud"]
+    assert cloud["sizes"] == []
+    assert cloud["pull_count"] == ""
+    assert cloud["has_cloud_badge"] is True
+
+
 def test_search_huggingface_gguf_passes_filter_param():
     service = ModelLibraryService()
     captured_kwargs = {}
