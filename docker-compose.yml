@@ -33,6 +33,10 @@ services:
       # localhost or 127.0.0.1 qualifies; a LAN address still needs HTTPS.
       # Remove it if you publish 8001 on any other interface.
       - AUTOYOU_ADMIN_TRUST_PUBLISHED_LOOPBACK=1
+    # Docker Desktop resolves host.docker.internal on its own; Linux Docker Engine
+    # needs this mapping, or local AI and Model Library downloads cannot reach Ollama.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       - signal
 

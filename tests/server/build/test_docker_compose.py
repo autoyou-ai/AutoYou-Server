@@ -78,3 +78,49 @@ def test_dockerignore_excludes_live_operator_runtime_directories():
     }
     missing = sorted(required_exclusions - lines)
     assert not missing, f".dockerignore is missing live-runtime exclusions: {missing}"
+
+
+def test_docker_reaches_host_ollama_on_linux_and_desktop_engines():
+    """Linux Docker Engine has no host.docker.internal unless Compose maps it to the host gateway."""
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    autoyou = compose["services"]["autoyou"]
+
+    assert "OLLAMA_API_BASE=http://host.docker.internal:11434" in autoyou["environment"]
+    assert "host.docker.internal:host-gateway" in autoyou["extra_hosts"]
+
+
+def test_docker_image_can_build_the_portable_media_engine():
+    """Media Generation builds stable-diffusion.cpp from source on Linux; it needs git, cmake and a compiler."""
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    apt_block = dockerfile.split("apt-get install -y --no-install-recommends", 1)[1].split("&& rm -rf", 1)[0]
+
+    for package in ("build-essential", "cmake", "git", "ffmpeg"):
+        assert f"    {package} \\" in apt_block
+
+
+def test_docker_image_keeps_every_package_its_shipped_agents_import():
+    """Seen 2026-12-15: .dockerignore dropped autoyou_agents/self_improvement, so Media Generation
+    could not start in Docker ("No module named 'autoyou_agents.self_improvement'")."""
+    import re
+
+    excluded = {
+        line.strip().rstrip("/")
+        for line in (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith(("#", "!"))
+    }
+    agents_root = REPO_ROOT / "autoyou_agents"
+    shipped = [
+        path for path in agents_root.iterdir()
+        if path.is_dir() and f"autoyou_agents/{path.name}" not in excluded and not path.name.startswith((".", "__"))
+    ]
+    pattern = re.compile(r"^\s*(?:from|import)\s+autoyou_agents\.([a-z_][a-z0-9_]*)", re.MULTILINE)
+    missing = set()
+    for package in shipped:
+        for source in package.rglob("*.py"):
+            relative = source.relative_to(REPO_ROOT).as_posix()
+            if "/tests/" in f"/{relative}" or any(relative.startswith(f"{entry}/") for entry in excluded):
+                continue
+            for imported in pattern.findall(source.read_text(encoding="utf-8", errors="replace")):
+                if f"autoyou_agents/{imported}" in excluded:
+                    missing.add((relative, imported))
+    assert not missing, sorted(missing)

@@ -12,6 +12,7 @@ WORKDIR /app
 
 # Install system dependencies
 # - build-essential: For compiling Python packages (e.g., from source)
+# - cmake: Media Generation builds stable-diffusion.cpp (sd-cli) from source on Linux
 # - portaudio19-dev: Required for PyAudio, a dependency of RealtimeSTT
 # - ffmpeg: Required by aiortc/av for audio/video processing
 # - espeak-ng: A text-to-speech engine for pyttsx3 on Linux
@@ -19,6 +20,7 @@ WORKDIR /app
 # - chromium & dependencies: Required for puppeteer (used by whatsapp-web.js)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    cmake \
     portaudio19-dev \
     ffmpeg \
     espeak-ng \

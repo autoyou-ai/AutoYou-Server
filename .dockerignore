@@ -209,5 +209,6 @@ requirements/.locked.constraints.generated.txt
 # Operator integrations and local-only tooling never belong in a server image
 autoyou_agents/private/
 autoyou_agents/proxy_agent/
-autoyou_agents/self_improvement/
+# The goal loop itself ships: Media Generation's Long-Video Factory imports it.
+autoyou_agents/self_improvement/tests/
 screenshots/
