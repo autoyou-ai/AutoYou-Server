@@ -415,3 +415,152 @@ def test_media_runtime_data_is_excluded_from_compiled_packages():
         assert "autoyou_agents/media_generation_agent/media_generation_agent/**/*" in source
         assert "media_generation_agent/**/*" in source
     assert "*.gpu.lock" in (root / ".gitignore").read_text(encoding="utf-8")
+
+
+def _write_wan_defaults(app_dir):
+    """Synthetic Wan2GP layout: one video, one image, and two audio models (handler- and duration-marked)."""
+    defaults = Path(app_dir) / "defaults"
+    defaults.mkdir(exist_ok=True)
+    tts = Path(app_dir) / "models" / "TTS"
+    tts.mkdir(parents=True, exist_ok=True)
+    (tts / "ace_step_handler.py").write_text(
+        "class family_handler:\n"
+        "    @staticmethod\n"
+        "    def query_supported_types():\n"
+        "        return ['ace_step_v1_5']\n",
+        encoding="utf-8",
+    )
+    specs = {
+        "t2v_1.3B": {"model": {"name": "Synthetic T2V", "architecture": "t2v_1.3B"}, "video_length": 49, "resolution": "832x480"},
+        "flux_schnell": {"model": {"name": "Synthetic Flux", "architecture": "flux"}},
+        "ace_step_v1_5": {"model": {"name": "Synthetic Music", "architecture": "ace_step_v1_5"}, "duration_seconds": 120},
+        "chatterbox": {"model": {"name": "Synthetic Speech", "architecture": "chatterbox"}, "duration_seconds": 30},
+    }
+    for model_id, spec in specs.items():
+        (defaults / f"{model_id}.json").write_text(json.dumps(spec), encoding="utf-8")
+
+
+def test_music_models_get_their_own_catalog_and_never_run_as_video(media_db):
+    """Before 2026-12-14 music models were listed and accepted as video models, then failed to find an .mp4."""
+    _write_wan_defaults(media_db)
+
+    catalog = media.list_installed_wan_models({"app_dir": str(media_db)})
+
+    assert {item["id"] for item in catalog["audio"]} == {"ace_step_v1_5", "chatterbox"}
+    assert {item["id"] for item in catalog["video"]} == {"t2v_1.3B"}
+    assert media._model_supports_media_type(media_db, "ace_step_v1_5", "video") is False
+    assert media._model_supports_media_type(media_db, "ace_step_v1_5", "audio") is True
+    assert media._model_supports_media_type(media_db, "t2v_1.3B", "audio") is False
+    assert media._normalize_media_type("music") == "audio"
+
+
+def test_ace_step_song_runs_through_wan2gp_and_is_saved_as_audio(media_db, monkeypatch):
+    _write_wan_defaults(media_db)
+    config = dict(_fake_config(media_db), audio_model_type="ace_step_v1_5")
+    monkeypatch.setattr(media, "get_wan2gp_config", lambda: config)
+    monkeypatch.setattr(media, "probe_wan_runtime", lambda *args: {"ready": True, "backend": "amd"})
+    payloads = []
+
+    def generate(command, **kwargs):
+        settings = json.loads(Path(command[command.index("--process") + 1]).read_text(encoding="utf-8"))
+        payloads.append(settings)
+        output = Path(command[command.index("--output-dir") + 1]) / "synthetic-song.wav"
+        output.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+        return subprocess.CompletedProcess(command, 0, "done", "")
+
+    monkeypatch.setattr(media, "run_owned_media_process", generate)
+    item = media.save_history_item("audio", "warm acoustic folk", "", "", "", {}, "queued")
+    result = media.generate_media_sync(
+        "warm acoustic folk, fingerpicked guitar, soft female vocals",
+        media_type="audio", optimized_prompt="warm acoustic folk, fingerpicked guitar, soft female vocals",
+        history_item_id=item, duration_seconds=45, lyrics="[Verse]\nMorning light on the harbor wall",
+    )
+
+    assert result["status"] == "success", result
+    settings = payloads[0]
+    assert settings["model_type"] == "ace_step_v1_5"
+    assert settings["prompt"] == "[Verse]\nMorning light on the harbor wall"
+    assert settings["alt_prompt"].startswith("warm acoustic folk")
+    assert settings["duration_seconds"] == 45
+    assert "resolution" not in settings and "video_length" not in settings
+    saved = Path(result["file_path"])
+    assert saved.parent.name == "audio" and saved.name == "synthetic-song.wav"
+    assert media.get_history_item(item)["status"] == "completed"
+
+    instrumental_item = media.save_history_item("audio", "lo-fi beat", "", "", "", {}, "queued")
+    media.generate_media_sync("lo-fi beat", media_type="audio", optimized_prompt="lo-fi beat, vinyl crackle", history_item_id=instrumental_item)
+    assert payloads[1]["prompt"] == "[Instrumental]"
+    assert payloads[1]["duration_seconds"] == media.DEFAULT_AUDIO_DURATION_SECONDS
+
+
+def test_audio_on_an_image_engine_explains_that_it_needs_wan2gp(media_db, monkeypatch):
+    config = dict(_fake_config(media_db), engine="sdcpp")
+    monkeypatch.setattr(media, "get_wan2gp_config", lambda: config)
+    monkeypatch.setattr(media, "run_owned_media_process", lambda *args, **kwargs: pytest.fail("must not launch an image engine for audio"))
+
+    result = media.generate_media_sync("synthetic jingle", media_type="audio", optimized_prompt="synthetic jingle", engine_override="sdcpp")
+
+    assert result["status"] == "error"
+    assert "Wan2GP" in result["message"]
+
+
+def test_audio_uses_wan2gp_even_when_pictures_use_another_engine(media_db, monkeypatch):
+    """Seen live 2026-12-15: installing stable-diffusion.cpp made it the active engine and every song request failed."""
+    _write_wan_defaults(media_db)
+    config = dict(_fake_config(media_db), engine="sdcpp")
+    monkeypatch.setattr(media, "get_wan2gp_config", lambda: config)
+    monkeypatch.setattr(media, "probe_wan_runtime", lambda *args: {"ready": True, "backend": "amd"})
+
+    def generate(command, **kwargs):
+        assert "wgp.py" in command
+        (Path(command[command.index("--output-dir") + 1]) / "synthetic-jingle.mp3").write_bytes(b"ID3")
+        return subprocess.CompletedProcess(command, 0, "done", "")
+
+    monkeypatch.setattr(media, "run_owned_media_process", generate)
+    result = media.generate_media_sync("synthetic jingle", media_type="audio", optimized_prompt="synthetic jingle", model_type="ace_step_v1_5")
+
+    assert result["status"] == "success", result
+    assert result.get("engine", "wan2gp") == "wan2gp"
+    assert Path(result["file_path"]).suffix == ".mp3"
+
+
+def test_a_wan2gp_model_choice_runs_on_wan2gp_when_another_engine_is_the_default(media_db, monkeypatch):
+    """Seen live 2026-12-15: picking Wan2.1 t2v_1.3B sent it to stable-diffusion.cpp, which looked for a file named t2v_1.3B."""
+    _write_wan_defaults(media_db)
+    config = dict(_fake_config(media_db), engine="sdcpp", sdcpp_image_model="v1-5-pruned-emaonly.safetensors")
+    monkeypatch.setattr(media, "get_wan2gp_config", lambda: config)
+    monkeypatch.setattr(media, "probe_wan_runtime", lambda *args: {"ready": True, "backend": "amd"})
+
+    def generate(command, **kwargs):
+        assert "wgp.py" in command
+        (Path(command[command.index("--output-dir") + 1]) / "synthetic-boat.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        return subprocess.CompletedProcess(command, 0, "done", "")
+
+    monkeypatch.setattr(media, "run_owned_media_process", generate)
+    result = media.generate_media_sync("synthetic boat", media_type="video", optimized_prompt="synthetic boat", model_type="t2v_1.3B", frames=17)
+
+    assert result["status"] == "success", result
+    assert Path(result["file_path"]).parent.name == "videos"
+    assert media._is_wan2gp_model_id(config, "t2v_1.3B") is True
+    assert media._is_wan2gp_model_id(config, "v1-5-pruned-emaonly.safetensors") is False
+
+
+def test_installed_wan2gp_reports_ready_while_an_image_engine_is_the_default(media_db, monkeypatch):
+    """Seen live 2026-12-15: after installing stable-diffusion.cpp, Hardware & Engines showed Wan2GP not ready."""
+    (media_db / "wgp.py").write_text("settings_version = 2.79\n", encoding="utf-8")
+    python = media_db / "env" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"")
+    config = {"engine": "sdcpp", "app_dir": str(media_db), "python": str(python)}
+    monkeypatch.setattr(media, "get_wan2gp_config", lambda: config)
+    probes = []
+    monkeypatch.setattr(media, "probe_wan_runtime", lambda cfg, env: probes.append(cfg) or {"ready": True, "backend": "amd"})
+
+    status = media.wan2gp_environment_status()
+
+    assert probes and status["runtime"]["ready"] is True
+
+    monkeypatch.setattr(media, "get_wan2gp_config", lambda: {"engine": "sdcpp", "app_dir": "", "python": ""})
+    probes.clear()
+    assert media.wan2gp_environment_status()["runtime"] == {}
+    assert probes == []

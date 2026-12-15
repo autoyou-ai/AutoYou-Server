@@ -21,6 +21,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const videoDurationInput = document.getElementById("video-duration-sec");
   const videoLengthInput = document.getElementById("video-length");
   const durationGroup = document.getElementById("duration-group");
+  const durationLabel = document.getElementById("duration-label");
+  const lyricsGroup = document.getElementById("lyrics-group");
+  const lyricsInput = document.getElementById("lyrics");
+  const resolutionGroup = document.getElementById("resolution") ? document.getElementById("resolution").closest(".form-group") : null;
   const framesGroup = document.getElementById("frames-group");
   const seedInput = document.getElementById("seed");
   const quickNegPromptInput = document.getElementById("quick-negative-prompt");
@@ -293,6 +297,21 @@ document.addEventListener("DOMContentLoaded", () => {
     const engine = configData.engine || "wan2gp";
     const drawThings = engine === "draw_things";
     const isMlx = engine === "mlx";
+    const isAudio = mediaTypeSelect.value === "audio";
+    if (lyricsGroup) lyricsGroup.classList.toggle("hidden", !isAudio);
+    if (resolutionGroup) resolutionGroup.classList.toggle("hidden", isAudio);
+    if (durationLabel) durationLabel.textContent = isAudio ? "Track Length (Seconds)" : "Clip Duration (Seconds)";
+    if (videoDurationInput) videoDurationInput.max = isAudio ? "600" : "20";
+    if (isAudio) {
+      const model = configData.audio_model_type || "ace_step_v1_5";
+      modelTypeSelect.value = model;
+      setSelectIfPossible(modelTypeSelect, model);
+      setNumberInput(numStepsInput, configData.audio_num_inference_steps, 8);
+      if (videoDurationInput) videoDurationInput.value = Number(configData.audio_duration_seconds || 30);
+      framesGroup.classList.add("hidden");
+      if (durationGroup) durationGroup.classList.remove("hidden");
+      return;
+    }
     if (mediaTypeSelect.value === "image") {
       const model = drawThings
         ? (configData.draw_things_image_model || "flux_2_klein_4b_q6p.ckpt")
@@ -635,6 +654,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // ── CORE LOADS & CONNECTION DIAGNOSTICS ──
   function generationReady() {
+    // Music and speech always run on Wan2GP; the server explains if it is not installed.
+    if (mediaTypeSelect.value === "audio") return true;
     return engineReady && engineCapabilities[`${mediaTypeSelect.value}_ready`] !== false;
   }
 
@@ -647,10 +668,14 @@ document.addEventListener("DOMContentLoaded", () => {
       const engine = configData.engine || "wan2gp";
       statusDot.className = `status-dot ${ready ? "green" : "red"}`;
       statusLabel.textContent = `${ENGINE_LABELS[engine] || engine}: ${ready ? "Ready" : "Setup needed"}`;
-      const model = mediaTypeSelect.value === "image"
+      const model = mediaTypeSelect.value === "audio"
+        ? configData.audio_model_type
+        : mediaTypeSelect.value === "image"
         ? (engine === "draw_things" ? configData.draw_things_image_model : engine === "sdcpp" ? configData.sdcpp_image_model : configData.image_model_type)
         : (engine === "draw_things" ? configData.draw_things_video_model : engine === "sdcpp" ? configData.sdcpp_video_model : configData.model_type);
-      statusDetail.textContent = ready ? `Default model: ${model || "auto"}.`
+      statusDetail.textContent = mediaTypeSelect.value === "audio"
+        ? `Music and speech run on Wan2GP. Default model: ${model || "ace_step_v1_5"}.`
+        : ready ? `Default model: ${model || "auto"}.`
         : `Download or select a ${mediaTypeSelect.value} model in Hardware & Engines.`;
     }
   }
@@ -793,7 +818,8 @@ document.addEventListener("DOMContentLoaded", () => {
       resolution: resolutionSelect.value,
       steps: parseInt(numStepsInput.value, 10),
       frames: mediaTypeSelect.value === "video" ? parseInt(videoLengthInput.value, 10) : null,
-      duration_seconds: mediaTypeSelect.value === "video" && videoDurationInput ? parseFloat(videoDurationInput.value) : null,
+      duration_seconds: mediaTypeSelect.value !== "image" && videoDurationInput ? parseFloat(videoDurationInput.value) : null,
+      lyrics: mediaTypeSelect.value === "audio" && lyricsInput ? lyricsInput.value.trim() : "",
       seed: parseInt(seedInput.value, 10),
       optimized_prompt: usableOptimizedPrompt(),
       negative_prompt: quickNegPromptInput ? quickNegPromptInput.value.trim() : "",
@@ -1472,7 +1498,8 @@ document.addEventListener("DOMContentLoaded", () => {
         const card = document.createElement("article");
         card.className = "gallery-card";
         const isVideo = item.media_type === "video";
-        const badgeText = isVideo ? "🎬 VIDEO" : "🖼️ IMAGE";
+        const isAudio = item.media_type === "audio";
+        const badgeText = isVideo ? "🎬 VIDEO" : isAudio ? "🎵 AUDIO" : "🖼️ IMAGE";
         const fileUrl = `${API_BASE}/media/${encodeURIComponent(item.media_type)}/${encodeURIComponent(item.file_name || "")}`;
 
         let previewHtml = "";
@@ -1480,6 +1507,13 @@ document.addEventListener("DOMContentLoaded", () => {
           previewHtml = `
             <div class="media-preview-container" style="background-color: hsla(355, 85%, 55%, 0.15); display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px;">
               <div style="color: var(--accent-error); font-size: 13px; font-weight: 600;">⚠️ Generation Failed</div>
+            </div>
+          `;
+        } else if (isAudio) {
+          previewHtml = `
+            <div class="media-preview-container" data-id="${escapeHtml(item.id)}" style="display: flex; align-items: center; justify-content: center; padding: 12px;">
+              <div class="media-type-badge">${badgeText}</div>
+              <audio controls preload="none" style="width: 100%;" src="${escapeHtml(fileUrl)}"></audio>
             </div>
           `;
         } else if (isVideo) {
@@ -1590,13 +1624,16 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!data.success) return;
       const item = data.item;
       const isVideo = item.media_type === "video";
+      const isAudio = item.media_type === "audio";
       const fileUrl = `${API_BASE}/media/${encodeURIComponent(item.media_type)}/${encodeURIComponent(item.file_name || "")}`;
 
       modalMediaContent.innerHTML = isVideo
         ? `<video controls autoplay loop src="${escapeHtml(fileUrl)}"></video>`
+        : isAudio
+        ? `<audio controls autoplay style="width: 100%;" src="${escapeHtml(fileUrl)}"></audio>`
         : `<img src="${escapeHtml(fileUrl)}" alt="Detail view">`;
 
-      document.getElementById("modal-title").textContent = isVideo ? "Optimized Cinematic Prompt" : "Optimized Image Prompt";
+      document.getElementById("modal-title").textContent = isVideo ? "Optimized Cinematic Prompt" : isAudio ? "Music Caption" : "Optimized Image Prompt";
       modalPrompt.textContent = item.optimized_prompt || item.original_prompt;
       modalMeta.innerHTML = `
         <div class="meta-chip"><span class="meta-chip-label">ID:</span> #${escapeHtml(item.id)}</div>

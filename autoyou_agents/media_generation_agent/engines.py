@@ -554,6 +554,8 @@ def ready_fallback_engines(config: Dict[str, Any], media_type: str, failed_engin
     for name, info in statuses.items():
         if name == failed_engine or not info.get("ready"):
             continue
+        if media_type == "audio" and name != "wan2gp":
+            continue  # music and speech models run only through Wan2GP
         if name == "comfyui" and media_type == "video" and not config.get("comfyui_video_workflow"):
             continue
         if name == "mlx" and not (info.get("mflux_cli") if media_type == "image" else info.get("mlx_video_available")):

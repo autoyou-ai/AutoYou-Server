@@ -31,6 +31,7 @@ from autoyou_agents.media_generation_agent.media_generation_tool import (
     OUTPUT_DIR,
     _external_python_subprocess_env,
     _normalize_media_type,
+    media_output_folder,
     _normalize_model_type,
     ai_enhance_prompt,
     delete_history_item,
@@ -895,6 +896,7 @@ def run_background_generation(
     llm_provider_override: Optional[str] = None,
     llm_model_override: Optional[str] = None,
     context_notes: Optional[str] = None,
+    lyrics: Optional[str] = None,
 ):
     """Run generation in background thread."""
     try:
@@ -923,6 +925,7 @@ def run_background_generation(
             "llm_provider_override": llm_provider_override,
             "llm_model_override": llm_model_override,
             "context_notes": context_notes,
+            "lyrics": lyrics,
         }
         for key, value in optional_extras.items():
             if value is not None:
@@ -961,6 +964,7 @@ async def api_generate(request: Request) -> JSONResponse:
         llm_provider = str(payload.get("llm_provider_override") or "").strip() or None
         llm_model = str(payload.get("llm_model_override") or "").strip() or None
         context_notes = str(payload.get("context_notes") or "").strip() or None
+        lyrics = str(payload.get("lyrics") or "").strip()[:6000] or None
 
         ref_img = _resolve_client_media_ref(payload.get("reference_image_ref"))
         end_img = _resolve_client_media_ref(payload.get("end_image_ref"))
@@ -1012,6 +1016,7 @@ async def api_generate(request: Request) -> JSONResponse:
                 "llm_provider_override": llm_provider,
                 "llm_model_override": llm_model,
                 "context_notes": context_notes,
+                "lyrics": lyrics,
             },
             daemon=True,
             name=f"media-generation-{item_id}",
@@ -1490,10 +1495,10 @@ def api_serve_project_asset(project_id: int, subdir: str, filename: str, request
 
 @app.get("/media/{media_type}/{filename}")
 def serve_media_file(media_type: str, filename: str, request: Request):
-    """Serve generated video or image file from absolute output storage."""
+    """Serve a generated video, image or audio file from absolute output storage."""
     if not _check_auth(request):
         return HTMLResponse("Not authenticated", status_code=401)
-    folder = "images" if media_type == "image" else "videos"
+    folder = media_output_folder(media_type)
     file_path = contained_path(MEDIA_DIR / folder, filename)
 
     if file_path is None or not file_path.is_file():

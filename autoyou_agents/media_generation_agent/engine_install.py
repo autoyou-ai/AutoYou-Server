@@ -150,6 +150,15 @@ def install_ffmpeg(root: Path, run_step) -> Path:
     return binary
 
 
+def native_build_jobs() -> int:
+    """Build with every core the process may use, minus one to keep the server responsive."""
+    try:
+        cores = len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        cores = os.cpu_count() or 2
+    return max(1, cores - 1)
+
+
 def install_native_engine(engine: str, root: Path, run_step) -> dict:
     if engine == "draw_things" and not (platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}):
         raise RuntimeError("Draw Things CLI requires Apple Silicon macOS. Choose stable-diffusion.cpp for portable CPU inference or a supported GPU engine.")
@@ -202,7 +211,7 @@ def install_native_engine(engine: str, root: Path, run_step) -> dict:
         elif os.getenv("VULKAN_SDK") or shutil.which("glslc"):
             flags.append("-DSD_VULKAN=ON")
         run_step("Configuring native inference", [shutil.which("cmake"), "-S", str(source), "-B", str(build), *flags], root)
-        run_step("Building native inference", [shutil.which("cmake"), "--build", str(build), "--config", "Release", "--parallel", "2"], root)
+        run_step("Building native inference", [shutil.which("cmake"), "--build", str(build), "--config", "Release", "--parallel", str(native_build_jobs())], root)
         candidates = list(build.rglob("sd-cli.exe" if platform.system() == "Windows" else "sd-cli"))
         if not candidates:
             raise RuntimeError("The native engine build did not produce sd-cli.")

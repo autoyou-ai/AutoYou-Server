@@ -43,9 +43,15 @@ DB_PATH = MEDIA_DATA_DIR / "media_history.db"
 from shared.content_library import output_dir, publish_content
 OUTPUT_DIR = output_dir("media_generation_agent")
 
-VALID_MEDIA_TYPES = {"video", "image"}
+VALID_MEDIA_TYPES = {"video", "image", "audio"}
 IMAGE_OUTPUT_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
 VIDEO_OUTPUT_EXTENSIONS = (".mp4", ".mov", ".webm", ".mkv")
+AUDIO_OUTPUT_EXTENSIONS = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac")
+# Music and speech models Wan2GP runs from its models/TTS handlers. ACE-Step is
+# small, fast and Apache-2.0; Stable Audio is the fallback for sound design.
+DEFAULT_AUDIO_MODEL_CANDIDATES = ("ace_step_v1_5", "ace_step_v1_5_turbo_lm_0_6b", "stable_audio3_small", "ace_step_v1")
+DEFAULT_AUDIO_DURATION_SECONDS = 30.0
+MAX_AUDIO_DURATION_SECONDS = 600.0
 PROMPT_MAX_CHARS = 1200
 DEFAULT_IMAGE_MODEL_CANDIDATES = (
     "flux_schnell",
@@ -369,6 +375,9 @@ def _default_wan2gp_config() -> Dict[str, Any]:
         "sliding_window_overlap": 17,
         "image_model_type": "flux_schnell",
         "image_edit_model_type": "flux_dev_kontext",
+        "audio_model_type": "ace_step_v1_5",
+        "audio_duration_seconds": DEFAULT_AUDIO_DURATION_SECONDS,
+        "audio_num_inference_steps": 8,
         "image_resolution": "1280x720" if has_accelerator else "512x512",
         "image_num_inference_steps": 10,
         "seed": -1,
@@ -532,8 +541,12 @@ def save_wan2gp_config(wan_cfg: Dict[str, Any]) -> None:
             
     if not isinstance(current_data, dict):
         current_data = {}
-        
-    current_data["wan2gp"] = wan_cfg
+
+    # Merge, so a partial update (an agent tool, a script) cannot silently drop
+    # paths an engine installer saved, such as sdcpp_cli. The settings page
+    # already sends every field; an empty string still clears a value.
+    section = current_data.get("wan2gp") if isinstance(current_data.get("wan2gp"), dict) else {}
+    current_data["wan2gp"] = {**section, **wan_cfg}
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
     write_secure_file(config_path, json.dumps(current_data, indent=2).encode("utf-8"))
@@ -613,7 +626,14 @@ def wan2gp_environment_status() -> Dict[str, Any]:
     app_dir = Path(str(config.get("app_dir") or ""))
     python_path = Path(str(config.get("python") or ""))
     discovered = discover_wan2gp_installation()
-    runtime = probe_wan_runtime(config, _external_python_subprocess_env()) if config.get("engine", "wan2gp") == "wan2gp" else {}
+    # Music, speech and every Wan2GP model choice run on Wan2GP even while an image
+    # engine is the default, so report its real readiness whenever it is installed.
+    wan_installed = bool(str(python_path) and python_path.is_file() and (app_dir / "wgp.py").is_file())
+    runtime = (
+        probe_wan_runtime(config, _external_python_subprocess_env())
+        if config.get("engine", "wan2gp") == "wan2gp" or wan_installed
+        else {}
+    )
     # from __debug_provenance_n__ import license
     with _INSTALL_LOCK:
         install_state = dict(_INSTALL_STATE)
@@ -1128,10 +1148,17 @@ def delete_history_item(item_id: int) -> bool:
     finally:
         conn.close()
 
+def media_output_folder(media_type: str) -> str:
+    """The content-library folder a media type is saved in."""
+    return {"image": "images", "audio": "audio"}.get(str(media_type or "").strip().lower(), "videos")
+
+
 def _normalize_media_type(media_type: str) -> str:
     normalized = str(media_type or "video").strip().lower()
+    if normalized in {"music", "sound", "speech"}:
+        normalized = "audio"
     if normalized not in VALID_MEDIA_TYPES:
-        raise ValueError("media_type must be either 'video' or 'image'")
+        raise ValueError("media_type must be 'video', 'image' or 'audio'")
     return normalized
 
 def _normalize_model_type(model_type: Optional[str]) -> Optional[str]:
@@ -1159,6 +1186,8 @@ def _clean_prompt_text(prompt: str, *, max_chars: int = PROMPT_MAX_CHARS) -> str
 
 def _heuristic_enhance_prompt(prompt: str, media_type: str = "video") -> str:
     prompt = _clean_prompt_text(prompt, max_chars=600)
+    if media_type == "audio":
+        return prompt
     if media_type == "video":
         return _clean_prompt_text(
             f"{prompt}. Cinematic realistic shot, detailed subject and environment, natural lighting, "
@@ -1182,6 +1211,68 @@ def _load_wan_model_definition(app_dir: Path, model_type: str) -> Dict[str, Any]
     except Exception:
         return {}
 
+def _wan_audio_architectures(app_dir: Path) -> frozenset:
+    """Architectures Wan2GP serves from its audio (models/TTS) handlers.
+
+    Wan2GP marks these models audio-only inside each handler, not in the model
+    definitions, so read the handlers' string literals instead of importing them.
+    """
+    handlers = Path(app_dir) / "models" / "TTS"
+    try:
+        files = sorted(handlers.glob("*_handler.py"))
+        stamp = tuple((str(path), path.stat().st_mtime_ns) for path in files)
+    except OSError:
+        return frozenset()
+    cached = _AUDIO_ARCHITECTURE_CACHE.get(str(handlers))
+    if cached and cached[0] == stamp:
+        return cached[1]
+    import ast
+
+    names = set()
+    for path in files:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.fullmatch(r"[a-z][a-z0-9_.]{2,63}", node.value):
+                names.add(node.value.lower())
+    result = frozenset(names)
+    _AUDIO_ARCHITECTURE_CACHE[str(handlers)] = (stamp, result)
+    return result
+
+
+_AUDIO_ARCHITECTURE_CACHE: Dict[str, Tuple[Any, frozenset]] = {}
+
+
+def _is_wan_audio_definition(app_dir: Path, model_id: str, definition: Dict[str, Any]) -> bool:
+    model = definition.get("model") if isinstance(definition.get("model"), dict) else {}
+    if model.get("audio_only"):
+        return True
+    architecture = str(model.get("architecture") or model_id).lower()
+    if architecture in _wan_audio_architectures(app_dir):
+        return True
+    # Audio defaults carry a duration in seconds and no frame count or resolution.
+    return "duration_seconds" in definition and "video_length" not in definition and "resolution" not in definition
+
+
+def _is_wan2gp_model_id(wan: Dict[str, Any], model_type: Optional[str]) -> bool:
+    """True when model_type names a Wan2GP model definition, not a native engine's model file."""
+    requested = _normalize_model_type(model_type)
+    if not requested or any(sep in requested for sep in ("/", "\\")):
+        return False
+    if Path(requested).suffix.lower() in {".safetensors", ".gguf", ".ckpt", ".bin", ".pt", ".pth", ".sft"}:
+        return False
+    app_dir = Path(str(wan.get("app_dir") or _platform_default_wan2gp_paths()["app_dir"]))
+    return (app_dir / "wgp.py").is_file() and (app_dir / "defaults" / f"{requested}.json").is_file()
+
+
+def _is_ace_step_model(app_dir: Path, model_type: str) -> bool:
+    definition = _load_wan_model_definition(app_dir, model_type)
+    model = definition.get("model") if isinstance(definition.get("model"), dict) else {}
+    return str(model.get("architecture") or model_type).lower().startswith(("ace_step", "ace_music"))
+
+
 def _model_supports_media_type(app_dir: Path, model_type: str, media_type: str) -> bool:
     model_type = _normalize_model_type(model_type) or ""
     if not model_type:
@@ -1192,9 +1283,12 @@ def _model_supports_media_type(app_dir: Path, model_type: str, media_type: str) 
     image_capable = bool(model.get("image_outputs")) or architecture.startswith(
         ("flux", "qwen_image", "z_image")
     ) or model_type.lower().startswith(("flux", "qwen_image", "z_image"))
+    audio_only = bool(definition) and _is_wan_audio_definition(app_dir, model_type, definition)
     if media_type == "image":
         return image_capable
-    return not image_capable
+    if media_type == "audio":
+        return audio_only
+    return not image_capable and not audio_only
 
 def _resolve_wan_model_type(
     wan: Dict[str, Any],
@@ -1210,6 +1304,11 @@ def _resolve_wan_model_type(
         candidates = [
             _normalize_model_type(wan.get("image_model_type")),
             *DEFAULT_IMAGE_MODEL_CANDIDATES,
+        ]
+    elif media_type == "audio":
+        candidates = [
+            _normalize_model_type(wan.get("audio_model_type")),
+            *DEFAULT_AUDIO_MODEL_CANDIDATES,
         ]
     else:
         candidates = [
@@ -1477,6 +1576,7 @@ def list_installed_wan_models(app_dir: Optional[Any] = None) -> Dict[str, Any]:
     video_models: List[Dict[str, Any]] = []
     image_models: List[Dict[str, Any]] = []
     edit_models: List[Dict[str, Any]] = []
+    audio_models: List[Dict[str, Any]] = []
 
     if defaults_dir.is_dir():
         for spec_path in sorted(defaults_dir.glob("*.json")):
@@ -1502,6 +1602,9 @@ def list_installed_wan_models(app_dir: Optional[Any] = None) -> Dict[str, Any]:
                 "installed": installed,
                 "description": str(model_meta.get("description") or "")[:200],
             }
+            if _is_wan_audio_definition(resolved_dir, model_id, payload):
+                audio_models.append(entry)
+                continue
             if is_edit:
                 edit_models.append(entry)
             if is_image:
@@ -1509,12 +1612,13 @@ def list_installed_wan_models(app_dir: Optional[Any] = None) -> Dict[str, Any]:
             elif not is_edit:
                 video_models.append(entry)
 
-    for bucket in (video_models, image_models, edit_models):
+    for bucket in (video_models, image_models, edit_models, audio_models):
         bucket.sort(key=lambda item: (not item["installed"], item["id"]))
     return {
         "video": video_models,
         "image": image_models,
         "edit": edit_models,
+        "audio": audio_models,
         "installed_checkpoints": sorted(downloaded_files),
     }
 
@@ -1724,7 +1828,14 @@ def ai_enhance_prompt(
     llm_model_override: Optional[str] = None,
 ) -> str:
     """Optimize the prompt using the active AutoYou chat LLM (or override) with embedded context."""
-    if edit_mode:
+    if media_type == "audio":
+        system_instruction = (
+            "You write music captions for text-to-music models such as ACE-Step and Stable Audio.\n"
+            "Rewrite the request as one comma-separated caption under 60 words with no line breaks or Markdown: "
+            "genre, mood, tempo, instruments, and the lead voice (female vocals, male vocals) or 'instrumental'.\n"
+            "Do not write lyrics. Output ONLY the caption and nothing else."
+        )
+    elif edit_mode:
         system_instruction = (
             "You are a precision visual editing prompt engineer for image/video edit models (Flux Kontext, Qwen Image Edit, LTX Edit).\n"
             "Rewrite the user's editing instruction into one crisp, unambiguous paragraph under 110 words with no line breaks or Markdown.\n"
@@ -1824,6 +1935,7 @@ def generate_media_sync(
     llm_provider_override: Optional[str] = None,
     llm_model_override: Optional[str] = None,
     context_notes: Optional[str] = None,
+    lyrics: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run one bounded generation across any supported engine and finish its history state."""
     try:
@@ -1865,6 +1977,7 @@ def generate_media_sync(
                     llm_provider_override=llm_provider_override,
                     llm_model_override=llm_model_override,
                     context_notes=context_notes,
+                    lyrics=lyrics,
                 )
                 result = _generate_media_sync_unlocked(**call_kwargs)
                 # Inference is safe to retry; explicit model/engine choices and
@@ -1915,6 +2028,7 @@ def _generate_media_sync_unlocked(
     llm_provider_override: Optional[str] = None,
     llm_model_override: Optional[str] = None,
     context_notes: Optional[str] = None,
+    lyrics: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute local generation through Wan2GP, ComfyUI, MLX, Draw Things CLI, or stable-diffusion.cpp."""
     from .engines import (
@@ -1927,6 +2041,14 @@ def _generate_media_sync_unlocked(
     wan = get_wan2gp_config()
     media_type = _normalize_media_type(media_type)
     engine = str(engine_override or wan.get("engine") or "wan2gp").strip().lower()
+    if media_type == "audio" and not engine_override:
+        # Only Wan2GP runs music and speech models. The active engine is often an
+        # image backend (stable-diffusion.cpp, ComfyUI) chosen for pictures.
+        engine = "wan2gp"
+    elif not engine_override and engine != "wan2gp" and _is_wan2gp_model_id(wan, model_type):
+        # A model picked from the Wan2GP catalog (t2v_1.3B, flux_schnell, ...) runs on
+        # Wan2GP even while another engine is the default for unspecified requests.
+        engine = "wan2gp"
     if engine not in VALID_ENGINES:
         err_msg = f"Unknown media generation engine '{engine}'. Choose one of: {', '.join(VALID_ENGINES)}."
         if history_item_id:
@@ -1998,6 +2120,14 @@ def _generate_media_sync_unlocked(
         final_model_type = _normalize_model_type(model_type) or str(
             wan.get("mlx_image_model" if media_type == "image" else "mlx_video_module") or ("schnell" if media_type == "image" else "mlx_video.ltx_2.generate")
         )
+    elif media_type == "audio" and engine != "wan2gp":
+        err_msg = (
+            "Music and speech generation runs on the Wan2GP engine (ACE-Step, Stable Audio, Qwen3 TTS). "
+            "Install or detect Wan2GP in Hardware & Engines, then retry."
+        )
+        if history_item_id:
+            update_history_status(history_item_id, "failed", err_msg)
+        return {"status": "error", "message": err_msg, "install_required": True, "engine": engine}
     elif engine == "sdcpp":
         final_model_type = _normalize_model_type(model_type) or str(
             wan.get("sdcpp_image_model" if media_type == "image" else "sdcpp_video_model") or ""
@@ -2054,11 +2184,25 @@ def _generate_media_sync_unlocked(
     ) or ("768x512" if engine == "draw_things" else "1280x720" if media_type == "image" else "416x240")
     final_steps = int(
         steps
-        or (wan.get("image_num_inference_steps") if media_type == "image" else wan.get("num_inference_steps"))
+        or (
+            wan.get("image_num_inference_steps") if media_type == "image"
+            else wan.get("audio_num_inference_steps") if media_type == "audio"
+            else wan.get("num_inference_steps")
+        )
         or (10 if media_type == "image" else 8)
     )
     effective_fps = int(fps or wan.get("video_fps") or 24)
-    if media_type == "image":
+    final_audio_seconds: Optional[float] = None
+    if media_type == "audio":
+        requested_seconds = duration_seconds if duration_seconds is not None else wan.get("audio_duration_seconds")
+        try:
+            final_audio_seconds = float(requested_seconds or DEFAULT_AUDIO_DURATION_SECONDS)
+        except (TypeError, ValueError):
+            final_audio_seconds = DEFAULT_AUDIO_DURATION_SECONDS
+        if not math.isfinite(final_audio_seconds) or final_audio_seconds <= 0:
+            final_audio_seconds = DEFAULT_AUDIO_DURATION_SECONDS
+        final_audio_seconds = min(final_audio_seconds, MAX_AUDIO_DURATION_SECONDS)
+    if media_type in {"image", "audio"}:
         final_frames = None
     elif frames is not None:
         final_frames = int(frames)
@@ -2092,6 +2236,8 @@ def _generate_media_sync_unlocked(
     if in_aud and not in_aud.is_file():
         in_aud = None
 
+    if media_type == "audio":
+        final_resolution = ""
     settings_recorded = {
         "model_type": final_model_type,
         "resolution": final_resolution,
@@ -2151,7 +2297,7 @@ def _generate_media_sync_unlocked(
                 with Image.open(result_file) as image:
                     image.verify()
 
-            permanent_dir = OUTPUT_DIR / ("images" if media_type == "image" else "videos")
+            permanent_dir = OUTPUT_DIR / media_output_folder(media_type)
             permanent_dir.mkdir(parents=True, exist_ok=True)
             final_file_path = permanent_dir / result_file.name
             from shared import content_files
@@ -2204,7 +2350,13 @@ def _generate_media_sync_unlocked(
     }
     if negative_prompt and str(negative_prompt).strip():
         base_settings_payload["negative_prompt"] = str(negative_prompt).strip()
-    if media_type == "video":
+    if media_type == "audio":
+        base_settings_payload["duration_seconds"] = final_audio_seconds
+        if in_aud:
+            # ACE-Step covers a source song; other audio models take it as a voice/timbre reference.
+            base_settings_payload["audio_guide"] = str(in_aud)
+            base_settings_payload["audio_prompt_type"] = "A"
+    elif media_type == "video":
         base_settings_payload["video_length"] = final_frames
         effective_sw_size = int(sliding_window_size or wan.get("sliding_window_size") or 121)
         effective_sw_overlap = int(sliding_window_overlap or wan.get("sliding_window_overlap") or 17)
@@ -2269,7 +2421,12 @@ def _generate_media_sync_unlocked(
 
         job_id = datetime.now().strftime("%Y%m%d_%H%M%S")
         retry_notes: List[str] = []
-        allowed_extensions = IMAGE_OUTPUT_EXTENSIONS if media_type == "image" else VIDEO_OUTPUT_EXTENSIONS
+        allowed_extensions = (
+            IMAGE_OUTPUT_EXTENSIONS if media_type == "image"
+            else AUDIO_OUTPUT_EXTENSIONS if media_type == "audio"
+            else VIDEO_OUTPUT_EXTENSIONS
+        )
+        ace_step = media_type == "audio" and _is_ace_step_model(app_dir, final_model_type)
 
         for attempt_index, attempt in enumerate(attempts):
             attempt_prompt = str(attempt["prompt"])
@@ -2311,13 +2468,24 @@ def _generate_media_sync_unlocked(
                 attempt_settings_recorded["resolution"] = f"{width}x{height}"
             else:
                 settings_payload = dict(base_settings_payload)
-                settings_payload.update(
-                    {
-                        "prompt": attempt_prompt,
-                        "resolution": attempt_resolution,
-                        "num_inference_steps": attempt_steps,
-                    }
-                )
+                if media_type == "audio":
+                    settings_payload["num_inference_steps"] = attempt_steps
+                    if ace_step:
+                        # ACE-Step: lyrics go in `prompt`, the style caption in `alt_prompt`.
+                        settings_payload["prompt"] = (lyrics or "").strip() or "[Instrumental]"
+                        settings_payload["alt_prompt"] = attempt_prompt
+                    else:
+                        settings_payload["prompt"] = (lyrics or "").strip() or attempt_prompt
+                        if lyrics and lyrics.strip():
+                            settings_payload["alt_prompt"] = attempt_prompt
+                else:
+                    settings_payload.update(
+                        {
+                            "prompt": attempt_prompt,
+                            "resolution": attempt_resolution,
+                            "num_inference_steps": attempt_steps,
+                        }
+                    )
                 settings_path = work_dir / "wan2gp-settings.json"
                 with settings_path.open("w", encoding="utf-8") as f:
                     json.dump(settings_payload, f, indent=2)
@@ -2439,7 +2607,7 @@ def _generate_media_sync_unlocked(
                     image.verify()
 
             # Copy to local workspace storage
-            permanent_dir = OUTPUT_DIR / ("images" if media_type == "image" else "videos")
+            permanent_dir = OUTPUT_DIR / media_output_folder(media_type)
             permanent_dir.mkdir(parents=True, exist_ok=True)
 
             final_file_path = permanent_dir / result_file.name

@@ -86,6 +86,10 @@ _VIDEO_NOUN_RE = re.compile(
     r"\b(?:video|movie|clip|animation)\b|\btext\s*[- ]?to\s*[- ]?video\b",
     re.IGNORECASE,
 )
+_AUDIO_NOUN_RE = re.compile(
+    r"\b(?:song|music|track|melody|jingle|soundtrack|beat|tune|instrumental)\b|\btext\s*[- ]?to\s*[- ]?(?:music|audio)\b",
+    re.IGNORECASE,
+)
 _COMPLEX_MEDIA_RE = re.compile(
     r"\b(?:"
     r"project|factory|script|storyboard|scene|scenes|stage|stages|refine|refinement|assemble|"
@@ -121,12 +125,18 @@ def _looks_like_complex_media_request(user_text: str, callback_context: Optional
     return bool(turn_atts)
 
 
+def _media_noun(media_type: str) -> str:
+    return {"video": "video", "audio": "audio track"}.get(str(media_type or "").lower(), "image")
+
+
 def _infer_media_type_from_request(user_text: str) -> str:
     normalized = " ".join(str(user_text or "").split()).strip()
     if _IMAGE_NOUN_RE.search(normalized):
         return "image"
     if _VIDEO_NOUN_RE.search(normalized):
         return "video"
+    if _AUDIO_NOUN_RE.search(normalized):
+        return "audio"
     return "video"
 
 
@@ -259,7 +269,7 @@ def _attachment_for_generated_file(result: Dict[str, Any], media_type: str) -> O
     if not file_path.is_file():
         return None
     mimetype = mimetypes.guess_type(str(file_path))[0] or (
-        "video/mp4" if media_type == "video" else "image/png"
+        "video/mp4" if media_type == "video" else "audio/wav" if media_type == "audio" else "image/png"
     )
     return {
         "filename": str(result.get("file_name") or file_path.name),
@@ -267,7 +277,7 @@ def _attachment_for_generated_file(result: Dict[str, Any], media_type: str) -> O
         "path": str(file_path),
         "size_bytes": file_path.stat().st_size,
         "meta": {
-            "kind": "video" if str(media_type).lower() == "video" else "image",
+            "kind": str(media_type).lower() if str(media_type).lower() in {"video", "audio"} else "image",
             "role": "media_generation_result",
             "source": "media_generation_agent",
             "item_id": result.get("item_id"),
@@ -371,7 +381,7 @@ def _notify_generation_finished(
 
     status = str(result.get("status") or "").strip().lower()
     if status == "success":
-        noun = "video" if media_type == "video" else "image"
+        noun = _media_noun(media_type)
         context = _inline_context_for_generated_media(result, media_type)
         message = f"Your {noun} is ready."
         if not context:
@@ -379,7 +389,7 @@ def _notify_generation_finished(
             message = f"Your {noun} is ready. Open Media Factory to view it." if file_path else message
         delivery_status = "completed"
     else:
-        noun = "video" if media_type == "video" else "image"
+        noun = _media_noun(media_type)
         context = []
         message = f"{noun.title()} generation failed: {_short_error_message(result.get('message'))}"
         delivery_status = "failed"
@@ -662,13 +672,14 @@ def generate_media(
     engine: Optional[str] = None,
     edit_mode: bool = False,
     use_attached_media: bool = True,
+    lyrics: Optional[str] = None,
     tool_context: Optional[Any] = None,
 ) -> dict:
-    """Start local video or image generation (including I2V, V2V, audio-guided, or image editing).
+    """Start local video, image or music/audio generation (including I2V, V2V, audio-guided, or image editing).
 
     Args:
         prompt: Visually precise description of what to generate.
-        media_type: "video" or "image" (default: "video").
+        media_type: "video", "image" or "audio" (music/songs via ACE-Step on Wan2GP; default: "video").
         model_type: Optional model ID (e.g. ltx2_distilled_gguf_q4_k_m, flux_schnell, flux_dev_kontext).
         resolution: Optional WIDTHxHEIGHT (e.g. 848x480, 1280x720).
         steps: Number of inference steps.
@@ -683,6 +694,9 @@ def generate_media(
         engine: Optional engine override (wan2gp, comfyui, mlx, draw_things, sdcpp).
         edit_mode: Set True when editing/modifying a reference image.
         use_attached_media: Automatically adopt image/video/audio attached in the chat turn.
+        lyrics: For audio only: song lyrics with [Verse]/[Chorus] lines; omit for instrumental music.
+            For audio, prompt is the style caption (genre, mood, instruments, voice) and
+            duration_seconds the track length.
     """
     item_id = None
     try:
@@ -698,6 +712,8 @@ def generate_media(
             atts = _extract_turn_attachments(tool_context, include_recent=edit_mode)
             if not reference_image_path:
                 reference_image_path = _pick_attachment_by_kind(atts, "image")
+            if normalized_media_type == "audio" and not input_audio_path:
+                input_audio_path = _pick_attachment_by_kind(atts, "audio")
             if normalized_media_type == "video":
                 if not input_video_path:
                     input_video_path = _pick_attachment_by_kind(atts, "video")
@@ -736,6 +752,7 @@ def generate_media(
             ("input_audio_path", input_audio_path),
             ("negative_prompt", negative_prompt),
             ("engine_override", engine),
+            ("lyrics", str(lyrics).strip() if lyrics and str(lyrics).strip() else None),
         ):
             if v is not None:
                 extra_kwargs[k] = v
@@ -767,7 +784,7 @@ def generate_media(
         )
         thread.start()
 
-        noun = "video" if normalized_media_type == "video" else "image"
+        noun = _media_noun(normalized_media_type)
         return {
             "status": "started",
             "item_id": item_id,

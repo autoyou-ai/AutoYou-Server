@@ -78,6 +78,41 @@ def test_other_platforms_build_locally_instead_of_loading_an_incompatible_binary
     assert setup.select_sdcpp_asset([{"name": "sd-bin-win-cpu-x64.zip"}], system, machine) is None
 
 
+def test_linux_source_build_uses_the_machines_cores(monkeypatch, tmp_path):
+    """WSL and Docker build sd-cli from source; a fixed --parallel 2 took minutes on a 32-thread host."""
+    monkeypatch.setattr(setup.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(setup.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(setup.shutil, "which", lambda tool: f"/usr/bin/{tool}" if tool in {"git", "cmake"} else None)
+    monkeypatch.setattr(setup, "native_build_jobs", lambda: 31)
+    monkeypatch.delenv("VULKAN_SDK", raising=False)
+
+    class Release:
+        def __enter__(self):
+            return io.BytesIO(b'{"assets": []}')
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(setup.urllib.request, "urlopen", lambda *args, **kwargs: Release())
+    steps = []
+
+    def run_step(step, command, cwd):
+        steps.append((step, command))
+        if step == "Cloning stable-diffusion.cpp":
+            (tmp_path / "source").mkdir()
+            (tmp_path / "source" / "CMakeLists.txt").write_text("")
+        if step == "Building native inference":
+            (tmp_path / "build" / "bin").mkdir(parents=True)
+            (tmp_path / "build" / "bin" / "sd-cli").write_text("")
+
+    patch = setup.install_native_engine("sdcpp", tmp_path, run_step)
+
+    build = next(command for step, command in steps if step == "Building native inference")
+    assert build[-2:] == ["--parallel", "31"]
+    assert patch["sdcpp_cli"] == str(tmp_path / "build" / "bin" / "sd-cli")
+    assert 1 <= setup.native_build_jobs() <= max(1, (setup.os.cpu_count() or 2))
+
+
 def test_download_checks_the_official_digest_and_removes_partial_files(monkeypatch, tmp_path):
     data = b"synthetic engine"
     monkeypatch.setattr(setup.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(data))

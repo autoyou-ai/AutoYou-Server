@@ -613,7 +613,7 @@ def test_media_generation_ui_generate_rejects_invalid_media_type(monkeypatch) ->
 
     response = client.post(
         "/api/generate",
-        json={"prompt": "synthetic prompt", "media_type": "audio"},
+        json={"prompt": "synthetic prompt", "media_type": "hologram"},
     )
 
     assert response.status_code == 400
@@ -899,3 +899,19 @@ def test_start_wan2gp_install_refuses_unsupported_machines(monkeypatch) -> None:
     result = media_generation_tool.start_wan2gp_install()
     assert result["status"] == "unsupported"
     assert "Intel" in result["message"]
+
+
+def test_partial_settings_update_keeps_engine_paths_saved_by_installers(tmp_path, monkeypatch) -> None:
+    """Seen 2026-12-15 in Docker: saving two fields dropped sdcpp_cli and the next image failed (sd-cli not found)."""
+    monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(tmp_path / "runtime"))
+    monkeypatch.setattr(media_generation_tool, "PROJECT_ROOT", tmp_path / "source")
+    monkeypatch.setattr(media_generation_tool, "is_compiled", lambda: False)
+
+    media_generation_tool.save_wan2gp_config({"engine": "sdcpp", "sdcpp_cli": "/synthetic/sd-cli", "sdcpp_models_dir": "/synthetic/models"})
+    media_generation_tool.save_wan2gp_config({"sdcpp_image_model": "synthetic.safetensors", "engine": "sdcpp"})
+    media_generation_tool.save_wan2gp_config({"sdcpp_models_dir": ""})
+
+    saved = json.loads(media_generation_tool._wan2gp_config_path().read_text(encoding="utf-8"))["wan2gp"]
+    assert saved["sdcpp_cli"] == "/synthetic/sd-cli"
+    assert saved["sdcpp_image_model"] == "synthetic.safetensors"
+    assert saved["sdcpp_models_dir"] == ""
