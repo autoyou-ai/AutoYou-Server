@@ -32,6 +32,13 @@ def _disable_windows_desktop_attach(monkeypatch):
     monkeypatch.setattr(video_call_manager, "_ensure_windows_interactive_desktop_for_capture", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_desktop_capture_route():
+    video_call_manager._reset_desktop_capture_route()
+    yield
+    video_call_manager._reset_desktop_capture_route()
+
+
 def test_remote_desktop_track_gated_until_enabled():
     """The desktop track must not capture/stream until the client starts video."""
 
@@ -1635,3 +1642,89 @@ def test_composite_capture_pacing_accounts_for_capture_time(monkeypatch):
 
     asyncio.run(run())
     assert delays == [pytest.approx(0.04)]
+
+
+def test_remote_desktop_capture_stops_trying_blank_mss_while_the_fallback_works(monkeypatch):
+    if video_call_manager.Image is None:
+        pytest.skip("Pillow is not installed")
+    mss_calls = []
+    fallback = {"image": video_call_manager.Image.new("RGB", (96, 64), (80, 50, 30))}
+
+    def blank_mss(monitor_id=0):
+        mss_calls.append(monitor_id)
+        return video_call_manager.Image.new("RGB", (96, 64), (0, 0, 0))
+
+    monkeypatch.setattr(video_call_manager, "_capture_mss_desktop_image", blank_mss)
+    monkeypatch.setattr(video_call_manager, "_capture_imagegrab_desktop_image", lambda monitor_id=0: fallback["image"])
+
+    streak = video_call_manager._MSS_BLANK_STREAK_BEFORE_SKIP
+    for _ in range(streak):
+        assert video_call_manager._capture_desktop_image_for_monitor(2).getpixel((0, 0)) == (80, 50, 30)
+    assert len(mss_calls) == streak
+    # MSS is skipped now: the working fallback answers alone.
+    assert video_call_manager._capture_desktop_image_for_monitor(2).getpixel((0, 0)) == (80, 50, 30)
+    assert len(mss_calls) == streak
+    # Another monitor keeps its own route.
+    video_call_manager._capture_desktop_image_for_monitor(3)
+    assert mss_calls[-1] == 3
+    # When the fallback stops working MSS is tried again at once.
+    fallback["image"] = None
+    video_call_manager._capture_desktop_image_for_monitor(2)
+    assert mss_calls[-1] == 2
+
+
+def test_remote_desktop_capture_keeps_using_mss_when_it_works(monkeypatch):
+    if video_call_manager.Image is None:
+        pytest.skip("Pillow is not installed")
+    fallback_calls = []
+    monkeypatch.setattr(
+        video_call_manager,
+        "_capture_mss_desktop_image",
+        lambda monitor_id=0: video_call_manager.Image.new("RGB", (96, 64), (30, 70, 120)),
+    )
+    monkeypatch.setattr(video_call_manager, "_capture_imagegrab_desktop_image", lambda monitor_id=0: fallback_calls.append(monitor_id))
+    for _ in range(6):
+        assert video_call_manager._capture_desktop_image_for_monitor(0).getpixel((0, 0)) == (30, 70, 120)
+    assert fallback_calls == []
+
+
+def test_remote_desktop_frames_are_converted_off_the_event_loop(monkeypatch):
+    if video_call_manager.Image is None or video_call_manager.VideoFrame is None:
+        pytest.skip("Pillow and PyAV are required")
+    conversion_threads = []
+    real_video_frame = video_call_manager.VideoFrame
+
+    class RecordingVideoFrame:
+        @staticmethod
+        def from_image(image):
+            conversion_threads.append(threading.current_thread())
+            return real_video_frame.from_image(image)
+
+    monkeypatch.setattr(video_call_manager, "VideoFrame", RecordingVideoFrame)
+
+    async def run() -> None:
+        loop_thread = threading.current_thread()
+        track = RemoteDesktopVideoStreamTrack(fps=8.0, max_width=640)
+        track._capture_image = lambda: video_call_manager.Image.new("RGB", (320, 180), (20, 40, 60))
+        track.enable()
+        frame = await asyncio.wait_for(track.recv(), timeout=5.0)
+        assert frame.to_image().getpixel((0, 0)) == (20, 40, 60)
+        assert conversion_threads and all(thread is not loop_thread for thread in conversion_threads)
+        assert track.latest_preview_image() is not None
+
+    asyncio.run(run())
+
+
+def test_macos_shareable_content_is_kept_briefly_and_can_be_forgotten(monkeypatch):
+    from shared import macos_screen_capture
+
+    marker = object()
+    macos_screen_capture.forget_shareable_content()
+    assert macos_screen_capture._cached_shareable_content() is None
+    macos_screen_capture._remember_shareable_content(marker)
+    try:
+        assert macos_screen_capture._cached_shareable_content() is marker
+        monkeypatch.setattr(macos_screen_capture, "_SC_CONTENT_TTL_SECONDS", 0.0)
+        assert macos_screen_capture._cached_shareable_content() is None
+    finally:
+        macos_screen_capture.forget_shareable_content()

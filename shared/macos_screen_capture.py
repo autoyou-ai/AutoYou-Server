@@ -48,6 +48,29 @@ _SC_PERMISSION_DENIED_COOLDOWN_SECONDS = 5.0
 _WAKE_LOCK = threading.Lock()
 _LAST_AUTO_WAKE_AT = 0.0
 _LAST_SC_PERMISSION_DENIED_AT = 0.0
+# Asking ScreenCaptureKit for the shareable displays costs ~30 ms. When this path
+# carries Remote Desktop video it runs every frame, so the answer is kept briefly.
+_SC_CONTENT_TTL_SECONDS = 3.0
+_SC_CONTENT_LOCK = threading.Lock()
+_SC_CONTENT_CACHE: Dict[str, Any] = {"at": float("-inf"), "content": None}
+
+
+def _cached_shareable_content() -> Any:
+    with _SC_CONTENT_LOCK:
+        if time.monotonic() - _SC_CONTENT_CACHE["at"] < _SC_CONTENT_TTL_SECONDS:
+            return _SC_CONTENT_CACHE["content"]
+    return None
+
+
+def _remember_shareable_content(content: Any) -> None:
+    with _SC_CONTENT_LOCK:
+        _SC_CONTENT_CACHE["content"] = content
+        _SC_CONTENT_CACHE["at"] = time.monotonic() if content is not None else float("-inf")
+
+
+def forget_shareable_content() -> None:
+    """Drop the cached display list (display added/removed, or capture failed)."""
+    _remember_shareable_content(None)
 
 
 def is_macos() -> bool:
@@ -442,39 +465,43 @@ def capture_screencapturekit_image(
     except Exception:
         return None
 
-    content_event = threading.Event()
-    content_result: Dict[str, Any] = {}
+    content = _cached_shareable_content()
+    if content is None:
+        content_event = threading.Event()
+        content_result: Dict[str, Any] = {}
 
-    def _on_content(content: Any, error: Any) -> None:
-        content_result["content"] = content
-        content_result["error"] = error
-        content_event.set()
+        def _on_content(content: Any, error: Any) -> None:
+            content_result["content"] = content
+            content_result["error"] = error
+            content_event.set()
 
-    try:
-        SCK.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
-            False,
-            True,
-            _on_content,
-        )
-    except Exception as exc:
-        logger.debug("SCShareableContent request failed: %s", exc)
-        return None
+        try:
+            SCK.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
+                False,
+                True,
+                _on_content,
+            )
+        except Exception as exc:
+            logger.debug("SCShareableContent request failed: %s", exc)
+            return None
 
-    if not content_event.wait(timeout_seconds):
-        logger.debug("SCShareableContent timed out.")
-        return None
+        if not content_event.wait(timeout_seconds):
+            logger.debug("SCShareableContent timed out.")
+            return None
 
-    err = content_result.get("error")
-    if err is not None:
-        err_text = str(err)
-        if "-3801" in err_text or "declined TCC" in err_text:
-            _LAST_SC_PERMISSION_DENIED_AT = time.monotonic()
-        logger.debug("SCShareableContent error: %s", err_text)
-        return None
+        err = content_result.get("error")
+        if err is not None:
+            err_text = str(err)
+            if "-3801" in err_text or "declined TCC" in err_text:
+                _LAST_SC_PERMISSION_DENIED_AT = time.monotonic()
+            logger.debug("SCShareableContent error: %s", err_text)
+            return None
 
-    content = content_result.get("content")
+        content = content_result.get("content")
+        _remember_shareable_content(content)
     displays = list(content.displays() or []) if content is not None else []
     if not displays:
+        forget_shareable_content()
         return None
 
     chosen = displays[0]
@@ -543,10 +570,13 @@ def capture_screencapturekit_image(
 
     if not shot_event.wait(timeout_seconds):
         logger.debug("SCScreenshotManager timed out.")
+        forget_shareable_content()
         return None
 
     if shot_result.get("error") is not None:
         logger.debug("SCScreenshotManager error: %s", shot_result.get("error"))
+        # A display may have gone away: ask for the display list again next time.
+        forget_shareable_content()
         return None
 
     pil_img = _cgimage_to_pil(shot_result.get("image"))

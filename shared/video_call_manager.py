@@ -105,6 +105,36 @@ DEFAULT_INBOUND_VIDEO_IMAGE_INTERVAL_SECONDS = 5.0
 _DESKTOP_CAPTURE_MIN_DIMENSION = 10
 _DESKTOP_BLANK_CAPTURE_MAX_MEAN = 2.0
 _DESKTOP_IMAGEGRAB_FALLBACK_NOTICE_LOGGED = False
+# When MSS keeps returning blank frames but the native fallback works (newer macOS
+# can blank CGWindowList capture), trying MSS first costs every frame ~20 ms for
+# nothing. After a few such frames in a row, go straight to the fallback for a while.
+_MSS_BLANK_STREAK_BEFORE_SKIP = 3
+_MSS_SKIP_SECONDS = 20.0
+_DESKTOP_CAPTURE_ROUTE_LOCK = threading.Lock()
+_DESKTOP_CAPTURE_ROUTE: Dict[int, Dict[str, float]] = {}
+
+
+def _reset_desktop_capture_route() -> None:
+    with _DESKTOP_CAPTURE_ROUTE_LOCK:
+        _DESKTOP_CAPTURE_ROUTE.clear()
+
+
+def _mss_capture_skipped(monitor_id: int) -> bool:
+    with _DESKTOP_CAPTURE_ROUTE_LOCK:
+        route = _DESKTOP_CAPTURE_ROUTE.get(monitor_id)
+        return bool(route) and time.monotonic() < route.get("skip_until", 0.0)
+
+
+def _note_desktop_capture_route(monitor_id: int, *, mss_blank: bool, fallback_worked: bool) -> None:
+    with _DESKTOP_CAPTURE_ROUTE_LOCK:
+        route = _DESKTOP_CAPTURE_ROUTE.setdefault(monitor_id, {"streak": 0.0, "skip_until": 0.0})
+        if mss_blank and fallback_worked:
+            route["streak"] += 1
+            if route["streak"] >= _MSS_BLANK_STREAK_BEFORE_SKIP:
+                route["skip_until"] = time.monotonic() + _MSS_SKIP_SECONDS
+                route["streak"] = 0
+        else:
+            route["streak"] = 0
 _DESKTOP_CAPTURE_THREAD_STATE = threading.local()
 
 
@@ -719,18 +749,35 @@ def _log_desktop_imagegrab_fallback_once(reason: str) -> None:
 
 
 def _capture_desktop_image_for_monitor(monitor_id: Any = 0) -> Any:
+    normalized_monitor_id = _normalize_desktop_monitor_id(monitor_id)
+    skip_mss = _mss_capture_skipped(normalized_monitor_id)
     mss_image = None
-    try:
-        mss_image = _capture_mss_desktop_image(monitor_id)
-        if not _is_probably_blank_desktop_capture(mss_image):
-            return mss_image
-    except Exception as exc:
-        logger.debug("MSS desktop capture unavailable for WebRTC track: %s", exc)
+    if not skip_mss:
+        try:
+            mss_image = _capture_mss_desktop_image(monitor_id)
+            if not _is_probably_blank_desktop_capture(mss_image):
+                _note_desktop_capture_route(normalized_monitor_id, mss_blank=False, fallback_worked=False)
+                return mss_image
+        except Exception as exc:
+            logger.debug("MSS desktop capture unavailable for WebRTC track: %s", exc)
 
     fallback_image = _capture_imagegrab_desktop_image(monitor_id)
-    if fallback_image is not None and not _is_probably_blank_desktop_capture(fallback_image):
+    fallback_worked = fallback_image is not None and not _is_probably_blank_desktop_capture(fallback_image)
+    if not skip_mss:
+        _note_desktop_capture_route(normalized_monitor_id, mss_blank=True, fallback_worked=fallback_worked)
+    if fallback_worked:
         _log_desktop_imagegrab_fallback_once("blank or unavailable MSS capture")
         return fallback_image
+    if skip_mss:
+        # The fallback stopped working: try MSS again right away.
+        _note_desktop_capture_route(normalized_monitor_id, mss_blank=False, fallback_worked=False)
+        with _DESKTOP_CAPTURE_ROUTE_LOCK:
+            _DESKTOP_CAPTURE_ROUTE.pop(normalized_monitor_id, None)
+        try:
+            return _capture_mss_desktop_image(monitor_id)
+        except Exception as exc:
+            logger.debug("MSS desktop capture unavailable for WebRTC track: %s", exc)
+            return None
     return mss_image
 
 
@@ -2017,6 +2064,11 @@ class RemoteDesktopVideoStreamTrack(_AiortcVideoStreamTrack):  # type: ignore[mi
             return self._capture_image()
         return capture.read((self.monitor_id, self.max_width), self.fps, self._capture_image)
 
+    def _capture_current_frame(self) -> Tuple[Any, Any]:
+        """Worker-thread step: capture the desktop and convert it for the encoder."""
+        image = self._capture_current_image()
+        return image, VideoFrame.from_image(image)
+
     @property
     def is_enabled(self) -> bool:
         return self._enabled.is_set()
@@ -2096,20 +2148,25 @@ class RemoteDesktopVideoStreamTrack(_AiortcVideoStreamTrack):  # type: ignore[mi
         capture_started_at: Optional[float] = None
         if self._enabled.is_set():
             capture_started_at = await self._wait_for_capture_slot()
+        if VideoFrame is None:
+            raise RuntimeError("PyAV is required for WebRTC video frames")
+        video_frame = None
         if self._enabled.is_set():
-            image = await asyncio.to_thread(self._capture_current_image)
+            # Capture and the RGB-to-frame copy both run off the event loop, which
+            # also carries pointer and keyboard input for this session.
+            image, video_frame = await asyncio.to_thread(self._capture_current_frame)
             if self._enabled.is_set():
                 self._remember_preview_image(image)
                 if capture_started_at is not None:
                     self._mark_capture_complete(capture_started_at)
             else:
                 image = self._disabled_image()
+                video_frame = None
         else:
             self._next_capture_due_at = None
             image = self._disabled_image()
-        if VideoFrame is None:
-            raise RuntimeError("PyAV is required for WebRTC video frames")
-        video_frame = VideoFrame.from_image(image)
+        if video_frame is None:
+            video_frame = VideoFrame.from_image(image)
         OUTBOUND_VIDEO_TELEMETRY.record_frame(
             source="remote_desktop",
             width=video_frame.width,
