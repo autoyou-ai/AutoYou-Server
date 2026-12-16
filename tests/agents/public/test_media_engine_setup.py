@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 from pathlib import Path
 import zipfile
 
@@ -82,7 +83,7 @@ def test_linux_source_build_uses_the_machines_cores(monkeypatch, tmp_path):
     """WSL and Docker build sd-cli from source; a fixed --parallel 2 took minutes on a 32-thread host."""
     monkeypatch.setattr(setup.platform, "system", lambda: "Linux")
     monkeypatch.setattr(setup.platform, "machine", lambda: "x86_64")
-    monkeypatch.setattr(setup.shutil, "which", lambda tool: f"/usr/bin/{tool}" if tool in {"git", "cmake"} else None)
+    monkeypatch.setattr(setup.shutil, "which", lambda tool: f"/usr/bin/{tool}" if tool in {"git", "cmake", "c++"} else None)
     monkeypatch.setattr(setup, "native_build_jobs", lambda: 31)
     monkeypatch.delenv("VULKAN_SDK", raising=False)
 
@@ -296,3 +297,107 @@ def test_failed_background_delivery_is_retained_and_retried_without_a_live_devic
     assert len(attempts) == 2
     assert "generation failed" in attempts[1]["message"]
     assert attempts[1]["metadata"]["canonical_user_id"] == "synthetic-admin"
+
+
+def _fake_release(payload: bytes = b'{"assets": []}'):
+    class Release:
+        def __enter__(self):
+            return io.BytesIO(payload)
+
+        def __exit__(self, *exc):
+            return False
+
+    return Release()
+
+
+def test_source_build_fetches_a_portable_cmake_when_none_is_installed(monkeypatch, tmp_path):
+    """WSL and minimal Linux usually lack cmake and passwordless sudo (seen 2026-12-15 on this WSL)."""
+    monkeypatch.setattr(setup.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(setup.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(setup.shutil, "which", lambda tool: f"/usr/bin/{tool}" if tool in {"git", "c++"} else None)
+    monkeypatch.setattr(setup, "native_build_jobs", lambda: 4)
+    monkeypatch.delenv("VULKAN_SDK", raising=False)
+    monkeypatch.setattr(setup.urllib.request, "urlopen", lambda *args, **kwargs: _fake_release())
+    portable = []
+    monkeypatch.setattr(setup, "install_portable_cmake", lambda root, run_step: portable.append(root) or str(root / "bin" / "cmake"))
+    steps = []
+
+    def run_step(step, command, cwd):
+        steps.append((step, command))
+        if step == "Cloning stable-diffusion.cpp":
+            (tmp_path / "source").mkdir()
+            (tmp_path / "source" / "CMakeLists.txt").write_text("")
+        if step == "Building native inference":
+            (tmp_path / "build" / "bin").mkdir(parents=True)
+            (tmp_path / "build" / "bin" / "sd-cli").write_text("")
+
+    setup.install_native_engine("sdcpp", tmp_path, run_step)
+
+    assert portable == [tmp_path / "tools" / "cmake"]
+    configure = next(command for step, command in steps if step == "Configuring native inference")
+    assert configure[0] == str(tmp_path / "tools" / "cmake" / "bin" / "cmake")
+
+
+def test_source_build_without_a_compiler_names_the_missing_prerequisite(monkeypatch, tmp_path):
+    monkeypatch.setattr(setup.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(setup.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(setup.shutil, "which", lambda tool: "/usr/bin/git" if tool == "git" else None)
+    monkeypatch.setattr(setup.urllib.request, "urlopen", lambda *args, **kwargs: _fake_release())
+
+    with pytest.raises(RuntimeError, match="C\\+\\+ compiler"):
+        setup.install_native_engine("sdcpp", tmp_path, lambda *args: None)
+
+
+@pytest.mark.parametrize("system,machine,libc,tag", [
+    ("Linux", "x86_64", ("glibc", "2.39"), "manylinux2014_x86_64.manylinux_2_17_x86_64"),
+    ("Linux", "aarch64", ("glibc", "2.31"), "manylinux2014_aarch64.manylinux_2_17_aarch64"),
+    ("Linux", "x86_64", ("", ""), "musllinux_1_2_x86_64"),
+    ("Darwin", "arm64", ("", ""), "macosx_10_10_universal2"),
+    ("Windows", "ARM64", ("", ""), "win_arm64"),
+])
+def test_portable_cmake_matches_the_operating_system_and_cpu(monkeypatch, system, machine, libc, tag):
+    monkeypatch.setattr(setup.platform, "libc_ver", lambda: libc)
+    assert setup.cmake_wheel_tag(system, machine) == tag
+
+
+def test_portable_cmake_installs_the_verified_wheel_programs(monkeypatch, tmp_path):
+    monkeypatch.setattr(setup.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(setup.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(setup.platform, "libc_ver", lambda: ("glibc", "2.39"))
+    filename = "cmake-4.5.1-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+    metadata = {"urls": [{"filename": filename, "url": "https://files.pythonhosted.org/packages/synthetic/" + filename,
+                          "size": 10, "digests": {"sha256": "0" * 64}}]}
+    monkeypatch.setattr(setup.urllib.request, "urlopen", lambda *args, **kwargs: _fake_release(json.dumps(metadata).encode()))
+    downloads = []
+
+    def fake_download(asset, destination, repo):
+        downloads.append((asset["browser_download_url"], repo))
+        with zipfile.ZipFile(destination, "w") as wheel:
+            wheel.writestr("cmake/data/bin/cmake", "#!/bin/sh\n")
+            wheel.writestr("cmake/data/share/cmake-4.5/Modules/synthetic.cmake", "")
+            wheel.writestr("cmake/__init__.py", "")
+
+    monkeypatch.setattr(setup, "download_release_asset", fake_download)
+    steps = []
+
+    binary = setup.install_portable_cmake(tmp_path / "cmake", lambda step, command, cwd: steps.append(command))
+
+    assert downloads == [("https://files.pythonhosted.org/packages/synthetic/" + filename, "pypi:cmake")]
+    assert binary == str(tmp_path / "cmake" / "bin" / "cmake")
+    assert (tmp_path / "cmake" / "share" / "cmake-4.5" / "Modules" / "synthetic.cmake").is_file()
+    assert steps == [[binary, "--version"]]
+    assert setup.install_portable_cmake(tmp_path / "cmake", lambda *args: steps.append("again")) == binary
+    assert "again" not in steps
+
+
+@pytest.mark.parametrize("cores,available_gb,expected", [
+    (32, 30, 15),   # the 2026-12-15 WSL VM: memory, not cores, sets the limit
+    (32, 200, 31),  # plenty of memory: every core but one
+    (8, 1, 1),      # tight memory still builds, one unit at a time
+    (32, 0, 31),    # memory unknown: fall back to cores
+])
+def test_native_build_parallelism_stays_within_memory(monkeypatch, cores, available_gb, expected):
+    monkeypatch.setattr(setup.os, "sched_getaffinity", lambda _pid: set(range(cores)), raising=False)
+    monkeypatch.setattr(setup.os, "cpu_count", lambda: cores)
+    monkeypatch.setattr(setup, "_available_memory_bytes", lambda: available_gb * 1024**3)
+    assert setup.native_build_jobs() == expected

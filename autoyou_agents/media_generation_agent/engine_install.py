@@ -46,7 +46,7 @@ def download_release_asset(asset: dict, destination: Path, repo: str) -> None:
     url = str(asset.get("browser_download_url") or "")
     digest = str(asset.get("digest") or "")
     model = repo == "hf:stable-diffusion-v1-5/stable-diffusion-v1-5"
-    prefix = "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/" if model else "https://files.pythonhosted.org/packages/" if repo == "pypi:imageio-ffmpeg" else f"https://github.com/{repo}/releases/download/"
+    prefix = "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/" if model else "https://files.pythonhosted.org/packages/" if repo in PYPI_TOOL_PACKAGES else f"https://github.com/{repo}/releases/download/"
     if not url.startswith(prefix) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise RuntimeError("The official release did not provide a valid URL and SHA-256 digest.")
     size = int(asset.get("size") or 0)
@@ -119,6 +119,63 @@ def ffmpeg_wheel_tag(system: str, machine: str) -> str:
     raise RuntimeError("Configure an FFmpeg executable for this operating system and CPU.")
 
 
+# Official PyPI wheels the installer may fetch; each download is checked against
+# PyPI's SHA-256 digest. CMake is BSD-3-Clause; its notice is kept beside it.
+PYPI_TOOL_PACKAGES = frozenset({"pypi:imageio-ffmpeg", "pypi:cmake"})
+PORTABLE_CMAKE_VERSION = "4.5.1"
+
+
+def cmake_wheel_tag(system: str, machine: str) -> str:
+    arch = machine.lower()
+    if system == "Windows":
+        if arch in {"arm64", "aarch64"}:
+            return "win_arm64"
+        if arch in {"x86_64", "amd64", "x64"}:
+            return "win_amd64"
+    elif system == "Darwin":
+        return "macosx_10_10_universal2"
+    elif system == "Linux":
+        arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
+        if arch in {"x86_64", "aarch64"}:
+            libc, version = platform.libc_ver()
+            if libc == "glibc":
+                major_minor = tuple(int(n) for n in (version or "0.0").split(".")[:2])
+                if major_minor >= (2, 17):
+                    return f"manylinux2014_{arch}.manylinux_2_17_{arch}"
+            else:
+                return f"musllinux_1_2_{arch}"
+    raise RuntimeError("Install CMake with this system's package manager; no portable CMake matches this machine.")
+
+
+def install_portable_cmake(root: Path, run_step) -> str:
+    """A pinned official CMake from PyPI, for hosts without one (WSL, minimal Linux, macOS)."""
+    binary = root / "bin" / ("cmake.exe" if platform.system() == "Windows" else "cmake")
+    if binary.is_file():
+        return str(binary)
+    tag = cmake_wheel_tag(platform.system(), platform.machine())
+    request = urllib.request.Request(f"https://pypi.org/pypi/cmake/{PORTABLE_CMAKE_VERSION}/json", headers={"User-Agent": "AutoYou"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        metadata = json.load(response)
+    wheel = next((entry for entry in metadata.get("urls", []) if entry["filename"].endswith(f"-{tag}.whl")), None)
+    if not wheel:
+        raise RuntimeError("No portable CMake was found for this machine; install CMake with the system package manager.")
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="install-", dir=root) as temporary:
+        staging = Path(temporary)
+        archive = staging / "cmake.whl"
+        download_release_asset({"browser_download_url": wheel["url"], "digest": "sha256:" + wheel["digests"]["sha256"], "size": wheel["size"]}, archive, "pypi:cmake")
+        extract_release(archive, staging / "unpacked")
+        data = staging / "unpacked" / "cmake" / "data"
+        if not (data / "bin").is_dir():
+            raise RuntimeError("The CMake package did not contain its programs.")
+        shutil.copytree(data, root, dirs_exist_ok=True)
+    for tool in (root / "bin").iterdir():
+        if tool.is_file():
+            tool.chmod(0o755)
+    run_step("Verifying build tools", [str(binary), "--version"], root)
+    return str(binary)
+
+
 def install_ffmpeg(root: Path, run_step) -> Path:
     """Extract the pinned platform binary; no host pip or Python install needed."""
     tag = ffmpeg_wheel_tag(platform.system(), platform.machine())
@@ -150,13 +207,43 @@ def install_ffmpeg(root: Path, run_step) -> Path:
     return binary
 
 
+# stable-diffusion.cpp's ggml C++ units peak near 1 GB of RAM each; budget more
+# so the running server and models keep room.
+NATIVE_BUILD_MEMORY_PER_JOB_BYTES = 2 * 1024**3
+
+
+def _available_memory_bytes() -> int:
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().available)
+    except Exception:
+        pass
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
 def native_build_jobs() -> int:
-    """Build with every core the process may use, minus one to keep the server responsive."""
+    """Use every core but one, as far as memory allows.
+
+    Seen 2026-12-15 on WSL: 31 parallel compiles took available memory from 30 GB to
+    under 1 GB, and with AutoYou running the VM's init died and WSL kernel-panicked.
+    """
     try:
         cores = len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
     except (AttributeError, OSError):
         cores = os.cpu_count() or 2
-    return max(1, cores - 1)
+    jobs = max(1, cores - 1)
+    available = _available_memory_bytes()
+    if available > 0:
+        jobs = min(jobs, max(1, available // NATIVE_BUILD_MEMORY_PER_JOB_BYTES))
+    return int(jobs)
 
 
 def install_native_engine(engine: str, root: Path, run_step) -> dict:
@@ -194,9 +281,14 @@ def install_native_engine(engine: str, root: Path, run_step) -> dict:
                 binary = root / "bin" / relative
                 binary.chmod(0o755)
     elif engine == "sdcpp":
-        missing = [tool for tool in ("git", "cmake") if not shutil.which(tool)]
+        missing = [] if shutil.which("git") else ["git"]
+        if not any(shutil.which(compiler) for compiler in ("c++", "g++", "clang++", "cl")):
+            missing.append("a C++ compiler (build-essential)")
         if missing:
-            raise RuntimeError("Native CPU/GPU engine setup needs " + ", ".join(missing) + " and a C++ build toolchain. Install these prerequisites and retry.")
+            raise RuntimeError("Native CPU/GPU engine setup needs " + " and ".join(missing) + ". Install these prerequisites and retry.")
+        # WSL and minimal Linux images rarely have CMake and often no sudo: use a
+        # pinned official CMake in AutoYou's own storage when none is installed.
+        cmake = shutil.which("cmake") or install_portable_cmake(root / "tools" / "cmake", run_step)
         source = root / "source"
         if not (source / "CMakeLists.txt").is_file():
             run_step("Cloning stable-diffusion.cpp", [shutil.which("git"), "clone", "--depth", "1", "--recursive", f"https://github.com/{repo}.git", str(source)], root)
@@ -210,8 +302,8 @@ def install_native_engine(engine: str, root: Path, run_step) -> dict:
             flags.append("-DSD_HIPBLAS=ON")
         elif os.getenv("VULKAN_SDK") or shutil.which("glslc"):
             flags.append("-DSD_VULKAN=ON")
-        run_step("Configuring native inference", [shutil.which("cmake"), "-S", str(source), "-B", str(build), *flags], root)
-        run_step("Building native inference", [shutil.which("cmake"), "--build", str(build), "--config", "Release", "--parallel", str(native_build_jobs())], root)
+        run_step("Configuring native inference", [cmake, "-S", str(source), "-B", str(build), *flags], root)
+        run_step("Building native inference", [cmake, "--build", str(build), "--config", "Release", "--parallel", str(native_build_jobs())], root)
         candidates = list(build.rglob("sd-cli.exe" if platform.system() == "Windows" else "sd-cli"))
         if not candidates:
             raise RuntimeError("The native engine build did not produce sd-cli.")
