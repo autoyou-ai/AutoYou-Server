@@ -176,3 +176,54 @@ def test_restart_waits_for_its_just_stopped_worker_to_release_the_port(monkeypat
     value._cleanup_lingering_ai_agent_processes.assert_not_called()
     if owned:
         value._is_ai_agent_server_healthy.assert_not_called()
+
+
+class _RelaySocket:
+    """A loopback port that a host relay still answers (WSL virtioproxy) but nothing here listens on."""
+
+    AF_INET = socket.AF_INET
+    SOCK_STREAM = socket.SOCK_STREAM
+    SOL_SOCKET = socket.SOL_SOCKET
+    SO_REUSEADDR = socket.SO_REUSEADDR
+
+    def __init__(self, bindable):
+        self.bindable = bindable
+
+    def socket(self, *args):
+        outer = self
+
+        class Probe:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def settimeout(self, _value):
+                pass
+
+            def setsockopt(self, *args):
+                pass
+
+            def connect_ex(self, _address):
+                return 0
+
+            def bind(self, _address):
+                if not outer.bindable:
+                    raise OSError(98, "Address already in use")
+
+        return Probe()
+
+
+@pytest.mark.parametrize("platform,bindable,expected", [
+    ("linux", True, False),   # relay answers, nothing listens here: free
+    ("linux", False, True),   # a real local listener
+    ("win32", True, True),    # Windows bind semantics differ: keep the connect answer
+    ("darwin", True, True),
+])
+def test_port_check_sees_through_a_loopback_relay_only_on_linux(monkeypatch, platform, bindable, expected):
+    """Seen 2026-12-15 on WSL (virtioproxy): a closed port kept accepting through the host relay for 40+ s."""
+    value = runtime(monkeypatch)
+    value.socket = _RelaySocket(bindable)
+    monkeypatch.setattr(services.sys, "platform", platform)
+    assert services.is_port_in_use(18081) is expected

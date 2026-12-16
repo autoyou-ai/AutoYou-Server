@@ -3240,10 +3240,29 @@ def is_port_in_use(port: int, host: str = "127.0.0.1") -> bool:
     try:
         with runtime.socket.socket(runtime.socket.AF_INET, runtime.socket.SOCK_STREAM) as sock:
             sock.settimeout(0.25)
-            return sock.connect_ex((host, port)) == 0
+            accepted = sock.connect_ex((host, port)) == 0
     except Exception:
         # If any error occurs during check, conservatively assume in use
         return True
+    if accepted and sys.platform.startswith("linux") and _port_bindable_on_linux(runtime.socket, host, port):
+        # WSL's virtioproxy networking relays a closed loopback port to the
+        # Windows host for 40+ seconds, so the connect above still succeeds
+        # although nothing here listens (seen 2026-12-15: every restart of the
+        # AI worker found its own old port "in use"). On Linux a real listener
+        # makes this bind fail even with SO_REUSEADDR, so a successful bind
+        # means the port is free.
+        return False
+    return accepted
+
+
+def _port_bindable_on_linux(socket_module: Any, host: str, port: int) -> bool:
+    try:
+        with socket_module.socket(socket_module.AF_INET, socket_module.SOCK_STREAM) as probe:
+            probe.setsockopt(socket_module.SOL_SOCKET, socket_module.SO_REUSEADDR, 1)
+            probe.bind((host, port))
+        return True
+    except OSError:
+        return False
 
 
 def _normalize_probe_host(host: str) -> str:
