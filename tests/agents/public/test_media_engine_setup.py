@@ -84,6 +84,9 @@ def test_linux_source_build_uses_the_machines_cores(monkeypatch, tmp_path):
     monkeypatch.setattr(setup.platform, "system", lambda: "Linux")
     monkeypatch.setattr(setup.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(setup.shutil, "which", lambda tool: f"/usr/bin/{tool}" if tool in {"git", "cmake", "c++"} else None)
+    # The build must use what native_build_jobs() decides; the real function is checked
+    # against this machine below, since the stub's 31 exceeds the cores of smaller hosts.
+    real_build_jobs = setup.native_build_jobs
     monkeypatch.setattr(setup, "native_build_jobs", lambda: 31)
     monkeypatch.delenv("VULKAN_SDK", raising=False)
 
@@ -111,7 +114,7 @@ def test_linux_source_build_uses_the_machines_cores(monkeypatch, tmp_path):
     build = next(command for step, command in steps if step == "Building native inference")
     assert build[-2:] == ["--parallel", "31"]
     assert patch["sdcpp_cli"] == str(tmp_path / "build" / "bin" / "sd-cli")
-    assert 1 <= setup.native_build_jobs() <= max(1, (setup.os.cpu_count() or 2))
+    assert 1 <= real_build_jobs() <= max(1, (setup.os.cpu_count() or 2))
 
 
 def test_download_checks_the_official_digest_and_removes_partial_files(monkeypatch, tmp_path):
