@@ -749,6 +749,9 @@ def _ensure_local_ollama_runtime_ready() -> None:
 
 _AGENT_MODEL_RESTART_LOCK = threading.Lock()
 _AGENT_MODEL_RESTART: Dict[str, Any] = {"future": None}
+# How long a restart waits for its own just-stopped worker to release the AI port.
+AI_AGENT_PORT_RELEASE_POLLS = 50
+AI_AGENT_PORT_RELEASE_INTERVAL_SECONDS = 0.2
 
 
 def _on_local_models_changed(
@@ -2783,6 +2786,22 @@ async def start_ai_agent_server_background() -> bool:
     await runtime.asyncio.to_thread(runtime._ensure_local_ollama_runtime_ready)
 
     port_in_use = await runtime.asyncio.to_thread(runtime.is_port_in_use, runtime.AI_AGENT_SERVER_PORT, probe_host)
+    owned_server = runtime.os.environ.get("AUTOYOU_NATIVE_OWNED_SERVER") == "1"
+    if port_in_use and (owned_server or not await runtime.asyncio.to_thread(
+        runtime._is_ai_agent_server_healthy, probe_host, runtime.AI_AGENT_SERVER_PORT,
+    )):
+        # A worker this process just stopped (a restart after a settings or
+        # security-mode change) can keep its listener for a moment while it
+        # exits. Seen on WSL 2026-12-15: the restart gave up on its own old
+        # port and left the AI offline. Give it a few seconds before treating
+        # the port as someone else's.
+        for _ in range(AI_AGENT_PORT_RELEASE_POLLS):
+            await runtime.asyncio.sleep(AI_AGENT_PORT_RELEASE_INTERVAL_SECONDS)
+            port_in_use = await runtime.asyncio.to_thread(
+                runtime.is_port_in_use, runtime.AI_AGENT_SERVER_PORT, probe_host,
+            )
+            if not port_in_use:
+                break
     if port_in_use and runtime.os.environ.get("AUTOYOU_NATIVE_OWNED_SERVER") == "1":
         # An owned desktop server must never adopt or clean up another app's
         # worker, even when that listener presents a compatible health route.

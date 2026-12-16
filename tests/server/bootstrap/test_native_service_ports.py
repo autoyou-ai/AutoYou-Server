@@ -134,3 +134,45 @@ def test_admin_save_uses_selected_ai_port_and_bounds_it(monkeypatch):
     assert server.STATE.config["ai_agent"]["port"] == chosen
     with pytest.raises(ValueError):
         server._apply_admin_ui_config_patch(config, {"ai_agent": {"port": 65536}})
+
+
+@pytest.mark.parametrize("owned", [True, False], ids=["native-owned", "server"])
+def test_restart_waits_for_its_just_stopped_worker_to_release_the_port(monkeypatch, owned):
+    """Seen 2026-12-15 on WSL: the restart after a Maximus switch probed the port while the old
+    worker was still exiting, called it another process's, and left the AI offline."""
+    value = runtime(monkeypatch)
+    if not owned:
+        value.os.environ.pop("AUTOYOU_NATIVE_OWNED_SERVER")
+    value._invalidate_admin_status_cache = Mock()
+    value._normalize_probe_host = lambda host: host
+    value._is_agent_process_running = lambda _: False
+    value._ensure_local_ollama_runtime_ready = Mock()
+    releases = iter([True, True, True, False])
+    value.is_port_in_use = lambda *_: next(releases, False)
+    value._is_ai_agent_server_healthy = Mock(return_value=False)
+    value._cleanup_lingering_ai_agent_processes = Mock(return_value=0)
+    value.sync_managed_frontend_backends = AsyncMock()
+    launched = []
+
+    class Started(Exception):
+        pass
+
+    def launch(*args, **kwargs):
+        launched.append(True)
+        raise Started
+
+    value._ensure_ai_runtime_launch = launch
+    monkeypatch.setattr(services, "_launch_ai_agent_process", launch, raising=False)
+
+    try:
+        result = asyncio.run(services.start_ai_agent_server_background())
+    except Started:
+        result = "launched"
+    except Exception:
+        result = "proceeded"
+
+    assert result in {"launched", "proceeded"}
+    assert value.asyncio.sleep.await_count >= 3
+    value._cleanup_lingering_ai_agent_processes.assert_not_called()
+    if owned:
+        value._is_ai_agent_server_healthy.assert_not_called()
