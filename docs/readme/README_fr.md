@@ -60,7 +60,7 @@ Objectif : obtenir d'abord une réponse sur l'ordinateur, puis la même réponse
 
 3. Ouvrez http://127.0.0.1:8001/, choisissez un mot de passe serveur, puis dans **AI & Models** sélectionnez **Ollama + Agents** et un modèle. Attendez qu'il soit prêt.
 4. Dans **Chat & History**, envoyez un court message. Sans réponse, réglez le modèle avant d'appairer.
-5. Dans **Overview**, activez **Home network access** et redémarrez, puis autorisez le port 8001 dans le pare-feu.
+5. Dans **Connectivity**, sous **Local access & unlock**, choisissez **Turn on the home network with HTTPS after restart** et redémarrez, puis autorisez le port 8001 dans le pare-feu. Le panneau **Local Pair** situé dessous affiche l'adresse et le port de cet ordinateur.
 6. Installez l'application mobile. Dans la console, ouvrez **Security > Automatic Configuration Setup**, scannez le QR **Set up your phone** depuis **Settings** dans l'application, touchez **Connect** et envoyez un message dans **Chat**.
 
 Les profils, options et le dépannage se trouvent dans le [démarrage rapide](../../README.md#quick-start) en anglais.

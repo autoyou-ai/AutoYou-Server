@@ -154,8 +154,10 @@ secret manager. Keep real passwords out of shared commands, issues, and screensh
 
 ### 5. Pair your phone on home Wi-Fi
 
-1. In the console's **Overview**, turn on **Home network access** and restart AutoYou (or start
-   with `--host 0.0.0.0`). HTTPS is on by default with network access.
+1. In the console's **Connectivity** screen, under **Local access & unlock**, choose **Turn on
+   the home network with HTTPS after restart**, then restart AutoYou (or start with
+   `--host 0.0.0.0`). The **Local Pair** panel below it then lists this computer's addresses
+   and port.
 2. Allow the admin port (`8001` unless you changed it) through the computer's firewall. Guest
    Wi-Fi and client isolation block local connections.
 3. Install the [iPhone/iPad](https://apps.apple.com/us/app/autoyou/id6760363728) or
@@ -166,7 +168,7 @@ secret manager. Keep real passwords out of shared commands, issues, and screensh
    Configuration > Scan QR** on iPhone, **Scan setup QR** on Android), confirm, and tap **Connect**.
 
    Or pair by hand: on the app's **Connection** tab, tap **Local Pair - same Wi-Fi / network**
-   and enter the computer's LAN address and the admin port. Under **More configuration**, enter
+   and enter an address and port from the **Local Pair** panel. Under **More configuration**, enter
    the server password and match the **Security Mode** and **Pairing Security Tier** set in
    **Security**. Secure Professional also asks for the current authenticator code.
 5. Open **Chat** and send:
@@ -189,7 +191,7 @@ reachable while a phone uses it.
 | Chat sends but no reply comes back        | The model is not ready. Open **AI & Models**, confirm the selected model is installed and ready, and that Ollama runs. |
 | `Local LLM support was not installed`     | You used `--profile base`. Rerun without it, or configure a cloud provider.                                   |
 | Port `8001` is already in use             | Stop the other process or pass `--admin-port <port>`.                                                         |
-| The phone cannot find the computer        | Turn on **Home network access**, restart, open the firewall port, and use the same non-guest Wi-Fi.           |
+| The phone cannot find the computer        | Turn on the home network in **Connectivity**, restart, open the firewall port, and use non-guest Wi-Fi.       |
 | Pairing is refused                        | Re-enter the server password and match the security mode; add the authenticator code if it asks.             |
 
 When you report a bug, [open an issue](https://github.com/autoyou-ai/AutoYou-Server/issues) and

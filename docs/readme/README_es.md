@@ -60,7 +60,7 @@ Objetivo: obtener primero una respuesta en el ordenador y después la misma resp
 
 3. Abre http://127.0.0.1:8001/, elige una contraseña del servidor y, en **AI & Models**, selecciona **Ollama + Agents** y un modelo. Espera a que esté listo.
 4. En **Chat & History**, envía un mensaje corto. Si no hay respuesta, arregla el modelo antes de emparejar.
-5. En **Overview**, activa **Home network access** y reinicia; después permite el puerto 8001 en el cortafuegos.
+5. En **Connectivity**, dentro de **Local access & unlock**, elige **Turn on the home network with HTTPS after restart** y reinicia; después permite el puerto 8001 en el cortafuegos. El panel **Local Pair** de debajo muestra la dirección y el puerto de este ordenador.
 6. Instala la app del teléfono. En la consola abre **Security > Automatic Configuration Setup**, escanea el QR **Set up your phone** desde **Settings** en la app, pulsa **Connect** y envía un mensaje en **Chat**.
 
 Los perfiles, las opciones y la solución de problemas están en el [inicio rápido](../../README.md#quick-start) en inglés.

@@ -60,7 +60,7 @@ Ziel: zuerst eine Antwort auf dem Computer, dann dieselbe Antwort auf dem Handy.
 
 3. Öffne http://127.0.0.1:8001/, wähle ein Server-Passwort und wähle unter **AI & Models** **Ollama + Agents** und ein Modell. Warte, bis es bereit ist.
 4. Sende unter **Chat & History** eine kurze Nachricht. Kommt keine Antwort, behebe das Modellproblem vor dem Koppeln.
-5. Schalte unter **Overview** **Home network access** ein und starte neu; erlaube dann Port 8001 in der Firewall.
+5. Wähle unter **Connectivity** im Bereich **Local access & unlock** **Turn on the home network with HTTPS after restart** und starte neu; erlaube dann Port 8001 in der Firewall. Das Feld **Local Pair** darunter zeigt Adresse und Port dieses Computers.
 6. Installiere die Handy-App. Öffne in der Konsole **Security > Automatic Configuration Setup**, scanne den QR-Code **Set up your phone** über **Settings** in der App, tippe auf **Connect** und sende eine Nachricht in **Chat**.
 
 Profile, Optionen und Fehlerbehebung stehen im englischen [Schnellstart](../../README.md#quick-start).

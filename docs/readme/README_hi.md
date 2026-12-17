@@ -60,7 +60,7 @@ AutoYou Server एक AI मॉडल को आपके Windows, macOS या 
 
 3. http://127.0.0.1:8001/ खोलें, सर्वर पासवर्ड चुनें, फिर **AI & Models** में **Ollama + Agents** और एक मॉडल चुनें। उसके तैयार होने तक रुकें।
 4. **Chat & History** में एक छोटा संदेश भेजें। जवाब न आए तो पेयर करने से पहले मॉडल ठीक करें।
-5. **Overview** में **Home network access** चालू करें और रीस्टार्ट करें, फिर फ़ायरवॉल में पोर्ट 8001 की अनुमति दें।
+5. **Connectivity** में **Local access & unlock** के अंतर्गत **Turn on the home network with HTTPS after restart** चुनें और रीस्टार्ट करें, फिर फ़ायरवॉल में पोर्ट 8001 की अनुमति दें। नीचे का **Local Pair** पैनल इस कंप्यूटर का पता और पोर्ट दिखाता है।
 6. फ़ोन ऐप इंस्टॉल करें। कंसोल में **Security > Automatic Configuration Setup** खोलें, ऐप की **Settings** से **Set up your phone** QR स्कैन करें, **Connect** दबाएँ और **Chat** में संदेश भेजें।
 
 प्रोफ़ाइल, विकल्प और समस्या-निवारण अंग्रेज़ी [क्विक स्टार्ट](../../README.md#quick-start) में हैं।

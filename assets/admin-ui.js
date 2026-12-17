@@ -3858,7 +3858,7 @@
         if (state.screen === "video") {
             ensureMediaDeviceData(false, { passive: true });
         }
-        if (state.screen === "overview" || state.screen === "live") {
+        if (state.screen === "connectivity") {
             ensureLocalPairInfo(true).catch(function () {});
         }
         if (successMessage) {
@@ -7488,7 +7488,7 @@
             var sectionTab = root.querySelector(".ayu-section-nav .ayu-tab.active");
             if (sectionTab) sectionTab.focus({ preventScroll: true });
         }
-        if (screen === "overview" || screen === "live") {
+        if (screen === "connectivity") {
             ensureLocalPairInfo(false);
         }
         if (screen === "interact") {
@@ -9996,14 +9996,20 @@
             var targets = addresses.map(function (address, index) {
                 return "<div class=\"ayu-localpair-target" + (index === 0 ? " ayu-localpair-primary" : "") + "\"><span class=\"ayu-localpair-host\">" + escapeHtml(address) + "</span><span class=\"ayu-localpair-port\">Port " + escapeHtml(String(port)) + "</span></div>";
             }).join("");
-            var steps = "<div class=\"ayu-localpair-steps\"><strong>On your phone</strong><ol><li>Open the AutoYou app on the same Wi-Fi / network.</li><li>Tap <em>Local Pair - same Wi-Fi / network</em> on the Connection tab.</li><li>Enter the address" + (addresses.length > 1 ? " (try the first one)" : "") + " and port shown here. In More configuration, enter the server password and match the Security Mode and Pairing Security Tier. Secure Professional also needs the current authenticator code.</li><li>Connect, open Chat and send a small task to the model selected on this computer.</li></ol></div>";
+            var steps = "<div class=\"ayu-localpair-steps\"><strong>On your phone</strong><ol><li>Open the AutoYou app on the same Wi-Fi / network.</li><li>Tap <em>Local Pair - same Wi-Fi / network</em> on the Connection tab.</li><li>Enter the address" + (addresses.length > 1 ? " (try the first one)" : "") + " and port shown here. In More configuration, enter the server password and match the Security Mode and Pairing Security Tier. Secure Professional also needs the current authenticator code.</li><li>Connect, open Chat and send a small task to the model selected on this computer.</li></ol><p>Or skip typing: show the <em>Set up your phone</em> QR from Security &gt; Automatic Configuration Setup and scan it from the app's Settings.</p></div>";
             var warning = "";
             if (payload.loopback_only) {
-                warning = "<div class=\"ayu-note ayu-note-amber\"><strong>Local Pair from the LAN needs a restart.</strong><p>This server is listening on 127.0.0.1 only, so other devices cannot reach it. Restart AutoYou bound to your network (for example <code>AUTOYOU_BIND_HOST=0.0.0.0</code> or <code>--host 0.0.0.0</code>) to enable Local Pair from phones. That also exposes the Admin UI, Auth Server, AI Agent server, and Websites & Browser with advertised agent websites to devices on the local network.</p></div>";
+                // A host passed by the launcher or AUTOYOU_BIND_HOST wins over the saved
+                // choice, and the console then offers no home network button.
+                var launcherHost = String(getByPath(state.bootstrap, "status.home_network.bind_host_source", "config") || "config") !== "config";
+                var howTo = launcherHost
+                    ? "This server was started with its address set by <code>--host</code> or <code>AUTOYOU_BIND_HOST</code>. Restart it with <code>--host 0.0.0.0</code>"
+                    : "Choose <strong>Turn on the home network with HTTPS after restart</strong> in Local access &amp; unlock above, then restart AutoYou";
+                warning = "<div class=\"ayu-note ayu-note-amber\"><strong>Local Pair from the LAN needs a restart.</strong><p>This server is listening on 127.0.0.1 only, so other devices cannot reach it. " + howTo + " to enable Local Pair from phones. That also exposes the Admin UI, Auth Server, AI Agent server, and Websites & Browser with advertised agent websites to devices on the local network.</p></div>";
             } else if (!addresses.length) {
                 warning = "<div class=\"ayu-note ayu-note-amber\">No LAN address was detected. Connect this computer to Wi-Fi or Ethernet, then refresh.</div>";
             }
-            body = (targets || "") + warning + steps + "<div class=\"ayu-note\">Keep this computer awake and reachable. Select and prepare a model in AI before testing Chat. Allow the configured port on your trusted network. Enabled discovery can advertise this server on the LAN. Binding to 0.0.0.0 widens who can reach its services.</div>";
+            body = (targets || "") + warning + steps + "<div class=\"ayu-note\">Keep this computer awake and reachable. Select and prepare a model in AI &amp; Models before testing Chat. Allow the configured port on your trusted network. Enabled discovery can advertise this server on the LAN. Binding to 0.0.0.0 widens who can reach its services.</div>";
         }
         return panel("Local Pair - connect a phone on this network", "Connect directly on your trusted network without an AutoYou account or pairing subscription. Your chosen model and enabled tools determine whether requests use external services.", body);
     }
@@ -11792,7 +11798,7 @@
     function renderCurrentScreen() {
         var markup = renderCurrentScreenContent();
         if (state.screen === "connectivity") {
-            markup = markup.slice(0, -6) + panel("Local access & unlock", "Home network binding, local pairing and system credential unlock.", renderOverviewAccessPanel()) + "</div>";
+            markup = markup.slice(0, -6) + panel("Local access & unlock", "Home network binding, local pairing and system credential unlock.", renderOverviewAccessPanel()) + renderLocalPairPanelMarkup() + "</div>";
         }
         if (state.screen === "permissions") {
             markup = markup.slice(0, -6) + panel("Media & capture status", "Current sharing and recording state. Change permissions above or choose sources in Video & Calls.", renderOverviewMediaPanel()) + "</div>";
@@ -13908,7 +13914,7 @@
                 ensureOperationsData(true),
                 ensureLocalPairInfo(true).catch(function () {})
             ]);
-            setNotice("success", "Live View status refreshed.");
+            setNotice("success", "Status refreshed.");
             return;
         }
         if (action === "refresh-webrtc-devices") {

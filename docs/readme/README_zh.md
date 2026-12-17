@@ -60,7 +60,7 @@ AutoYou Server 把 AI 模型与你 Windows、macOS 或 Linux 电脑上的智能�
 
 3. 打开 http://127.0.0.1:8001/ ，设置服务器密码，然后在 **AI & Models** 中选择 **Ollama + Agents** 和一个模型，等待其就绪。
 4. 在 **Chat & History** 中发送一条短消息。如果没有回复，请先修好模型再配对。
-5. 在 **Overview** 中打开 **Home network access** 并重启，然后在防火墙中放行 8001 端口。
+5. 在 **Connectivity** 的 **Local access & unlock** 中点击 **Turn on the home network with HTTPS after restart** 并重启，然后在防火墙中放行 8001 端口。下方的 **Local Pair** 面板会显示本机地址和端口。
 6. 安装手机应用。在控制台打开 **Security > Automatic Configuration Setup**，用应用的 **Settings** 扫描 **Set up your phone** 二维码，点按 **Connect**，然后在 **Chat** 中发送消息。
 
 配置档（profile）、命令行参数和故障排除见英文版[快速开始](../../README.md#quick-start)。

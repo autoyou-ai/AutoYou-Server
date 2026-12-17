@@ -60,7 +60,7 @@ Objetivo: obter primeiro uma resposta no computador e depois a mesma resposta no
 
 3. Abra http://127.0.0.1:8001/, escolha uma senha do servidor e, em **AI & Models**, selecione **Ollama + Agents** e um modelo. Aguarde até ficar pronto.
 4. Em **Chat & History**, envie uma mensagem curta. Se não houver resposta, corrija o modelo antes de parear.
-5. Em **Overview**, ative **Home network access** e reinicie; depois libere a porta 8001 no firewall.
+5. Em **Connectivity**, dentro de **Local access & unlock**, escolha **Turn on the home network with HTTPS after restart** e reinicie; depois libere a porta 8001 no firewall. O painel **Local Pair** logo abaixo mostra o endereço e a porta deste computador.
 6. Instale o app no celular. No console, abra **Security > Automatic Configuration Setup**, escaneie o QR **Set up your phone** pelas **Settings** do app, toque em **Connect** e envie uma mensagem no **Chat**.
 
 Perfis, opções e solução de problemas estão no [início rápido](../../README.md#quick-start) em inglês.

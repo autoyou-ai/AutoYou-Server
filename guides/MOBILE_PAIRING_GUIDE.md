@@ -37,10 +37,12 @@ and the selected security mode.
 
 Use this when the phone and computer are on the same trusted network.
 
-1. In Admin Overview, set **home network access** and restart AutoYou. The
-   process must bind to `0.0.0.0`; the change is not live until restart.
-2. In the admin Local Pair panel, copy the LAN address and port.
-3. In AutoYou Connect, choose **Local Pair - same Wi-Fi / network**.
+1. In Admin **Connectivity**, under **Local access & unlock**, choose **Turn on the home
+   network with HTTPS after restart**, then restart AutoYou. The process must bind to
+   `0.0.0.0`; the change is not live until restart. A server started with `--host` or
+   `AUTOYOU_BIND_HOST` keeps that address, so restart it with `--host 0.0.0.0` instead.
+2. In the **Local Pair** panel on the same screen, copy the LAN address and port.
+3. In the AutoYou app, choose **Local Pair - same Wi-Fi / network**.
 4. Enter the address, port, and server password. If HTTPS is enabled, use the
    HTTPS URL and install the server CA first.
 5. Confirm the connection, then test Chat and Browser.

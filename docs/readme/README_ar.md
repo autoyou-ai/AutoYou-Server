@@ -62,7 +62,7 @@
 
 3. افتح http://127.0.0.1:8001/ واختر كلمة مرور للخادم، ثم في **AI & Models** اختر **Ollama + Agents** ونموذجًا، وانتظر حتى يصبح جاهزًا.
 4. في **Chat & History** أرسل رسالة قصيرة. إن لم يصل رد، فأصلح النموذج قبل الإقران.
-5. في **Overview** فعّل **Home network access** وأعد التشغيل، ثم اسمح بالمنفذ 8001 في الجدار الناري.
+5. في **Connectivity** ضمن **Local access & unlock** اختر **Turn on the home network with HTTPS after restart** وأعد التشغيل، ثم اسمح بالمنفذ 8001 في الجدار الناري. تعرض لوحة **Local Pair** أسفلها عنوان هذا الحاسوب ومنفذه.
 6. ثبّت تطبيق الهاتف. في وحدة التحكم افتح **Security > Automatic Configuration Setup**، وامسح رمز **Set up your phone** من **Settings** في التطبيق، ثم اضغط **Connect** وأرسل رسالة في **Chat**.
 
 الملفات التعريفية والخيارات واستكشاف الأخطاء موجودة في [البدء السريع](../../README.md#quick-start) بالإنجليزية.

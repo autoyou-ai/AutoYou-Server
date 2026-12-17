@@ -60,7 +60,7 @@ AutoYou Server는 AI 모델을 Windows, macOS, Linux 컴퓨터의 에이전트, 
 
 3. http://127.0.0.1:8001/ 을 열어 서버 비밀번호를 정하고, **AI & Models**에서 **Ollama + Agents**와 모델을 선택한 뒤 준비될 때까지 기다립니다.
 4. **Chat & History**에서 짧은 메시지를 보냅니다. 답이 없으면 페어링 전에 모델부터 해결하세요.
-5. **Overview**에서 **Home network access**를 켜고 다시 시작한 뒤, 방화벽에서 8001 포트를 허용합니다.
+5. **Connectivity**의 **Local access & unlock**에서 **Turn on the home network with HTTPS after restart**를 선택해 다시 시작한 뒤, 방화벽에서 8001 포트를 허용합니다. 아래 **Local Pair** 패널에 이 컴퓨터의 주소와 포트가 표시됩니다.
 6. 휴대폰 앱을 설치합니다. 콘솔에서 **Security > Automatic Configuration Setup**을 열고, 앱의 **Settings**에서 **Set up your phone** QR 코드를 스캔한 뒤 **Connect**를 누르고 **Chat**에서 메시지를 보냅니다.
 
 프로필, 옵션, 문제 해결은 영어 [빠른 시작](../../README.md#quick-start)에 있습니다.
