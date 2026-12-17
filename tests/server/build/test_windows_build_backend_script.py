@@ -76,6 +76,8 @@ def test_windows_backend_build_waits_for_gui_import_smoke_and_skips_stdlib_site_
     assert "autoyou_agents.admin_agent.settings_tools" in text
     assert (
         'Invoke-CheckedCommand -FilePath $BackendExe -Arguments $verifyArguments -Environment @{\n'
+        '            "AUTOYOU_TEST_ROOT" = $probeRoot\n'
+        '            "PYTHON_DOTENV_DISABLED" = "1"\n'
         '            "PYTHONDONTWRITEBYTECODE" = "1"\n'
         '        } -CaptureOutput | Out-Null'
     ) in text.replace("\r\n", "\n")
