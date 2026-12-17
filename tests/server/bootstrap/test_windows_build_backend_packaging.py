@@ -10,7 +10,12 @@ __copyright__ = "Copyright (c) 2026 OpenStorey LLC. All rights reserved."
 __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 
 __debug_provenance_n__ = "AUTOYOU-PROVENANCE-N-license-07bababf65611877166c1c66"
@@ -121,6 +126,44 @@ def test_windows_native_runtime_verifies_its_audio_binding():
 
     assert '"--verify-runtime-import", "v2.runtime.client"' in backend
     assert '"--verify-runtime-import", "pyaudiowpatch"' in backend
+
+
+@pytest.mark.parametrize("desktop", [False, True])
+def test_windows_server_and_desktop_import_probes(tmp_path, desktop):
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        pytest.skip("PowerShell is needed to exercise the Windows build helper")
+    backend = _build_backend_text()
+    start = backend.index("function Assert-PackagedBackendServerImports")
+    end = backend.index("\nfunction Copy-DirectoryContents", start)
+    # Run only the argument builder. Capture the probe instead of launching a server.
+    script = tmp_path / "probe.ps1"
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        "$Requirements = 'full'\n"
+        "$artifactRoot = $PSScriptRoot\n"
+        "$env:AUTOYOU_TEST_ROOT = $PSScriptRoot\n"
+        f"$DesktopV2 = ${str(desktop).lower()}\n"
+        "function Invoke-CheckedCommand {\n"
+        "    param($FilePath, $Arguments, $Environment, [switch]$CaptureOutput)\n"
+        "    if ($Environment.AUTOYOU_TEST_ROOT -ne $PSScriptRoot) { throw 'Unscoped test run' }\n"
+        "    $script:probe = $Arguments\n"
+        "}\n"
+        + backend[start:end]
+        + "\nAssert-PackagedBackendServerImports -BackendExe $PSCommandPath | Out-Null\n"
+        + "$probe | ConvertTo-Json -Compress\n",
+        encoding="utf-8",
+    )
+    output = subprocess.check_output(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(script)], cwd=tmp_path, text=True
+    )
+    args = json.loads(output.strip().splitlines()[-1])
+    assert ("v2.runtime.client" in args) == desktop
+    assert "pyaudiowpatch" in args
+    assert "autoyou_agents.shared_tools.agent_execution" in args
+    assert "autoyou_agents.files_agent.agent" in args
+    assert "autoyou_agents.media_generation_agent.agent" in args
+    assert "autoyou_agents.self_improvement.goal_loop" in args
 
 
 def test_windows_python312_fallback_discovers_portable_installations():

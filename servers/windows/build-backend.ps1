@@ -1421,9 +1421,6 @@ function Assert-PackagedBackendServerImports {
         "--verify-runtime-import", "onnxruntime",
         "--verify-runtime-import", "lingua",
         "--verify-runtime-import", "soundfile",
-        # The native desktop client establishes the legacy client-module path,
-        # then imports audio_streams when Cloud Pair initializes.
-        "--verify-runtime-import", "v2.runtime.client",
         # Windows ships PyAudioWPatch rather than the non-Windows PyAudio wheel.
         "--verify-runtime-import", "pyaudiowpatch",
         "--verify-runtime-import", "httpx",
@@ -1452,8 +1449,17 @@ function Assert-PackagedBackendServerImports {
         "--verify-runtime-import", "autoyou_agents.admin_agent.agent",
         "--verify-runtime-import", "autoyou_agents.admin_agent.settings_tools"
     )
+    # Only the desktop app adds the client bridge through its source manifest.
+    # Keep the check mandatory for that build even if the bridge failed to compile.
+    if ($DesktopV2) {
+        $verifyArguments += @("--verify-runtime-import", "v2.runtime.client")
+    }
     if ($Requirements -ne "base") {
         $verifyArguments += @(
+            "--verify-runtime-import", "autoyou_agents.shared_tools.agent_execution",
+            "--verify-runtime-import", "autoyou_agents.files_agent.agent",
+            "--verify-runtime-import", "autoyou_agents.media_generation_agent.agent",
+            "--verify-runtime-import", "autoyou_agents.self_improvement.goal_loop",
             "--verify-runtime-import", "mss",
             "--verify-runtime-import", "pyautogui",
             # Every non-base profile carries requirements/local-llm.txt; without
@@ -1486,8 +1492,14 @@ function Assert-PackagedBackendServerImports {
     # AutoYou.exe is built with --windows-console-mode=disable (GUI subsystem).
     # Without -CaptureOutput PowerShell launches GUI binaries asynchronously and
     # does not wait for completion or observe a non-zero exit code.
+    $probeRoot = $env:AUTOYOU_TEST_ROOT
+    if (-not $probeRoot) {
+        $probeRoot = Join-Path $artifactRoot "verification\server-imports"
+    }
     try {
         Invoke-CheckedCommand -FilePath $BackendExe -Arguments $verifyArguments -Environment @{
+            "AUTOYOU_TEST_ROOT" = $probeRoot
+            "PYTHON_DOTENV_DISABLED" = "1"
             "PYTHONDONTWRITEBYTECODE" = "1"
         } -CaptureOutput | Out-Null
     }
