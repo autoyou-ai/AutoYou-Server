@@ -2296,7 +2296,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "numpy>=2.5.5,<3"
+          "value": "numpy>=2.5.5,<3; python_version >= \"3.12\""
         },
         {
           "name": "specifier",
@@ -2313,6 +2313,33 @@
       ],
       "purl": "pkg:pypi/numpy",
       "type": "library"
+    },
+    {
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "name": "numpy",
+      "properties": [
+        {
+          "name": "requirement",
+          "value": "numpy==2.4.6; python_version < \"3.12\""
+        },
+        {
+          "name": "autoyou:ecosystem",
+          "value": "pypi"
+        },
+        {
+          "name": "autoyou:source",
+          "value": "requirements/base.txt"
+        }
+      ],
+      "purl": "pkg:pypi/numpy@2.4.6",
+      "type": "library",
+      "version": "2.4.6"
     },
     {
       "licenses": [
@@ -3265,7 +3292,34 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "scipy==1.18.1"
+          "value": "scipy==1.17.1; python_version < \"3.12\""
+        },
+        {
+          "name": "autoyou:ecosystem",
+          "value": "pypi"
+        },
+        {
+          "name": "autoyou:source",
+          "value": "requirements/voice.txt"
+        }
+      ],
+      "purl": "pkg:pypi/scipy@1.17.1",
+      "type": "library",
+      "version": "1.17.1"
+    },
+    {
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "name": "scipy",
+      "properties": [
+        {
+          "name": "requirement",
+          "value": "scipy==1.18.1; python_version >= \"3.12\""
         },
         {
           "name": "autoyou:ecosystem",
@@ -4184,7 +4238,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-12-17T21:21:03+00:00",
+    "timestamp": "2026-12-17T21:37:04+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -4193,7 +4247,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:5f1186d3-b48b-47d6-8efd-0a5eeed5a1b0",
+  "serialNumber": "urn:uuid:9f5afc5d-104f-481b-b3ef-cbcf322471e5",
   "specVersion": "1.5",
   "version": 1
 }

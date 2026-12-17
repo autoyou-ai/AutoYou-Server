@@ -106,6 +106,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.gen_locked_constraints import read_locked_packages
 from shared import torch_wheel_selection as torch_wheels
 from shared.process_lifecycle import (
     OwnedProcessJob,
@@ -998,6 +999,20 @@ def upgrade_packaging_tools(venv_python: Path) -> None:
 LOCKFILE_PATH = REQUIREMENTS_DIR / "locked.txt"
 
 
+def _runtime_python_version() -> str | None:
+    """A reused venv can differ from the interpreter running the launcher."""
+    cfg = venv_python_path().parent.parent / "pyvenv.cfg"
+    if cfg.is_file():
+        match = re.search(r"(?m)^version(?:_info)?\s*=\s*(\d+\.\d+)", cfg.read_text(encoding="utf-8"))
+        if match:
+            return match[1]
+    return None
+
+
+def parse_locked_hashes(lockfile: Path = LOCKFILE_PATH) -> dict[str, tuple[str, set[str]]]:
+    return read_locked_packages(lockfile, _runtime_python_version())
+
+
 def build_locked_constraints(
     lockfile: Path = LOCKFILE_PATH,
     torch_pins: dict[str, str] | None = None,
@@ -1016,20 +1031,8 @@ def build_locked_constraints(
     """
     specs: set[str] = set()
     ignore_lock = str(os.environ.get("AUTOYOU_IGNORE_LOCKFILE", "")).strip().lower() in {"1", "true", "yes", "on"}
-    raw_lines = [] if ignore_lock or not lockfile.exists() else lockfile.read_text(encoding="utf-8").splitlines()
-    for raw in raw_lines:
-        line = raw.strip()
-        if not line or line.startswith("#") or line.startswith("--"):
-            continue
-        spec = line.split("--hash", 1)[0].rstrip(" \\").strip()
-        spec = spec.split(";", 1)[0].strip()  # drop environment markers
-        if "==" not in spec:
-            continue
-        name, _, version = spec.partition("==")
-        name = name.split("[", 1)[0].strip()  # drop extras: name[x]==v -> name==v
-        version = version.strip()
-        if name and version:
-            specs.add(f"{name}=={version}")
+    if not ignore_lock:
+        specs = {f"{name}=={version}" for name, (version, _) in parse_locked_hashes(lockfile).items()}
     if torch_pins:
         specs = set(torch_wheels.apply_torch_pins(specs, torch_pins))
     if not specs:
@@ -1051,27 +1054,6 @@ class PipReportUnavailable(BootstrapError):
 
 def canonical_package_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", str(name or "")).lower()
-
-
-def parse_locked_hashes(lockfile: Path = LOCKFILE_PATH) -> dict[str, tuple[str, set[str]]]:
-    """Map each package in the pip-compile lockfile to ``(version, sha256 set)``."""
-    locked: dict[str, tuple[str, set[str]]] = {}
-    if not lockfile.exists():
-        return locked
-    current: str | None = None
-    for raw in lockfile.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            current = None if not raw.startswith(" ") else current
-            continue
-        match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==([^\s;\\]+)", line)
-        if match and not raw.startswith(" "):
-            current = canonical_package_name(match.group(1))
-            locked[current] = (match.group(2), set())
-        for digest in re.findall(r"--hash=sha256:([0-9a-fA-F]{64})", line):
-            if current is not None:
-                locked[current][1].add(digest.lower())
-    return locked
 
 
 def _report_item_sha256(item: dict) -> str:

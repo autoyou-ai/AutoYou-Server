@@ -128,7 +128,9 @@ def main() -> int:
     parser.add_argument("--output", required=True, type=Path, help="JSON report destination outside live configuration.")
     args = parser.parse_args()
     paths = sorted(path for path in (REPO_ROOT / "requirements").glob("*.txt")
-                   if not path.name.startswith(".")) if args.all_manifests else [REPO_ROOT / "requirements/locked.txt"]
+                   if not path.name.startswith(".")) if args.all_manifests else [
+                       REPO_ROOT / "requirements/locked.txt", REPO_ROOT / "requirements/locked-py311.txt",
+                   ]
     records, skipped = inventory(paths, args.include_minimums)
     with ThreadPoolExecutor(max_workers=8) as executor:
         results = list(executor.map(query_release, records))

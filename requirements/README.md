@@ -52,8 +52,9 @@ Other files:
   full commit IDs.
 - `test.txt` and `e2e.txt` are development dependencies.
 - `locked.txt` contains exact releases and hashes from a Windows x64 Python 3.13 resolution.
-  Rerun the command in its header to refresh it. The shared constraints omit
-  `lingua-language-detector` because `base.txt` pins different releases for Python 3.11 and 3.12+.
+  Python 3.11 uses `locked-py311.txt` to replace the five incompatible pins and their hashes.
+  Rerun the command in each lock's header to refresh it. Bootstrap uses the Python version
+  of the server virtual environment. Run the constraints generator with the target Python.
 - `advisory-decisions.json` records reviewed advisory decisions used by the advisory check below.
 
 Bootstrap and build paths derive version constraints from the lock. Constraints alone

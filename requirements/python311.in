@@ -1,0 +1,7 @@
+# Only packages whose shared versions require a newer interpreter.
+# Keep the common dependency graph in locked.txt.
+lingua-language-detector==2.1.1
+networkx==3.6.1
+numpy==2.4.6
+pyee==13.0.1
+scipy==1.17.1

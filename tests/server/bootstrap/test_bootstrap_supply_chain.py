@@ -100,17 +100,38 @@ def test_python_specific_speech_pin_stays_compatible_with_constraints_and_hash_p
     assert len(active) == 1
     expected = next(iter(active[0].specifier)).version
     monkeypatch.setattr(bootstrap, "REQUIREMENTS_DIR", tmp_path)
+    monkeypatch.setattr(bootstrap, "_runtime_python_version", lambda: python_version)
     constraints = bootstrap.build_locked_constraints(root / "requirements/locked.txt")
-    for line in constraints.read_text().splitlines():
-        if line.startswith(name + "=="):
-            assert Requirement(line).specifier.contains(expected)
+    assert f"{name}=={expected}" in constraints.read_text().splitlines()
     locked = bootstrap.parse_locked_hashes(root / "requirements/locked.txt")
-    digest = next(iter(locked[name][1])) if name in locked else GOOD
+    digest = next(iter(locked[name][1]))
     lines, _, unhashable = bootstrap.plan_verified_install(
         {"install": [_item(name, expected, digest)]}, locked
     )
     assert lines == [f"{name}=={expected} --hash=sha256:{digest}"]
     assert unhashable == []
+
+
+def test_reused_python311_venv_selects_compatible_pins_and_hashes(tmp_path, monkeypatch):
+    lock = bootstrap.LOCKFILE_PATH
+    monkeypatch.setattr(bootstrap, "REQUIREMENTS_DIR", tmp_path)
+    monkeypatch.setattr(bootstrap, "venv_python_path", lambda: tmp_path / "bin" / "python")
+    (tmp_path / "pyvenv.cfg").write_text("version = 3.11.15\n")
+    expected = bootstrap.read_locked_packages(lock.with_name("locked-py311.txt"))
+    assert set(expected) == {"numpy", "pyee", "networkx", "scipy", "lingua-language-detector"}
+    selected = bootstrap.parse_locked_hashes(lock)
+    current = bootstrap.read_locked_packages(lock, "3.13")
+    constraints = bootstrap.build_locked_constraints(lock).read_text().splitlines()
+    for name, (version, hashes) in expected.items():
+        assert selected[name] == (version, hashes)
+        assert hashes and hashes.isdisjoint(current[name][1])
+        assert f"{name}=={version}" in constraints
+        assert f"{name}=={current[name][0]}" not in constraints
+    assert selected["google-adk"] == current["google-adk"]
+    with pytest.raises(bootstrap.BootstrapError, match="does not match"):
+        bootstrap.plan_verified_install(
+            {"install": [_item("numpy", selected["numpy"][0], next(iter(current["numpy"][1])))]}, selected
+        )
 
 
 def test_vcs_requirements_are_kept_apart_because_they_have_no_hash(locked):

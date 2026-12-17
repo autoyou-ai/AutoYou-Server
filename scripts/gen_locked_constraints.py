@@ -31,29 +31,43 @@ __copyright__ = "Copyright (c) 2026 OpenStorey LLC. All rights reserved."
 __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 
 
+import re
 import sys
 from pathlib import Path
 
 __debug_provenance_b__ = "AUTOYOU-PROVENANCE-B-yearly-025095e14326bdd422572faa"
 
 
-def generate(locked_path: Path, output_path: Path) -> Path | None:
+def read_locked_packages(
+    locked_path: Path, python_version: str | None = None,
+) -> dict[str, tuple[str, set[str]]]:
+    """Read the same versions and wheel hashes for pip constraints and verified installs."""
     if not locked_path.exists():
-        return None
-    specs: set[str] = set()
-    for raw in locked_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or line.startswith("--"):
-            continue
-        spec = line.split("--hash", 1)[0].rstrip(" \\").strip()
-        spec = spec.split(";", 1)[0].strip()  # drop environment markers
-        if "==" not in spec:
-            continue
-        name, _, version = spec.partition("==")
-        name = name.split("[", 1)[0].strip()  # drop extras: name[x]==v -> name==v
-        version = version.strip()
-        if name and version:
-            specs.add(f"{name}=={version}")
+        return {}
+    version = python_version or f"{sys.version_info.major}.{sys.version_info.minor}"
+    paths = [locked_path]
+    if locked_path.name == "locked.txt" and version == "3.11":
+        overlay = locked_path.with_name("locked-py311.txt")
+        if overlay.is_file():
+            paths.append(overlay)
+    locked: dict[str, tuple[str, set[str]]] = {}
+    for path in paths:
+        current = None
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            if not raw.startswith((" ", "\t")):
+                current = None
+                match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==([^\s;\\]+)", raw)
+                if match:
+                    current = re.sub(r"[-_.]+", "-", match[1]).lower()
+                    # Replace the hash set too. Never accept a different release's wheels.
+                    locked[current] = (match[2], set())
+            if current and not raw.lstrip().startswith("#"):
+                locked[current][1].update(h.lower() for h in re.findall(r"--hash=sha256:([0-9a-fA-F]{64})", raw))
+    return locked
+
+
+def generate(locked_path: Path, output_path: Path) -> Path | None:
+    specs = {f"{name}=={version}" for name, (version, _) in read_locked_packages(locked_path).items()}
     if not specs:
         return None
     header = (

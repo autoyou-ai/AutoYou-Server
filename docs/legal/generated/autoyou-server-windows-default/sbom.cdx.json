@@ -1755,7 +1755,7 @@
       "properties": [
         {
           "name": "requirement",
-          "value": "numpy>=2.5.5,<3"
+          "value": "numpy>=2.5.5,<3; python_version >= \"3.12\""
         },
         {
           "name": "specifier",
@@ -1772,6 +1772,33 @@
       ],
       "purl": "pkg:pypi/numpy",
       "type": "library"
+    },
+    {
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "name": "numpy",
+      "properties": [
+        {
+          "name": "requirement",
+          "value": "numpy==2.4.6; python_version < \"3.12\""
+        },
+        {
+          "name": "autoyou:ecosystem",
+          "value": "pypi"
+        },
+        {
+          "name": "autoyou:source",
+          "value": "requirements/base.txt"
+        }
+      ],
+      "purl": "pkg:pypi/numpy@2.4.6",
+      "type": "library",
+      "version": "2.4.6"
     },
     {
       "licenses": [
@@ -3241,7 +3268,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-12-17T21:21:03+00:00",
+    "timestamp": "2026-12-17T21:37:04+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -3250,7 +3277,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:102f122a-3545-4019-a290-b169b3bb6e2f",
+  "serialNumber": "urn:uuid:a4465a35-7e5e-4cc6-9045-0d28fb70a212",
   "specVersion": "1.5",
   "version": 1
 }
