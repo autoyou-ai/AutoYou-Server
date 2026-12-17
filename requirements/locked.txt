@@ -2559,9 +2559,9 @@ onnxruntime==1.32.0 \
     #   faster-whisper
     #   silero-vad
     #   supertonic
-openai==2.43.0 \
-    --hash=sha256:65a670b54fadf2268c9e1330133373c963eb779ee969e5cbad419ec2c21dce97 \
-    --hash=sha256:e74d238200a26868977002190fb6631613480a93dfe0c9c982e77021ed60a017
+openai==3.69.0 \
+    --hash=sha256:98f919b77cb07b08ebe97b14dd15085689227c7551770eeff3193db3ebeb6101 \
+    --hash=sha256:df0a36baee20ffaa417e203c636229ff2d20680d9d2ca3d94652d028fc952589
     # via litellm
 opencv-python==4.13.0.92 \
     --hash=sha256:0bc2596e68f972ca452d80f444bc404e08807d021fbba40df26b61b18e01838a \
