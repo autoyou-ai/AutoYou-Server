@@ -42,6 +42,8 @@ VERSION_SITES = (
     ("servers/wsl/README.md", re.compile(r"`VERSION` value, currently `" + V + "`"), 1),
     ("servers/wsl/snap/README.md", re.compile(r"^`" + V + "`; it is not declared", re.M), 1),
     ("guides/MACOS_BUILD_GUIDE.md", re.compile(r"`VERSION`\s+file, currently `" + V + "`"), 1),
+    ("README.md", re.compile(r"This checkout is source version\s+\*\*" + V + r"\*\*"), 1),
+    ("docs/quickstart.mdx", re.compile(r"source version is in `VERSION`\s+\(\*\*" + V + r"\*\*\)"), 1),
 )
 
 

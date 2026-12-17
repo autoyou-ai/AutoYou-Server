@@ -251,7 +251,6 @@ COMPONENT_REQUIREMENTS = {
     "internet": "internet.txt",
     "desktop-automation": "desktop-automation.txt",
     "tuning": "tuning.txt",
-    "research": "research.txt",
 }
 
 COMPONENT_DESCRIPTIONS = {
@@ -263,7 +262,6 @@ COMPONENT_DESCRIPTIONS = {
     "internet": "Browser-backed internet agent and Playwright smoke-test support",
     "desktop-automation": "Cross-platform screenshot, mouse, keyboard, and window automation helpers",
     "tuning": "Fine-tuning and training utilities",
-    "research": "Legacy browser automation helpers and image extras",
 }
 
 

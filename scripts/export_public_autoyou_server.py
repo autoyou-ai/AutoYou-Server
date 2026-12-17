@@ -100,6 +100,7 @@ PUBLIC_CONFIG_PATHS = {"config/donations.example.json"}
 PUBLIC_SCRIPT_PATHS = {
     "scripts/__init__.py",
     "scripts/check_release_version.py",
+    "scripts/check_public_docs.py",
     "scripts/acknowledge_local_build.py",
     "scripts/audit_dependency_advisories.py",
     "scripts/bluetooth_pair_host_bridge.py",
@@ -504,9 +505,7 @@ ROOT_EXACT_PATHS = {
     "ai.txt",
     "autoyou_app.py",
     "autoyou_page_service.py",
-    "coding_guide.md",
     "conftest.py",
-    "design-qa.md",
     "docker-compose.app-builder.yml",
     "docker-compose.yml",
     "ollama_service.py",

@@ -1,88 +1,78 @@
 ---
 title: "Developer Quickstart"
-description: "Choose a host, run AutoYou Server from source, configure a model and get a first answer over Local Pair."
+description: "Run AutoYou Server from source, get a first answer on the computer, then pair a phone over Local Pair."
 ---
 
 # Developer quickstart
 
-AutoYou Server connects a model to tools, files and memory on your computer. Use your phone
-as its interface after pairing. The computer must stay awake and reachable.
+AutoYou Server connects a model to agents, files, memory and web apps on your computer. Your
+phone becomes its interface after pairing. Get one answer on the computer first: most first-run
+problems are a model that is not ready yet, and pairing cannot fix that.
 
-For a packaged host, use the full Windows or macOS app from
-[Downloads](https://www.autoyou.me/downloads/). It includes a server runtime, with models
-configured separately. AutoYou Connect reaches a running host. The full Mac app can also
-connect to another host; its separately advertised lightweight Connect app is coming soon.
-The full Mac app requires Apple silicon and macOS 14+, and its hosted installer requires sign-in.
+Not running from source? The full Windows app (Microsoft Store) and Mac app
+([Downloads](https://www.autoyou.me/downloads/), Apple silicon, macOS 14+) include the server.
+For phone-only use, open **Local** chat in the mobile app with a supported on-device model. See
+[Choose your setup](https://www.autoyou.me/start/).
 
-For phone-only use, get the mobile app and select a supported on-device model in Local chat.
-That model runs on the phone and needs no computer pairing. Device and OS support varies.
-See [Choose your setup](https://www.autoyou.me/start/).
+## Before you start
 
-## Source, Docker and Lite availability
+- Git and Python 3.11 or newer. Python 3.13 matches the shared dependency lock.
+- [Ollama](https://ollama.com/download) for local models, or a cloud provider key.
+- This checkout's source version is in `VERSION` (**81.9.0**). Building it does not publish a
+  package. Published builds are on the
+  [releases page](https://github.com/autoyou-ai/AutoYou-Server/releases/latest),
+  [Docker Hub](https://hub.docker.com/r/openstorey/autoyou/tags), and
+  [PyPI](https://pypi.org/project/autoyou-lite/) (AutoYou Lite; check its files for supported
+  platforms).
 
-This source checkout is version **81.8.0**. On December 4, 2026, the latest
-[published source release](https://github.com/autoyou-ai/AutoYou-Server/releases/latest) was
-**81.7.0**, and the [published full Docker image](https://hub.docker.com/r/openstorey/autoyou/tags)
-was **81.6.0**. Check the release assets and platform requirements before installing. Building
-this checkout uses its source version; it does not make an 81.8.0 package available.
+Read [LICENSE](../LICENSE), [SECURITY.md](../SECURITY.md), and the
+[dependency guidance](../requirements/README.md). The launcher installs packages and may
+download models and native tools, so run it where you can safely install software.
 
-[AutoYou Lite 81.7.0](https://pypi.org/project/autoyou-lite/81.7.0/#files) has one published
-wheel for CPython 3.12 on Windows x64. Use the full source or container path for platforms
-without a compatible Lite distribution. Docker build and network details are in the
-[deployment guide](guides/production-deployment.mdx).
-
-## Run the source
-
-Clone the standalone public repository. This command selects its current `main` source.
-To use a published release, obtain its archive or check out its published tag instead.
+## 1. Run the server
 
 ```bash
 git clone https://github.com/autoyou-ai/AutoYou-Server.git
 cd AutoYou-Server
+./run_autoyou.sh
 ```
 
-Read [LICENSE](../LICENSE), [SECURITY.md](../SECURITY.md), and
-[dependency guidance](../requirements/README.md). Use a dedicated environment
-and review setup scripts before allowing dependency installation.
+On Windows, run `.\run_autoyou.bat`. The launcher creates `.venv/` in the checkout and installs
+the default `recommended` profile, which includes local-model support. Use `--profile full` for
+voice and automation, or `--profile base` for a cloud provider only. The
+[README](../README.md#quick-start) lists every profile and flag.
 
-Windows:
+## 2. Get a first answer on the computer
 
-```powershell
-.\run_autoyou.bat --profile base
-```
+1. Open `http://127.0.0.1:8001/` and choose a unique server password.
+2. Open **AI & Models**, choose **Ollama + Agents**, and install and select a model that fits
+   the computer. Wait until it is ready. See [AI models](admin-ui/ai-and-speech.mdx).
+3. Open **Chat & History** and send a short message. Fix the model before pairing if no reply
+   comes back.
 
-macOS or Linux:
+## 3. Pair a phone on home Wi-Fi
 
-```bash
-./run_autoyou.sh --profile base
-```
+1. In **Overview**, turn on **Home network access** and restart AutoYou (or start with
+   `--host 0.0.0.0`). Allow the admin port through the host firewall. Guest Wi-Fi isolation
+   blocks the connection.
+2. Install the [iPhone/iPad](https://apps.apple.com/us/app/autoyou/id6760363728) or
+   [Android](https://play.google.com/store/apps/details?id=com.autoyou.app) app. Local Pair
+   needs no AutoYou account.
+3. In the console, open **Security > Automatic Configuration Setup** and show the
+   **Set up your phone** QR. Scan it from the app's **Settings** (**Automatic Configuration >
+   Scan QR** on iPhone, **Scan setup QR** on Android), confirm, and tap **Connect**.
 
-The root launchers also request the internet component. Optional profiles add
-local model, messaging, Bluetooth, voice, and automation dependencies. See the
-[README](../README.md) for composition and platform build links.
-
-## Configure a model and pair on home Wi-Fi
-
-1. Open `http://127.0.0.1:8001/` on the computer and choose a unique server password.
-2. Open **AI**, choose **Ollama + Agents**, and install and select a model that fits the
-   computer. Wait for the model to be ready. See [AI models](admin-ui/ai-and-speech.mdx).
-3. Enable home network access and restart AutoYou. Read the current address and port from
-   its **Local Pair** panel. Local Pair needs a LAN bind, a reachable address and a host
-   firewall rule allowing that port. Guest Wi-Fi isolation can block the connection.
-4. Install the [iPhone/iPad](https://apps.apple.com/us/app/autoyou/id6760363728) or
-   [Android](https://play.google.com/store/apps/details?id=com.autoyou.app) app. Continue
-   without an account for Local Pair. In **Connect/Connection**, choose **Local Pair**,
-   enter the computer address, port and password, and match the computer's security mode
-   and pairing tier. Secure Professional also requires the current authenticator code.
-5. Connect and open **Chat**. Send the task below, then ask the follow-up.
+   To pair by hand, tap **Local Pair - same Wi-Fi / network** on the app's **Connection** tab,
+   enter the computer's LAN address and admin port, and under **More configuration** enter the
+   server password and match the security mode and pairing tier. Secure Professional also needs
+   the current authenticator code.
+4. Open **Chat** and send:
 
 > Format this list with one item per line, each starting with a dash and a space. Output only the list: Buy apples, Return library books, Water plants.
 
-Follow up with: **Which of those items should be returned to the library?** Check that the
-answer refers to the library books. The [mobile walkthrough](https://www.autoyou.me/guides/mobile-pairing/)
-records a successful answer and follow-up using Android 80.7.0 in an emulator, a local test
-server and `ministral-3:3b`. That evidence covers this setup; model output and other builds
-can differ. The walkthrough includes version-specific phone controls and iOS preparation.
+Then ask **Which of those should go back to the library?** An answer about the library books
+confirms that chat and its follow-up reached your model. Wording varies by model. The
+[mobile walkthrough](https://www.autoyou.me/guides/mobile-pairing/) shows each phone screen.
 
 ## Accounts, connections and model charges
 
@@ -92,12 +82,12 @@ the requests sent to them under their own terms and can charge for model use.
 
 Optional paid Cloud Pair uses the same AutoYou account on both devices to help the phone find
 the computer across networks. It does not provide a hosted model or keep a sleeping computer
-running. Its connection-service charge is separate from model-provider charges. You can also
-use Local Pair over a private network you manage. See [remote access](architecture/cloud-and-remote.mdx).
+running. Its charge is separate from model-provider charges. You can also use Local Pair over a
+private network you manage. See [remote access](architecture/cloud-and-remote.mdx).
 
-Installation and model downloads need network access. Enabled external tools or providers can
-continue using the internet after Local Pair succeeds. Review settings before remote access
-and keep real credentials out of shared commands, issues and screenshots.
+Enabled external tools or providers can continue using the internet after Local Pair succeeds.
+Review settings before remote access and keep real credentials out of shared commands, issues
+and screenshots.
 
 To propose changes, follow [CONTRIBUTING.md](../CONTRIBUTING.md) and the
 [isolated testing guide](contributors/TESTING.md).

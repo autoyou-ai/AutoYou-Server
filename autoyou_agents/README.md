@@ -4,7 +4,7 @@
 
 # AutoYou Agents
 
-### 45 built-in specialists that run on your own computer.
+### 48 built-in specialists that run on your own computer.
 
 **Ask in plain words. The main agent picks the specialist, and the specialist does the work.**
 
@@ -44,6 +44,8 @@ can change agents according to the options a user selects.
 | Notify | `reminders_agent` | on | ✓ | Timed notifications and reminders delivered straight to your devices |
 | Memory | `memory_agent` | on | | Stores and recalls long-term memory from the local memory backend |
 | Persona | `profile_agent` | on | ✓ | Your private persona journal: preferences, background, and facts you choose to save |
+| Diary | `diary_agent` | on | ✓ | A private, date-indexed journal: browse, read, and write entries, with separately protected media |
+| Organizer | `organizer_agent` | opt-in | ✓ | One private catalog of your pages, notes, audio, video, locations, and agent outputs, shared with Admin > My Content |
 | Page | `page_agent` | on | ✓ | Turns links into media cards and manages your personal page feed |
 | Prompts | `prompts_agent` | on | ✓ | Harvests prompts across Codex, Claude, Cursor, Antigravity, and VS Code into a mind map |
 | Location | `location_agent` | opt-in | ✓ | A private timeline of consented locations from your connected devices |
@@ -75,6 +77,7 @@ can change agents according to the options a user selects.
 | Pi | `pi_agent` | opt-in | | Implements and investigates source changes with Pi, sharing the Coding agent's backend |
 | Agent Builder | `agent_builder_agent` | opt-in | ✓ | Creates new agent drafts from templates and hands them to the coding and website workflow |
 | Website | `website_agent` | opt-in | ✓ | Builds a browser frontend for an agent: starter, React, or Angular, with a FastAPI, Node/TypeScript, Go, or Rust backend |
+| App Builder | `app_builder_agent` | follows Website | ✓ | Imports a GitHub or GitLab repository, archive, or folder, builds it, and publishes it as a private Website App. See its [README](app_builder_agent/README.md) |
 | Skills | `skills_agent` | opt-in | ✓ | Creates, edits, and runs reusable skills from instructions and scripts |
 | Files | `files_agent` | opt-in | ✓ | Authenticated inspection and operations on your local filesystem |
 | CLI | `cli_agent` | opt-in | | A persistent terminal whose screen streams back to your chat |

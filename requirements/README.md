@@ -4,28 +4,64 @@ The `.txt` files select dependencies. They do not certify security or determine
 the license of third-party packages. Installation executes code from selected
 package sources with the installer's permissions.
 
-## What the files establish
+## Launcher profiles
 
-- `base.txt` supplies core runtime requirements.
-- `full.txt` composes runtime profiles; `training-full.txt` adds optional tuning.
-- `binary-default.txt` selects the normal native package profile.
-- `speech-transcription.txt` supplies Faster Whisper and its native runtime
-  without installing the full voice and speech-provider stack.
+`run_autoyou.sh` and `run_autoyou.bat` call `scripts/bootstrap_autoyou.py`, which installs the
+components of the selected `--profile` (default `recommended`). Profiles are cumulative. The
+launchers always add `internet`, and add `voice` when it installs (setup continues without it).
+`--with <component>` adds a component, `--without <component>` removes one.
+
+| Profile       | Components                                                                  |
+| ------------- | --------------------------------------------------------------------------- |
+| `base`        | `base`                                                                      |
+| `local`       | `base`, `local-llm`                                                         |
+| `recommended` | `base`, `local-llm`, `messaging`, `bluetooth`                               |
+| `full`        | `recommended` plus `voice`, `internet`, `desktop-automation`                |
+| `training-full` | `full` plus `tuning`                                                      |
+
+Packaging scripts use additional internal profile names (`binary-default`, `source-full`,
+`connector-full`, `cloud`); prefer the profiles above for source installs.
+
+## Components and files
+
+| Component            | File                       | Provides                                                             |
+| -------------------- | -------------------------- | -------------------------------------------------------------------- |
+| `base`               | `base.txt`                 | Admin console, encrypted config, WebRTC, cloud AI path, page service |
+| `local-llm`          | `local-llm.txt`            | Ollama client, offline intent routing, Hugging Face model library    |
+| `messaging`          | `messaging.txt`            | Telegram, Signal, and WhatsApp transports                            |
+| `bluetooth`          | `bluetooth.txt`            | Bluetooth Pair transport                                             |
+| `voice`              | `voice.txt`                | Realtime speech-to-text, text-to-speech, and call media              |
+| `internet`           | `internet.txt`             | Browser-backed Internet agent (Playwright)                           |
+| `desktop-automation` | `desktop-automation.txt`   | Screenshots, mouse, keyboard, and window automation                  |
+| `tuning`             | `tuning.txt`               | Local fine-tuning and experimentation stack                          |
+
+Without `local-llm`, the bootstrap warns that local model support is missing; configure a cloud
+provider before expecting replies.
+
+Other files:
+
+- `full.txt` composes every runtime component; `training-full.txt` adds `tuning.txt`.
+- `binary-default.txt` selects the native package profile. It uses
+  `speech-transcription.txt` (Faster Whisper only) instead of the full voice stack.
+- `server-macos.txt` is the macOS native package's Nuitka-compatible runtime set.
+- `voice-clone.txt` is installed by `scripts/install_voice_clone_runtime.py` into a separate
+  environment for the custom-voice TTS provider, never into the server environment.
+- `realtimestt-runtime.txt` pins the separately installed RealtimeSTT package. Its installer uses
+  `--no-deps` and adjusts installed dependency metadata.
+- `cognee.txt` adds the optional graph/vector memory backend from upstream Git sources pinned to
+  full commit IDs.
 - `test.txt` and `e2e.txt` are development dependencies.
-- `cognee.txt` includes optional upstream Git sources pinned to full commit IDs.
-- `realtimestt-runtime.txt` describes the separately installed RealtimeSTT
-  package. Its installer uses `--no-deps` and adjusts installed dependency metadata.
-- `locked.txt` contains exact releases and hashes from a Python 3.13 resolution.
-  It is not a complete lock for every operating system and optional profile.
+- `locked.txt` contains exact releases and hashes from a Python 3.13 resolution. It is not a
+  complete lock for every operating system and optional profile.
+- `advisory-decisions.json` records reviewed advisory decisions used by the advisory check below.
 
 Normal bootstrap/build paths derive version constraints from the lock. They
 discard its hashes, extras, and markers, so those installs do not enforce
 `--require-hashes`. Build tools, some optional packages, and separate installers
 have additional dependency paths. An operator can also override lock usage.
 
-The root launchers request the internet component in addition to the selected
-bootstrap profile. Profile names alone should not be used as an inventory of
-what was installed.
+Because the launchers add components and `--with`/`--without` change them, a profile name alone
+is not an inventory of what was installed.
 
 ## Reproduce the manifest advisory check
 

@@ -6,7 +6,7 @@
 """Warm the AI worker and the model as soon as the worker is up.
 
 The first message after a start took 53.8 s (owner report 2026-11-03): ADK
-builds the agent tree (the root and 45 specialists) on first use, and Ollama
+builds the agent tree (the root and its specialists) on first use, and Ollama
 loads the model. Both happen here in the background once the worker answers
 its health check, so the first message does not pay for them.
 

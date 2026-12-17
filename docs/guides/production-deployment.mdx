@@ -27,12 +27,11 @@ AutoYou Server is built to run on a computer you control. When you run it on a d
 
 ## 2. Docker Compose
 
-The [published full image](https://hub.docker.com/r/openstorey/autoyou/tags) was **81.6.0**
-when checked on December 4, 2026. This source checkout is **81.8.0**. The command below builds
-the checked-out source and uses its Compose configuration. Check the image tag and platform
-before using a registry image. AutoYou Lite is a separate distribution; its published
-81.7.0 wheel targets CPython 3.12 on Windows x64 and cannot be assumed to install in a Linux
-container.
+The command below builds the checked-out source (its version is in `VERSION`) and uses its
+Compose configuration. To run a published image instead, pick a tag from
+[Docker Hub](https://hub.docker.com/r/openstorey/autoyou/tags) and check its platform first.
+AutoYou Lite is a separate distribution; check its [PyPI files](https://pypi.org/project/autoyou-lite/#files)
+for supported Python versions and platforms before using it in a container.
 
 The repository ships a `docker-compose.yml` that you can run with:
 

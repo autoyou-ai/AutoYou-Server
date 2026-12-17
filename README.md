@@ -15,7 +15,9 @@
 [![Latest release](https://img.shields.io/github/v/release/autoyou-ai/AutoYou-Server?style=flat-square&color=22c55e)](https://github.com/autoyou-ai/AutoYou-Server/releases)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](requirements/README.md)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-536DFE?style=flat-square)](servers/README.md)
-[![Built-in agents](https://img.shields.io/badge/built--in_agents-45-f97316?style=flat-square)](autoyou_agents/README.md)
+[![Docker image](https://img.shields.io/docker/v/openstorey/autoyou?sort=semver&label=docker&style=flat-square&color=2496ed)](https://hub.docker.com/r/openstorey/autoyou/tags)
+[![AutoYou Lite on PyPI](https://img.shields.io/pypi/v/autoyou-lite?label=lite&style=flat-square&color=3775a9)](https://pypi.org/project/autoyou-lite/)
+[![Built-in agents](https://img.shields.io/badge/built--in_agents-48-f97316?style=flat-square)](autoyou_agents/README.md)
 [![Source-available license](https://img.shields.io/badge/license-source--available-8B5CF6?style=flat-square)](LICENSE)
 
 **[Website](https://www.autoyou.me/) · [Apps](https://www.autoyou.me/downloads/) · [Ecosystem](https://www.autoyou.me/ecosystem/) · [Community](https://www.autoyou.me/community/)**
@@ -56,11 +58,12 @@ pairing subscription. Optional paid Cloud Pair helps devices find each other acr
 and requires an AutoYou account. Enabled models, tools and integrations determine what data
 leaves your devices.
 
-| Your first setup | What to install first | First useful action |
+| I want to... | Install first | First useful action |
 | --- | --- | --- |
-| Phone only | The [iPhone/iPad](https://apps.apple.com/us/app/autoyou/id6760363728) or [Android](https://play.google.com/store/apps/details?id=com.autoyou.app) app and a supported on-device model | Open Local chat and ask for a short note idea. Model availability depends on the app, device and OS. |
-| A Windows PC or Mac | The full desktop app from [Downloads](https://www.autoyou.me/downloads/), which includes its server runtime; configure a model after installation | Get one answer on the computer, then pair the phone over home Wi-Fi. AutoYou Connect reaches an existing host. |
-| Source or Docker | This source repository or the [published full Docker image](https://hub.docker.com/r/openstorey/autoyou/tags) | Follow the quick start below, configure a model, then test one chat. |
+| Chat privately on my phone, no computer | The [iPhone/iPad](https://apps.apple.com/us/app/autoyou/id6760363728) or [Android](https://play.google.com/store/apps/details?id=com.autoyou.app) app | Open **Local** chat with a supported on-device model. Availability depends on the device and OS. |
+| Run AutoYou on my Windows PC or Mac | AutoYou Full from the [Microsoft Store](https://apps.microsoft.com/detail/9mw8l2wfw7wv?hl=en-US&gl=US) or [Downloads](https://www.autoyou.me/downloads/) (Mac); it includes the server | Select a model, get one answer on the computer, then pair the phone over home Wi-Fi. |
+| Self-host from source, on Linux, or in Docker | This repository, or the [Docker image](https://hub.docker.com/r/openstorey/autoyou/tags) | Follow the [quick start](#quick-start) below. |
+| Use AutoYou tools from my coding agent | A running server, then the MCP adapter | Follow [Use AutoYou from your coding agent](#use-autoyou-from-your-coding-agent). |
 
 > **Start here:** [Choose your setup](https://www.autoyou.me/start/), or follow the source
 > quick start below. A standalone phone's Local chat runs on that phone. Pairing lets it use
@@ -70,98 +73,127 @@ leaves your devices.
 
 ## Quick start
 
-You need Git and Python 3.11 or newer. Some optional features need a newer Python or a
-particular platform; see the [dependency profiles](requirements/README.md).
+The goal is one AI answer on your computer, then the same answer on your phone. Pair only after
+the computer answers: most first-run problems are a model that is not ready yet, and pairing
+cannot fix that.
 
-This checkout's source version is **81.8.0**. As checked on December 4, 2026, the latest
-[published source release](https://github.com/autoyou-ai/AutoYou-Server/releases/latest)
-is **81.7.0**, and the published full Docker image is **81.6.0**. Store versions follow their
-own release schedules. The source checkout's version does not establish package availability.
-[AutoYou Lite 81.7.0](https://pypi.org/project/autoyou-lite/81.7.0/#files) currently supplies
-a CPython 3.12 Windows x64 wheel. Check its files before choosing Lite for another platform.
+You need Git and Python 3.11 or newer. Python 3.13 matches the shared dependency lock and is
+recommended for the `full` profile. This checkout is source version **81.9.0** (see `VERSION`).
+Building it does not publish a package; the badges above link to the latest published source
+release, Docker image, and Lite package.
 
-### 1. Get the server
+### 1. Install a local model runtime
+
+Install [Ollama](https://ollama.com/download) and leave it running. AutoYou starts it when it
+can, and can also download the default model, `qwen3.5:4b` (several GB), when you pass
+`--pull-default-model` in step 3. To use only a cloud provider instead, skip this step and
+pick the provider in step 4.
+
+### 2. Get the server
 
 ```bash
 git clone https://github.com/autoyou-ai/AutoYou-Server.git
 cd AutoYou-Server
 ```
 
-### 2. Run the launcher
-
-Windows:
-
-```powershell
-.\run_autoyou.bat --profile base
-# Or select the Full profile with LAN access:
-.\run_autoyou.bat --profile full --host 0.0.0.0
-```
+### 3. Run the launcher
 
 macOS or Linux:
 
 ```bash
-./run_autoyou.sh --profile base
-# Or select the Full profile with LAN access:
-./run_autoyou.sh --profile full --host 0.0.0.0
+./run_autoyou.sh
 ```
 
-The launcher creates and reuses `.venv/` inside the server checkout; no manual activation is
-needed. Python 3.13 is recommended for the full profile to match the shared dependency lock.
-It installs dependencies from package indexes and may
-download models and native tools. Read the scripts first and run them in an environment you
-can safely modify.
+Windows:
 
-### 3. Open the console and pair a device
+```powershell
+.\run_autoyou.bat
+```
 
-Go to **http://127.0.0.1:8001/**, choose a unique server password, and follow the setup. It
-asks what you want to use AutoYou for (chat, a hands-free assistant, calls, games, coding,
-and more), installs the matching agents, and shows a pairing QR code for your phone.
-
-For a first local answer, open **AI**, select **Ollama + Agents**, and install and select a
-model that fits the computer. Wait until the model is ready. A running server alone cannot
-produce an AI reply. See [AI models](docs/admin-ui/ai-and-speech.mdx).
-
-For Local Pair, enable home network access on the computer and restart AutoYou. Read its
-current address and port in the **Local Pair** panel. On the phone's **Connect/Connection**
-tab, choose **Local Pair**, enter the address, port and server password, and match the
-computer's security mode and pairing tier. Secure Professional also needs the current
-authenticator code. Keep both devices on the same trusted network and allow the configured
-port through the host firewall. See the [mobile walkthrough](https://www.autoyou.me/guides/mobile-pairing/)
-for the version-specific controls.
-
-Send this in the paired app's **Chat** tab:
-
-> Format this list with one item per line, each starting with a dash and a space. Output only the list: Buy apples, Return library books, Water plants.
-
-Then ask which item should be returned to the library. A reply referring to **library books**
-confirms that chat and the follow-up reached the selected model. Model formatting can vary.
-The linked walkthrough records this action on Android 80.7.0 with a local test server and
-`ministral-3:3b` in an emulator. It does not verify every phone, store build or remote network.
-
-For unattended first setup, provide `AUTOYOU_SERVER_PASSWORD` through your environment or a
-secret manager. Keep real passwords out of shared commands, issues, and screenshots.
+The launcher creates `.venv/` inside the checkout, installs the default `recommended` profile,
+and starts the server. No manual activation is needed. It downloads packages and may download
+models and native tools, so read the scripts first and run them where you can safely install
+software.
 
 <details>
 <summary><strong>Choose a profile</strong></summary>
 
-Profiles select which dependency sets are installed. They are cumulative, and the launcher
-uses `recommended` when `--profile` is omitted.
+Profiles are cumulative. The launchers also add the browser-backed `internet` component, and
+try to add `voice` (setup continues without it if it fails). Use `--without internet` or
+`--without voice` to leave them out.
 
-| Profile       | Adds                                                                                   |
-| ------------- | -------------------------------------------------------------------------------------- |
-| `base`        | Core server, local administration, device connections, and cloud-provider integrations |
-| `local`       | Local-model helpers and on-device intent routing                                       |
-| `recommended` | Messaging and Bluetooth integration dependencies                                       |
-| `full`        | Speech, browser, and desktop-automation dependencies                                   |
+| Profile       | Adds                                                                                  | Use it when                              |
+| ------------- | ------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `base`        | Admin console, cloud AI path, device connections, and the page service                | You will use a cloud provider only       |
+| `local`       | Ollama helpers, offline intent routing, and the model library                         | You want local models with fewer extras  |
+| `recommended` | Telegram, Signal, WhatsApp, and Bluetooth Pair (the default)                          | Most first installs                      |
+| `full`        | Speech, browser automation, and desktop automation                                    | You want voice calls and every tool      |
 
-The root launchers also request the internet (browser) component, including for `base`.
-Profiles choose dependencies only; integrations still need configuration, and optional
-features may download models or native tools and require provider accounts. See
-[requirements/README.md](requirements/README.md) for platform limits and the current
-dependency review.
+With `base`, the launcher warns that local model support is missing; configure a cloud provider
+before expecting replies. See [requirements/README.md](requirements/README.md) for the files
+behind each profile and the dependency review.
 
-`--skip-nuitka` and `--skip-backend-compile` keep the launcher's embedded libraries, so
-dependency security updates for packaged apps need a full launcher rebuild.
+Useful flags: `--host 0.0.0.0` listens on your network from the start, `--admin-port` changes
+the console port (default `8001`), `--install-only` prepares the environment without starting,
+and `--version` prints the build version.
+
+</details>
+
+### 4. Get a first answer on the computer
+
+1. Open **http://127.0.0.1:8001/** and choose a unique server password. Guided setup asks what
+   you want to use AutoYou for and proposes agents; nothing changes until you save the plan.
+2. Open **AI & Models**, select **Ollama + Agents**, and install and select a model that fits the
+   computer. Wait until it shows as ready. Or select a cloud provider and enter its key. See
+   [AI models](docs/admin-ui/ai-and-speech.mdx).
+3. Open **Chat & History** and send a short message. A reply confirms the model works. If nothing
+   comes back, fix the model before pairing.
+
+For unattended first setup, supply `AUTOYOU_SERVER_PASSWORD` through your environment or a
+secret manager. Keep real passwords out of shared commands, issues, and screenshots.
+
+### 5. Pair your phone on home Wi-Fi
+
+1. In the console's **Overview**, turn on **Home network access** and restart AutoYou (or start
+   with `--host 0.0.0.0`). HTTPS is on by default with network access.
+2. Allow the admin port (`8001` unless you changed it) through the computer's firewall. Guest
+   Wi-Fi and client isolation block local connections.
+3. Install the [iPhone/iPad](https://apps.apple.com/us/app/autoyou/id6760363728) or
+   [Android](https://play.google.com/store/apps/details?id=com.autoyou.app) app. No AutoYou
+   account is needed for Local Pair.
+4. Pair with one scan: in the console, open **Security > Automatic Configuration Setup** and
+   show the **Set up your phone** QR. In the app's **Settings**, scan it (**Automatic
+   Configuration > Scan QR** on iPhone, **Scan setup QR** on Android), confirm, and tap **Connect**.
+
+   Or pair by hand: on the app's **Connection** tab, tap **Local Pair - same Wi-Fi / network**
+   and enter the computer's LAN address and the admin port. Under **More configuration**, enter
+   the server password and match the **Security Mode** and **Pairing Security Tier** set in
+   **Security**. Secure Professional also asks for the current authenticator code.
+5. Open **Chat** and send:
+
+   > Format this list with one item per line, each starting with a dash and a space. Output only the list: Buy apples, Return library books, Water plants.
+
+   Then ask: **Which of those should go back to the library?** An answer about the library books
+   shows that chat and its follow-up reached your model. Wording varies by model.
+
+The [mobile walkthrough](https://www.autoyou.me/guides/mobile-pairing/) shows each screen. For
+other pairing methods, see [Pairing modes](#pairing-modes). Keep the computer awake and
+reachable while a phone uses it.
+
+<details>
+<summary><strong>If something goes wrong</strong></summary>
+
+| Symptom                                   | Check                                                                                                         |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `Python 3.11+ is required`                | Install Python 3.11 or newer (`brew install python@3.13` on macOS), then rerun the launcher.                   |
+| Chat sends but no reply comes back        | The model is not ready. Open **AI & Models**, confirm the selected model is installed and ready, and that Ollama runs. |
+| `Local LLM support was not installed`     | You used `--profile base`. Rerun without it, or configure a cloud provider.                                   |
+| Port `8001` is already in use             | Stop the other process or pass `--admin-port <port>`.                                                         |
+| The phone cannot find the computer        | Turn on **Home network access**, restart, open the firewall port, and use the same non-guest Wi-Fi.           |
+| Pairing is refused                        | Re-enter the server password and match the security mode; add the authenticator code if it asks.             |
+
+When you report a bug, [open an issue](https://github.com/autoyou-ai/AutoYou-Server/issues) and
+include `VERSION`, your OS, the profile, the steps, and the error output.
 
 </details>
 
@@ -177,7 +209,7 @@ git pull
 Use `.\run_autoyou.bat` on Windows. Release notes are in [docs/releases/](docs/releases/) and on
 the [releases page](https://github.com/autoyou-ai/AutoYou-Server/releases). Once your server is
 linked to an AutoYou account, the console also checks for updates; turn that off with
-`software_update.enabled` or `AUTOYOU_SOFTWARE_UPDATES_ENABLED=0`.
+`software_update.enabled`, `AUTOYOU_SOFTWARE_UPDATES_ENABLED=0`, or `--no-software-updates`.
 
 <a id="how-autoyou-works"></a>
 
@@ -231,7 +263,7 @@ Dashed boxes are optional add-ons or bridged projects.
 | [Game mode and Game Studio](#game-mode-and-game-studio) | Stream games from your computer to your phone, or build offline games that run on the phone       | [Game Studio agent](docs/agents/utility.mdx)                                                   |
 | [Web app factory](#web-app-factory)               | Ask an agent to build a web app, then open it on every paired device                                    | [Agent web frontends](docs/agent-framework/agent-web-frontends.mdx)                            |
 | [Host any local port](#host-any-local-port)       | Share any web service on your computer, such as `localhost:3000`, with your paired devices              | [Website gateway](docs/api-reference/website-gateway.mdx)                                      |
-| [Agents](#agents)                                 | 45 built-in agents for notes, files, coding, media, browsing, training, and more                        | [Agent catalog](autoyou_agents/README.md)                                                      |
+| [Agents](#agents)                                 | 48 built-in agents for notes, files, coding, media, browsing, training, and more                        | [Agent catalog](autoyou_agents/README.md)                                                      |
 | [MCP](#use-autoyou-from-your-coding-agent)        | Use AutoYou tools from ChatGPT, Codex, Claude, Antigravity, Cursor, and VS Code                          | [MCP integration](docs/guides/mcp-integration.mdx)                                             |
 | Messaging                                         | Reach your server through Telegram, Signal, and WhatsApp connectors that you control                    | [Messaging bridges](docs/admin-ui/messaging-bridges.mdx)                                       |
 | Memory                                            | SQLite-backed memory and a private persona journal, with Cognee as an optional add-on                  | [Memory system](docs/technical/memory-system.md)                                               |
@@ -379,16 +411,16 @@ router. Requests from other devices need a device pass, and paired browsers get 
 
 ## Agents
 
-AutoYou ships with 45 built-in agents. The main agent routes each request to the specialist that
+AutoYou ships with 48 built-in agents. The main agent routes each request to the specialist that
 fits, and many specialists come with their own web page on your paired devices. Agents marked
 opt-in stay uninstalled until you install them in **Agents** on the console.
 
 | Area                 | Agents                                                                                                                                                      |
 | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Everyday             | Notes, Tasks, Notify, Memory, Persona, Page feed, Prompts, Location (opt-in)                                                                                |
+| Everyday             | Notes, Tasks, Notify, Memory, Persona, Diary, Page feed, Prompts, Organizer (opt-in), Location (opt-in)                                                     |
 | Web and automation   | Internet, Assistant, Browser (opt-in), Client Browser Control, Proxy (opt-in)                                                                               |
 | Media and creative   | Audio, TV, Media Generation (opt-in), Game Studio                                                                                                           |
-| Coding and building  | Coding, Pi, Agent Builder, Website, Skills, Files, CLI, Claude CLI, Claude Desktop, Codex Desktop, Antigravity, Prompt Builder (all opt-in)                |
+| Coding and building  | Coding, Pi, Agent Builder, Website, App Builder, Skills, Files, CLI, Claude CLI, Claude Desktop, Codex Desktop, Antigravity, Prompt Builder (all opt-in)   |
 | Intelligence         | Model Picker (opt-in), OpenClaw (opt-in), Hermes Agent (opt-in)                                                                                             |
 | Training             | Data Collector, Fine-Tuning, Voice Training (all opt-in)                                                                                                    |
 | System and computer  | Admin, Remote Desktop, Backup, Hosting (opt-in), Windows Security (opt-in), macOS Security (opt-in), Education (opt-in)                                     |
@@ -526,15 +558,18 @@ The full Windows and macOS desktop apps include a server runtime and can also co
 another host. Models still need configuration. The separately distributed app sources are
 outside this repository. Mobile Local chat can also run a supported model on the phone.
 
-| Platform        | Get it                                                                                             |
-| --------------- | -------------------------------------------------------------------------------------------------- |
-| iPhone and iPad | [App Store](https://apps.apple.com/us/app/autoyou/id6760363728)                                    |
-| Android         | [Google Play](https://play.google.com/store/apps/details?id=com.autoyou.app)                       |
-| Windows         | [AutoYou Full on Microsoft Store](https://apps.microsoft.com/detail/9mw8l2wfw7wv?hl=en-US&gl=US); choose Connect separately when reaching an existing host |
-| macOS           | [Downloads](https://www.autoyou.me/downloads/): full app, Apple silicon and macOS 14+; hosted installer requires AutoYou sign-in |
-| Linux           | [Server source](#quick-start) or Docker for the host; use a supported browser client to reach another computer |
-| Browser         | Chrome extension and web client, listed on the [ecosystem page](https://www.autoyou.me/ecosystem/) |
-| Raspberry Pi    | The Assistant mode reference describes a Python client, but this repository supplies no verified Pi installer. Check availability before choosing it as a first setup. |
+| Platform        | Host (runs the server)                                                    | Client (reaches a host)                                                     |
+| --------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| iPhone and iPad | No                                                                        | [App Store](https://apps.apple.com/us/app/autoyou/id6760363728)             |
+| Android         | No                                                                        | [Google Play](https://play.google.com/store/apps/details?id=com.autoyou.app) |
+| Windows         | [AutoYou Full on Microsoft Store](https://apps.microsoft.com/detail/9mw8l2wfw7wv?hl=en-US&gl=US), or [source](#quick-start) | AutoYou Full, or AutoYou Connect (x64) from [Downloads](https://www.autoyou.me/downloads/) |
+| macOS           | AutoYou Full (Apple silicon, macOS 14+) from [Downloads](https://www.autoyou.me/downloads/), or [source](#quick-start) | AutoYou Full, or AutoYou Connect (Apple silicon) from [Downloads](https://www.autoyou.me/downloads/) |
+| Linux           | [Source](#quick-start), [Docker](https://hub.docker.com/r/openstorey/autoyou/tags), or the Ubuntu/WSL x86_64 build from [Downloads](https://www.autoyou.me/downloads/) | AutoYou Connect (Ubuntu x86_64 `.deb`) from [Downloads](https://www.autoyou.me/downloads/) |
+| Browser         | No                                                                        | Chrome extension and web client, listed on the [ecosystem page](https://www.autoyou.me/ecosystem/) |
+
+Website downloads require an AutoYou sign-in. AutoYou Connect is a lightweight tray app: it
+joins an AutoYou Server with a one-time pairing code and links directly to other Connect apps for
+chat, calls, shared web apps, and files. It does not include the server's models or agents.
 
 | Pairing modes | Chat with your own AI | Nearby Lobbies | Local AI on the phone |
 | --- | --- | --- | --- |
@@ -561,17 +596,17 @@ adapter's supported tools, not arbitrary access to your files or every AutoYou f
 1. Start AutoYou Server and open **http://127.0.0.1:8001/**.
 2. In **Admin UI > Messaging > AutoYou MCP**, enable MCP, generate the private adapter token,
    and download `autoyou-mcp.env`. Keep this file private.
-3. Install the separately maintained adapter in a dedicated Python environment:
+3. Install the adapter into a dedicated Python environment. It is maintained separately and is
+   not yet published in a public repository or on PyPI; ask for access through
+   [SUPPORT.md](SUPPORT.md). With its `autoyou-mcp` source folder:
 
-   ```powershell
-   git clone https://github.com/autoyou-ai/AutoYou.git
-   cd AutoYou
-   py -3 -m venv .venv-mcp
-   .\.venv-mcp\Scripts\python.exe -m pip install -e .\plugins\autoyou-mcp
+   ```bash
+   python3 -m venv .venv-mcp
+   .venv-mcp/bin/python -m pip install -e ./autoyou-mcp
    ```
 
-   On macOS or Linux, use `python3 -m venv .venv-mcp` and
-   `.venv-mcp/bin/python -m pip install -e ./plugins/autoyou-mcp`.
+   On Windows, use `py -3 -m venv .venv-mcp` and
+   `.\.venv-mcp\Scripts\python.exe -m pip install -e .\autoyou-mcp`.
 
 For clients that launch a local MCP process, use this command shape with absolute paths:
 
@@ -589,7 +624,7 @@ paths, escaping Windows backslashes if you use them in JSON:
 {
   "mcpServers": {
     "autoyou": {
-      "command": "C:/path/to/AutoYou/.venv-mcp/Scripts/python.exe",
+      "command": "C:/path/to/.venv-mcp/Scripts/python.exe",
       "args": [
         "-m", "autoyou_mcp",
         "--env-file", "C:/path/to/autoyou-mcp.env",
@@ -603,14 +638,13 @@ paths, escaping Windows backslashes if you use them in JSON:
 **ChatGPT web** uses a remote MCP connection, not a local `stdio` process. Start the adapter with
 `--transport streamable-http`, then connect its local `http://127.0.0.1:8071/mcp` endpoint through
 OpenAI Secure MCP Tunnel. ChatGPT requires Developer Mode and the relevant workspace/admin access,
-and OpenAI limits full MCP actions by plan. Follow the
-[AutoYou MCP ChatGPT setup](https://github.com/autoyou-ai/AutoYou/blob/main/plugins/autoyou-mcp/README.md#connect-chatgpt-web)
-and the [OpenAI MCP app guide](https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt).
+and OpenAI limits full MCP actions by plan. See the adapter's own README and the
+[OpenAI MCP app guide](https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt).
 
 **Codex CLI, desktop app, and IDE extension** share the Codex host's MCP configuration:
 
 ```powershell
-codex mcp add autoyou -- "C:/path/to/AutoYou/.venv-mcp/Scripts/python.exe" -m autoyou_mcp --env-file "C:/path/to/autoyou-mcp.env" --transport stdio
+codex mcp add autoyou -- "C:/path/to/.venv-mcp/Scripts/python.exe" -m autoyou_mcp --env-file "C:/path/to/autoyou-mcp.env" --transport stdio
 codex mcp list
 ```
 
@@ -620,7 +654,7 @@ Or add the equivalent `[mcp_servers.autoyou]` `command` and `args` to `~/.codex/
 **Claude Code:**
 
 ```powershell
-claude mcp add --transport stdio autoyou -- "C:/path/to/AutoYou/.venv-mcp/Scripts/python.exe" -m autoyou_mcp --env-file "C:/path/to/autoyou-mcp.env" --transport stdio
+claude mcp add --transport stdio autoyou -- "C:/path/to/.venv-mcp/Scripts/python.exe" -m autoyou_mcp --env-file "C:/path/to/autoyou-mcp.env" --transport stdio
 claude mcp list
 ```
 
