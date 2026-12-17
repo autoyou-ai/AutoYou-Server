@@ -1417,6 +1417,8 @@ function Assert-PackagedBackendServerImports {
         "--verify-runtime-import", "shared.remote_desktop_input",
         "--verify-runtime-import", "shared.remote_desktop_settings",
         "--verify-runtime-import", "shared.native_tts",
+        # zstandard is a base runtime dependency as well as a Nuitka helper.
+        "--verify-runtime-import", "zstandard",
         "--verify-runtime-import", "supertonic",
         "--verify-runtime-import", "onnxruntime",
         "--verify-runtime-import", "lingua",
@@ -2110,9 +2112,7 @@ Remove-PatternsIfPresent -Root $runtimeSitePackagesRoot -Patterns @(
     "nuitka",
     "Nuitka-*.dist-info",
     "ordered_set",
-    "ordered_set-*.dist-info",
-    "zstandard",
-    "zstandard-*.dist-info"
+    "ordered_set-*.dist-info"
 )
 Remove-DirectoryNameRecursively -Root $runtimeSitePackagesRoot -DirectoryName "__pycache__"
 Remove-DirectoryPatternsRecursively -Root $runtimeSitePackagesRoot -Patterns @("~*")
