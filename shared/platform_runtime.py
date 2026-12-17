@@ -231,6 +231,32 @@ def get_user_data_dir(app_name: str = "AutoYou") -> Path:
     return data_dir
 
 
+def get_model_data_dir(app_name: str = "AutoYou") -> Path:
+    """Return a local-storage location for large downloaded model files.
+
+    Model caches are separate from settings and user state so Windows installs
+    keep multi-gigabyte weights out of the roaming profile. AUTOYOU_TEST_ROOT
+    always wins, which keeps tests away from the operator's real model cache.
+    """
+    test_root = get_runtime_data_override(app_name)
+    if test_root is not None:
+        root = test_root / "models"
+    else:
+        configured = str(os.getenv("AUTOYOU_MODEL_DATA_DIR", "")).strip()
+        if configured:
+            candidate = Path(configured).expanduser()
+            if not candidate.is_absolute():
+                raise ValueError("AUTOYOU_MODEL_DATA_DIR must be an absolute path")
+            root = candidate
+        elif get_platform() == "windows":
+            local_appdata = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            root = Path(local_appdata) / app_name / "models"
+        else:
+            root = get_user_data_dir(app_name) / "models"
+    root.mkdir(parents=True, exist_ok=True)
+    return root.resolve()
+
+
 def get_logs_dir(app_name: str = "AutoYou", anchor: Optional[str | Path] = None) -> Path:
     """Return the writable log directory for the current runtime."""
     logs_dir = get_mutable_data_dir(app_name, anchor=anchor) / "logs"
@@ -256,7 +282,13 @@ def get_service_data_dir(
 
 def get_whisper_cache_dir(app_name: str = "AutoYou") -> Path:
     """Return the writable Hugging Face / Whisper cache directory."""
-    cache_dir = get_user_data_dir(app_name) / "whisper_cache"
+    test_root = get_runtime_data_override(app_name)
+    if test_root is not None:
+        cache_dir = test_root / "whisper_cache"
+    elif str(os.getenv("AUTOYOU_MODEL_DATA_DIR", "")).strip():
+        cache_dir = get_model_data_dir(app_name) / "whisper"
+    else:
+        cache_dir = get_user_data_dir(app_name) / "whisper_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir
 

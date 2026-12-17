@@ -1442,6 +1442,7 @@ def main(argv: list[str] | None = None) -> str:
     parser.add_argument("--run-ai-agent-server", action="store_true")
     parser.add_argument("--run-fine-tuning-runner", action="store_true")
     parser.add_argument("--run-autoyou-lite", action="store_true")
+    parser.add_argument("--preload-models", action="store_true")
     parser.add_argument("--host", default=os.getenv("AUTOYOU_BIND_HOST"))
     parser.add_argument("--port", type=int, default=int(os.getenv("AUTOYOU_AI_PORT", "8081")))
     parser.add_argument("--auth-port", type=int, default=int(os.getenv("AUTOYOU_LITE_AUTH_PORT", "8098")))
@@ -1506,6 +1507,13 @@ def main(argv: list[str] | None = None) -> str:
         if parsed_args.verify_server_imports:
             return "verify-server-imports"
         return "verify-runtime-imports"
+    if parsed_args.preload_models:
+        from shared.embedded_model_setup import run_full_model_setup_cli
+
+        exit_code = run_full_model_setup_cli()
+        if exit_code:
+            raise SystemExit(exit_code)
+        return "model-setup"
     if parsed_args.desktop_stdio:
         run_desktop_stdio_mode()
         return "desktop-stdio"

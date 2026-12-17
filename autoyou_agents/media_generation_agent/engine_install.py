@@ -24,11 +24,59 @@ SD15_MODEL = {
     "size": 4265146304,
 }
 
+WAN21_VIDEO_MODELS = {
+    "diffusion_model": {
+        "repo": "hf:Comfy-Org/Wan-2.1",
+        "filename": "wan2.1_t2v_1.3B_bf16.safetensors",
+        "browser_download_url": "https://huggingface.co/Comfy-Org/Wan-2.1/resolve/d6258323e18f14c60d37899da97ca555f3118259/split_files/diffusion_models/wan2.1_t2v_1.3B_bf16.safetensors",
+        "digest": "sha256:6f999b0d6cb9a72b3d98ac386ed96f57f8cecae13994a69232514ea4974ad5fd",
+        "size": 2838104528,
+    },
+    "vae": {
+        "repo": "hf:Comfy-Org/Wan-2.1",
+        "filename": "wan_2.1_vae.safetensors",
+        "browser_download_url": "https://huggingface.co/Comfy-Org/Wan-2.1/resolve/d6258323e18f14c60d37899da97ca555f3118259/split_files/vae/wan_2.1_vae.safetensors",
+        "digest": "sha256:2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b",
+        "size": 253815318,
+    },
+    "text_encoder": {
+        "repo": "hf:city96/umt5-xxl-encoder-gguf",
+        "filename": "umt5-xxl-encoder-Q4_K_S.gguf",
+        "browser_download_url": "https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/b535255bee98c2b0a59ea7c0ae2dcd0c6657b3b7/umt5-xxl-encoder-Q4_K_S.gguf",
+        "digest": "sha256:4a3176f32fd70c0a335b4419fcbf8c86cc875e23498c0fc06f5b4aa0930889e0",
+        "size": 3497596768,
+    },
+}
 
-def select_sdcpp_asset(assets: list[dict], system: str, machine: str) -> dict | None:
+HF_MODEL_REPOS = frozenset({
+    "stable-diffusion-v1-5/stable-diffusion-v1-5",
+    "Comfy-Org/Wan-2.1",
+    "city96/umt5-xxl-encoder-gguf",
+})
+
+
+def windows_vulkan_runtime_available() -> bool:
+    if platform.system() != "Windows":
+        return False
+    windows_root = os.getenv("WINDIR", r"C:\Windows")
+    return (Path(windows_root) / "System32" / "vulkan-1.dll").is_file()
+
+
+def select_sdcpp_asset(
+    assets: list[dict],
+    system: str,
+    machine: str,
+    *,
+    prefer_vulkan: bool = False,
+) -> dict | None:
     arch = "arm64" if machine.lower() in {"arm64", "aarch64"} else "x64" if machine.lower() in {"x86_64", "amd64", "x64"} else ""
     if not arch:
         return None
+    if system == "Windows" and prefer_vulkan:
+        for asset in assets:
+            name = str(asset.get("name") or "").lower()
+            if name.endswith(".zip") and f"win-vulkan-{arch}" in name:
+                return asset
     for asset in assets:
         name = str(asset.get("name") or "").lower()
         if not name.endswith(".zip") or any(key in name for key in ("cuda", "rocm", "vulkan", "cudart")):
@@ -45,8 +93,9 @@ def select_sdcpp_asset(assets: list[dict], system: str, machine: str) -> dict | 
 def download_release_asset(asset: dict, destination: Path, repo: str) -> None:
     url = str(asset.get("browser_download_url") or "")
     digest = str(asset.get("digest") or "")
-    model = repo == "hf:stable-diffusion-v1-5/stable-diffusion-v1-5"
-    prefix = "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/" if model else "https://files.pythonhosted.org/packages/" if repo in PYPI_TOOL_PACKAGES else f"https://github.com/{repo}/releases/download/"
+    hf_repo = repo.removeprefix("hf:") if repo.startswith("hf:") else ""
+    model = hf_repo in HF_MODEL_REPOS
+    prefix = f"https://huggingface.co/{hf_repo}/resolve/" if model else "https://files.pythonhosted.org/packages/" if repo in PYPI_TOOL_PACKAGES else f"https://github.com/{repo}/releases/download/"
     if not url.startswith(prefix) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise RuntimeError("The official release did not provide a valid URL and SHA-256 digest.")
     size = int(asset.get("size") or 0)
@@ -84,6 +133,25 @@ def install_portable_image_model(models_dir: Path) -> str:
     download_release_asset(SD15_MODEL, staging, "hf:stable-diffusion-v1-5/stable-diffusion-v1-5")
     os.replace(staging, destination)
     return filename
+
+
+def install_portable_video_models(models_dir: Path) -> dict[str, str]:
+    """Install the Apache-2.0 Wan 2.1 1.3B text-to-video model and components."""
+    models_dir.mkdir(parents=True, exist_ok=True)
+    installed: dict[str, str] = {}
+    for key, asset in WAN21_VIDEO_MODELS.items():
+        filename = asset["filename"]
+        destination = models_dir / filename
+        if destination.is_file():
+            with destination.open("rb") as existing:
+                if hashlib.file_digest(existing, "sha256").hexdigest() == asset["digest"].removeprefix("sha256:"):
+                    installed[key] = filename
+                    continue
+        staging = destination.with_suffix(destination.suffix + ".download")
+        download_release_asset(asset, staging, asset["repo"])
+        os.replace(staging, destination)
+        installed[key] = filename
+    return installed
 
 
 def extract_release(archive: Path, destination: Path) -> None:
@@ -246,6 +314,54 @@ def native_build_jobs() -> int:
     return int(jobs)
 
 
+def _patch_sdcpp_vulkan_null_handle_comparison(source: Path) -> bool:
+    """Keep the Vulkan backend compatible with Debian's older Vulkan headers."""
+    vulkan_source = source / "ggml" / "src" / "ggml-vulkan" / "ggml-vulkan.cpp"
+    if not vulkan_source.is_file():
+        return False
+    content = vulkan_source.read_text(encoding="utf-8")
+    updated = content.replace(
+        "if (device == VK_NULL_HANDLE)",
+        "if (static_cast<VkDevice>(device) == VK_NULL_HANDLE)",
+        1,
+    )
+    layer_settings_line = "    const bool layer_settings = ggml_vk_instance_layer_settings_available();"
+    guarded_layer_settings = (
+        "#if defined(VK_EXT_layer_settings)\n"
+        + layer_settings_line
+        + "\n#else\n    const bool layer_settings = false;\n#endif"
+    )
+    if layer_settings_line in updated and guarded_layer_settings not in updated:
+        updated = updated.replace(layer_settings_line, guarded_layer_settings, 1)
+    settings_block = (
+        "    VkBool32 enable_best_practice = layer_settings;\n"
+        "    std::vector<vk::LayerSettingEXT> settings = {\n"
+        "        {\n"
+        "            \"VK_LAYER_KHRONOS_validation\",\n"
+        "            \"validate_best_practices\",\n"
+        "            vk::LayerSettingTypeEXT::eBool32,\n"
+        "            1,\n"
+        "            &enable_best_practice\n"
+        "        },\n"
+        "    };\n"
+        "    vk::LayerSettingsCreateInfoEXT layer_setting_info(settings);\n"
+        "    vk::InstanceCreateInfo instance_create_info(vk::InstanceCreateFlags{}, &app_info, layers, extensions, &layer_setting_info);"
+    )
+    guarded_settings_block = (
+        "#if defined(VK_EXT_layer_settings)\n"
+        + settings_block
+        + "\n#else\n"
+        "    vk::InstanceCreateInfo instance_create_info(vk::InstanceCreateFlags{}, &app_info, layers, extensions, nullptr);\n"
+        "#endif"
+    )
+    if settings_block in updated and f"#if defined(VK_EXT_layer_settings)\n{settings_block}" not in updated:
+        updated = updated.replace(settings_block, guarded_settings_block, 1)
+    if updated == content:
+        return False
+    vulkan_source.write_text(updated, encoding="utf-8")
+    return True
+
+
 def install_native_engine(engine: str, root: Path, run_step) -> dict:
     if engine == "draw_things" and not (platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}):
         raise RuntimeError("Draw Things CLI requires Apple Silicon macOS. Choose stable-diffusion.cpp for portable CPU inference or a supported GPU engine.")
@@ -258,7 +374,12 @@ def install_native_engine(engine: str, root: Path, run_step) -> dict:
     if engine == "draw_things":
         asset = next((item for item in assets if item.get("name") == "draw-things-cli"), None)
     else:
-        asset = select_sdcpp_asset(assets, platform.system(), platform.machine())
+        asset = select_sdcpp_asset(
+            assets,
+            platform.system(),
+            platform.machine(),
+            prefer_vulkan=windows_vulkan_runtime_available(),
+        )
     if asset:
         with tempfile.TemporaryDirectory(prefix="install-", dir=root) as temporary:
             staging = Path(temporary)
@@ -292,6 +413,7 @@ def install_native_engine(engine: str, root: Path, run_step) -> dict:
         source = root / "source"
         if not (source / "CMakeLists.txt").is_file():
             run_step("Cloning stable-diffusion.cpp", [shutil.which("git"), "clone", "--depth", "1", "--recursive", f"https://github.com/{repo}.git", str(source)], root)
+        _patch_sdcpp_vulkan_null_handle_comparison(source)
         build = root / "build"
         flags = ["-DSD_BUILD_EXAMPLES=ON", "-DCMAKE_BUILD_TYPE=Release"]
         if platform.system() == "Darwin":

@@ -1,7 +1,7 @@
 # Backwards-compatible full runtime install.
 # Smaller install targets live under `requirements/` (see requirements/README.md):
 #   - base.txt
-#     pinned server/web runtime: google-adk==2.15.0, mcp==2.3.0, google-genai==2.34.0, fastapi==0.165.0
+#     pinned server/web runtime: google-adk==2.16.0, mcp==2.3.0, google-genai==2.34.0, fastapi==0.165.1
 #   - local-llm.txt
 #   - messaging.txt
 #   - voice.txt

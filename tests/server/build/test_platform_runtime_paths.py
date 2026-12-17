@@ -86,6 +86,38 @@ def test_get_config_dir_uses_user_data_in_compiled_windows(monkeypatch, tmp_path
     assert config_dir.is_dir()
 
 
+def test_model_data_dir_uses_local_app_data_and_test_root_wins(monkeypatch, tmp_path):
+    monkeypatch.setattr(platform_runtime, "get_platform", lambda: "windows")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("AUTOYOU_MODEL_DATA_DIR", str(tmp_path / "operator-models"))
+    monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(tmp_path / "test"))
+
+    root = platform_runtime.get_model_data_dir("AutoYou")
+    whisper = platform_runtime.get_whisper_cache_dir("AutoYou")
+
+    assert root == (tmp_path / "test" / "AutoYou" / "models").resolve()
+    assert whisper == (tmp_path / "test" / "AutoYou" / "whisper_cache").resolve()
+    assert not (tmp_path / "operator-models").exists()
+
+
+def test_model_data_dir_accepts_an_absolute_operator_location(monkeypatch, tmp_path):
+    monkeypatch.delenv("AUTOYOU_TEST_ROOT", raising=False)
+    monkeypatch.setenv("AUTOYOU_MODEL_DATA_DIR", str(tmp_path / "models"))
+
+    root = platform_runtime.get_model_data_dir("AutoYou")
+
+    assert root == (tmp_path / "models").resolve()
+    assert root.is_dir()
+
+
+def test_model_data_dir_rejects_a_relative_override(monkeypatch):
+    monkeypatch.delenv("AUTOYOU_TEST_ROOT", raising=False)
+    monkeypatch.setenv("AUTOYOU_MODEL_DATA_DIR", "relative-models")
+
+    with pytest.raises(ValueError, match="absolute path"):
+        platform_runtime.get_model_data_dir("AutoYou")
+
+
 def test_get_service_data_dir_uses_user_data_in_compiled(monkeypatch, tmp_path):
     fake_user_data = (tmp_path / "appdata" / "AutoYou").resolve()
     fake_user_data.mkdir(parents=True, exist_ok=True)

@@ -47,6 +47,17 @@ def test_cantonese_language_is_not_silently_replaced_with_mandarin():
     assert speech_language("yue") == "yue"
 
 
+def test_packaged_model_data_override_is_used_for_tts_and_test_root_wins(monkeypatch, tmp_path):
+    monkeypatch.delenv("AUTOYOU_TTS_MODEL_DIR", raising=False)
+    monkeypatch.setenv("AUTOYOU_MODEL_DATA_DIR", str(tmp_path / "models"))
+    monkeypatch.delenv("AUTOYOU_TEST_ROOT", raising=False)
+    assert native_tts.model_root() == (tmp_path / "models" / "tts").resolve()
+
+    test_root = tmp_path / "test-root"
+    monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(test_root))
+    assert native_tts.model_root() == (test_root / "AutoYou" / "tts_models").resolve()
+
+
 @pytest.mark.parametrize("model", ["base", "small.en", "medium", "large-v3", "distil-large-v3"])
 def test_cpp_model_mapping_keeps_selected_language_coverage(model):
     assert whisper_downloader.whisper_cpp_model(model) == model

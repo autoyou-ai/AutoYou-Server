@@ -4,6 +4,7 @@
 
 services:
   autoyou:
+    image: ${AUTOYOU_SERVER_IMAGE:-autoyou-server-autoyou:latest}
     build:
       context: .
       args:

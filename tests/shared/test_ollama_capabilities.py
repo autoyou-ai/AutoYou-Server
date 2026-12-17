@@ -64,3 +64,14 @@ def test_gpt_oss_uses_level_even_when_visible_thinking_is_off():
 def test_non_thinking_model_omits_think_option():
     capability = {"supports_thinking": False, "family": "mistral3"}
     assert resolve_ollama_think_option("ministral-3:14b", True, capabilities=capability) is None
+
+
+@pytest.mark.parametrize(("level", "expected"), [(None, "high"), ("low", "low"), ("xhigh", "xhigh"), ("off", False), ("max", "xhigh")])
+def test_qwen4_reports_and_resolves_its_native_efforts(level, expected):
+    model = "synthetic-model:latest"
+    capability = capabilities_from_show_payload(
+        model, {"capabilities": ["thinking"], "details": {"family": "qwen4exp"}}
+    )
+    assert capability["thinking_levels"] == ["low", "high", "xhigh", "off"]
+    assert resolve_ollama_think_option(model, True, level=level, capabilities=capability) == expected
+    assert resolve_ollama_think_option(model, False, level=level, capabilities=capability) is False

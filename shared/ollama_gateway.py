@@ -27,7 +27,12 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import aiohttp
 
-from .ollama_capabilities import capabilities_from_show_payload
+from .ollama_capabilities import (
+    CONFIGURABLE_THINKING_LEVELS,
+    capabilities_from_show_payload,
+    is_qwen4_model,
+    resolve_ollama_sampling_preset,
+)
 from .ollama_context_policy import ollama_cpu_only, resolve_context_window, resolve_ollama_keep_alive
 
 __debug_provenance_g__ = "AUTOYOU-PROVENANCE-G-annual-07fba9dd3ccef52b9d63e070"
@@ -80,13 +85,22 @@ class OllamaConversationStore:
             self._turn_ids[session_id] = ids[-self._max_history:]
         return turn
 
-    def messages(self, session_id: str, system_prompt: str) -> List[Dict[str, str]]:
-        return [{"role": "system", "content": str(system_prompt or "")}, *self._history.get(session_id, [])]
+    def messages(self, session_id: str, system_prompt: str, *, thinking_source: str = "") -> List[Dict[str, str]]:
+        messages = [{"role": "system", "content": str(system_prompt or "")}]
+        for turn in self._history.get(session_id, []):
+            message = {"role": turn["role"], "content": turn["content"]}
+            if thinking_source and turn.get("thinking_source") == thinking_source:
+                message["thinking"] = turn["thinking"]
+            messages.append(message)
+        return messages
 
-    def append_assistant(self, session_id: str, reply: str) -> None:
+    def append_assistant(self, session_id: str, reply: str, *, thinking: str = "", thinking_source: str = "") -> None:
         history = self._history[session_id]
         ids = self._aligned_ids(session_id, history)
-        history.append({"role": "assistant", "content": str(reply or "")})
+        turn = {"role": "assistant", "content": str(reply or "")}
+        if thinking and thinking_source:
+            turn.update(thinking=thinking, thinking_source=thinking_source)
+        history.append(turn)
         ids.append("")
         if len(history) > self._max_history:
             self._history[session_id] = history[-self._max_history:]
@@ -178,17 +192,16 @@ def _base_url(api_base: str) -> str:
     return str(api_base or _DEFAULT_BASE).strip().rstrip("/") or _DEFAULT_BASE
 
 
-def resolve_ollama_thinking_enabled(configured: Any = None) -> bool:
-    """Use an explicit config value, otherwise preserve Ollama env semantics."""
-    if configured is not None:
+def resolve_ollama_thinking_enabled(configured: Any = None, *, qwen4: bool = False) -> bool:
+    """Qwen4 uses its effort setting independently of chat trace visibility."""
+    if configured is not None and not qwen4:
         return bool(configured)
     value = (
         os.getenv("AUTOYOU_OLLAMA_THINKING")
         or os.getenv("OLLAMA_THINKING")
         or os.getenv("OLLAMA_THINK")
-        or ""
     )
-    return str(value).strip().lower() in {"1", "true", "yes", "on", "enabled"}
+    return str(value).strip().lower() in {"1", "true", "yes", "on", "enabled"} if value else qwen4
 
 
 def resolve_ollama_thinking_level(configured: Any = None) -> Optional[str]:
@@ -197,7 +210,7 @@ def resolve_ollama_thinking_level(configured: Any = None) -> Optional[str]:
     if value is None:
         value = os.getenv("AUTOYOU_OLLAMA_THINKING_LEVEL") or os.getenv("OLLAMA_THINKING_LEVEL")
     normalized = str(value or "").strip().lower()
-    return normalized if normalized in {"low", "medium", "high", "max"} else None
+    return normalized if normalized in CONFIGURABLE_THINKING_LEVELS else None
 
 
 def resolve_ollama_num_predict(*, thinking: bool = False, num_ctx: Any = None) -> Optional[int]:
@@ -218,20 +231,28 @@ def resolve_ollama_num_predict(*, thinking: bool = False, num_ctx: Any = None) -
 
 
 def _think_enables_reasoning(think: Any) -> bool:
-    return bool(think.strip()) if isinstance(think, str) else bool(think)
+    return bool(think.strip()) and think != "off" if isinstance(think, str) else bool(think)
 
 
 def resolve_ollama_gateway_options(
     model_behavior: Optional[Mapping[str, Any]],
     mode_presets: Mapping[str, Mapping[str, Any]],
     model_name: str,
+    *,
+    think: Any = None,
+    capabilities: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Resolve the existing Server model-behavior settings for native chat."""
     behavior = model_behavior if isinstance(model_behavior, Mapping) else {}
     mode = str(behavior.get("mode") or "accurate").strip().lower()
     preset = mode_presets.get(mode) or mode_presets.get("accurate") or {}
     params = preset.get("params", preset) if isinstance(preset, Mapping) else {}
-    options: Dict[str, Any] = dict(params) if isinstance(params, Mapping) else {}
+    options = resolve_ollama_sampling_preset(
+        params if isinstance(params, Mapping) else {},
+        mode=mode,
+        qwen4=is_qwen4_model(model_name, capabilities),
+        think=think,
+    )
 
     for key in ("temperature", "top_p", "top_k", "repeat_penalty"):
         value = behavior.get(key)
@@ -369,6 +390,7 @@ async def call_ollama_gateway(
     think: Any = None,
     response_format: Optional[Mapping[str, Any]] = None,
     timeout: float = 120.0,
+    preserve_thinking: bool = False,
 ) -> Dict[str, Any]:
     """Send one native ``/api/chat`` request and return its plain reply metadata."""
     base = _base_url(ollama_api)
@@ -423,12 +445,15 @@ async def call_ollama_gateway(
         raise OllamaGatewayError("Ollama returned an unexpected response.") from exc
     if not reply.strip():
         raise OllamaGatewayError("Ollama returned an empty response.")
-    return {
+    result = {
         "response": reply,
         "model": selected_model,
         "api_base": base,
         "done_reason": data.get("done_reason") if isinstance(data, dict) else None,
     }
+    if preserve_thinking and data["message"].get("thinking"):
+        result["thinking"] = str(data["message"]["thinking"])
+    return result
 
 
 async def call_ollama_with_history(
@@ -445,11 +470,16 @@ async def call_ollama_with_history(
     turn_id: str = "",
     images: Optional[Sequence[str]] = None,
     attachment_text: str = "",
+    preserve_thinking: bool = False,
 ) -> Dict[str, Any]:
     """Run one native chat turn while maintaining the host's in-memory session."""
+    thinking_source = ""
+    if preserve_thinking and _think_enables_reasoning(think):
+        model = await get_ollama_model(_base_url(ollama_api), model)
+        thinking_source = f"{_base_url(ollama_api)}\n{model}"
     turn = store.append_user(session_id, message, turn_id)
     try:
-        messages = store.messages(session_id, system_prompt)
+        messages = store.messages(session_id, system_prompt, thinking_source=thinking_source)
         if attachment_text:
             messages[-1] = {**messages[-1], "content": f"{message}\n\n{attachment_text}"}
         if images and messages:
@@ -462,6 +492,7 @@ async def call_ollama_with_history(
             options=options,
             think=think,
             timeout=timeout,
+            preserve_thinking=bool(thinking_source),
         )
     except asyncio.CancelledError:
         store.discard_turn(session_id, turn)
@@ -469,7 +500,8 @@ async def call_ollama_with_history(
     except Exception:
         store.discard_turn(session_id, turn)
         raise
-    store.append_assistant(session_id, str(result.get("response") or ""))
+    thinking = result.pop("thinking", "")
+    store.append_assistant(session_id, str(result.get("response") or ""), thinking=thinking, thinking_source=thinking_source)
     return result
 
 

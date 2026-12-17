@@ -89,13 +89,89 @@ def test_docker_reaches_host_ollama_on_linux_and_desktop_engines():
     assert "host.docker.internal:host-gateway" in autoyou["extra_hosts"]
 
 
+def test_embedded_ollama_compose_pulls_model_into_persistent_private_volume():
+    overlay = yaml.safe_load((REPO_ROOT / "docker-compose.embedded.yml").read_text(encoding="utf-8"))
+    services = overlay["services"]
+    server = services["autoyou"]
+    ollama = services["ollama"]
+    pull = services["ollama-model-pull"]
+
+    assert server["environment"]["AI_PROVIDER"] == "ollama"
+    assert server["environment"]["OLLAMA_API_BASE"] == "http://ollama:11434"
+    assert server["environment"]["OLLAMA_MODEL"] == "${OLLAMA_MODEL:-qwen4:35b-a3b}"
+    assert server["environment"]["AUTOYOU_STT_MODEL"] == "${AUTOYOU_STT_MODEL:-base}"
+    assert server["environment"]["AUTOYOU_TTS_MODEL_DIR"] == "/home/autoyou/.local/share/AutoYou/tts_models"
+    assert server["environment"]["AUTOYOU_PREPARE_MEDIA_MODELS"] == "1"
+    assert server["entrypoint"] == ["python", "scripts/prepare_embedded_models.py"]
+    assert server["command"] == ["--start-server"]
+    assert "ollama-model-pull" in server["depends_on"]
+    assert server["depends_on"]["ollama-model-pull"]["condition"] == "service_completed_successfully"
+    assert ollama["image"] == "ollama/ollama:latest"
+    assert ollama["volumes"] == ["ollama-data:/root/.ollama"]
+    assert not ollama.get("ports")
+    assert pull["command"] == ["pull", "${OLLAMA_MODEL:-qwen4:35b-a3b}"]
+    assert pull["environment"]["OLLAMA_HOST"] == "http://ollama:11434"
+    assert pull["volumes"] == ["ollama-data:/root/.ollama"]
+
+
+def test_embedded_model_preparation_uses_persistent_auto_data_paths():
+    script = (REPO_ROOT / "scripts/prepare_embedded_models.py").read_text(encoding="utf-8")
+    setup = (REPO_ROOT / "shared/embedded_model_setup.py").read_text(encoding="utf-8")
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    server = compose["services"]["autoyou"]
+
+    assert "configure_whisper_cache_environment()" in setup
+    assert "sys.path.insert(0, str(REPO_ROOT))" in script
+    assert "WhisperModel(" in setup
+    assert 'ensure_model("supertonic-3")' in setup
+    assert "install_portable_video_models(models_dir)" in setup
+    assert "install_portable_image_model(models_dir)" in setup
+    assert "save_wan2gp_config(config)" in setup
+    assert 'AUTOYOU_PREPARE_MEDIA_MODELS' in script
+    assert "os.execv(" in script
+    assert "autoyou-data:/home/autoyou/.local/share/AutoYou" in server["volumes"]
+
+
+def test_embedded_gpu_overlays_are_host_specific():
+    nvidia = yaml.safe_load((REPO_ROOT / "docker-compose.embedded-nvidia.yml").read_text(encoding="utf-8"))
+    amd = yaml.safe_load((REPO_ROOT / "docker-compose.embedded-amd.yml").read_text(encoding="utf-8"))
+    vulkan = yaml.safe_load((REPO_ROOT / "docker-compose.embedded-vulkan.yml").read_text(encoding="utf-8"))
+
+    assert nvidia["services"]["ollama"]["gpus"] == "all"
+    assert nvidia["services"]["autoyou"]["gpus"] == "all"
+    assert amd["services"]["ollama"]["image"] == "ollama/ollama:rocm"
+    assert amd["services"]["ollama"]["devices"] == ["/dev/kfd:/dev/kfd", "/dev/dri:/dev/dri"]
+    assert vulkan["services"]["ollama"]["devices"] == ["/dev/dri:/dev/dri"]
+    assert amd["services"]["autoyou"]["devices"] == ["/dev/kfd:/dev/kfd", "/dev/dri:/dev/dri"]
+    assert vulkan["services"]["autoyou"]["devices"] == ["/dev/dri:/dev/dri"]
+
+
+def test_embedded_host_ollama_overlay_pulls_into_native_gpu_runtime():
+    base = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    overlay = yaml.safe_load((REPO_ROOT / "docker-compose.embedded-host.yml").read_text(encoding="utf-8"))
+    server = overlay["services"]["autoyou"]
+    pull = overlay["services"]["host-ollama-model-pull"]
+
+    assert base["services"]["autoyou"]["image"] == "${AUTOYOU_SERVER_IMAGE:-autoyou-server-autoyou:latest}"
+    assert server["environment"]["OLLAMA_API_BASE"] == "${OLLAMA_API_BASE:-http://host.docker.internal:11434}"
+    assert pull["image"] == base["services"]["autoyou"]["image"]
+    assert pull["entrypoint"] == ["python", "scripts/pull_ollama_model.py"]
+    assert pull["command"] == ["${OLLAMA_MODEL:-qwen4:35b-a3b}"]
+    assert pull["restart"] == "no"
+    assert server["environment"]["AUTOYOU_PREPARE_MEDIA_MODELS"] == "1"
+    assert server["entrypoint"] == ["python", "scripts/prepare_embedded_models.py"]
+    assert server["command"] == ["--start-server"]
+    assert server["depends_on"]["host-ollama-model-pull"]["condition"] == "service_completed_successfully"
+
+
 def test_docker_image_can_build_the_portable_media_engine():
     """Media Generation builds stable-diffusion.cpp from source on Linux; it needs git, cmake and a compiler."""
     dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     apt_block = dockerfile.split("apt-get install -y --no-install-recommends", 1)[1].split("&& rm -rf", 1)[0]
 
-    for package in ("build-essential", "cmake", "git", "ffmpeg"):
+    for package in ("build-essential", "cmake", "git", "ffmpeg", "glslc", "libvulkan-dev", "libvulkan1", "mesa-vulkan-drivers", "spirv-headers"):
         assert f"    {package} \\" in apt_block
+    assert "https://download.pytorch.org/whl/cpu" in dockerfile
 
 
 def test_docker_image_keeps_every_package_its_shipped_agents_import():

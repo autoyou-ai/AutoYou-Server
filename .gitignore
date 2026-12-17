@@ -7,6 +7,7 @@
 # 1. Environment & Local Configuration Secrets
 # ------------------------------------------------------------------------------
 .env
+.env.docker
 /private/
 /config/donations.json
 config/server_unlock.json

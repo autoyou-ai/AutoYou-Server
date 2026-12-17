@@ -21,6 +21,11 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     cmake \
+    glslc \
+    libvulkan-dev \
+    libvulkan1 \
+    mesa-vulkan-drivers \
+    spirv-headers \
     portaudio19-dev \
     ffmpeg \
     espeak-ng \
@@ -71,7 +76,7 @@ ARG AUTOYOU_INCLUDE_COGNEE=0
 ARG AUTOYOU_INCLUDE_TUNING=0
 RUN python -m pip install --upgrade 'pip>=26.1.2,<27' \
     && locked_constraints="$(python scripts/gen_locked_constraints.py)" \
-    && python -m pip install --no-cache-dir -r requirements.txt -c "$locked_constraints" \
+    && python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple -r requirements.txt -c "$locked_constraints" \
     && python scripts/install_realtimestt_runtime.py \
     && if [ "$AUTOYOU_INCLUDE_COGNEE" = "1" ]; then python -m pip install --no-cache-dir -r requirements/cognee.txt -c "$locked_constraints"; fi \
     && if [ "$AUTOYOU_INCLUDE_TUNING" = "1" ]; then python -m pip install --no-cache-dir -r requirements/tuning.txt -c "$locked_constraints"; fi \

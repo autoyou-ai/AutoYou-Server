@@ -51,14 +51,15 @@ Other files:
 - `cognee.txt` adds the optional graph/vector memory backend from upstream Git sources pinned to
   full commit IDs.
 - `test.txt` and `e2e.txt` are development dependencies.
-- `locked.txt` contains exact releases and hashes from a Python 3.13 resolution. It is not a
-  complete lock for every operating system and optional profile.
+- `locked.txt` contains exact releases and hashes from a Windows x64 Python 3.13 resolution.
+  Rerun the command in its header to refresh it. The shared constraints omit
+  `lingua-language-detector` because `base.txt` pins different releases for Python 3.11 and 3.12+.
 - `advisory-decisions.json` records reviewed advisory decisions used by the advisory check below.
 
-Normal bootstrap/build paths derive version constraints from the lock. They
-discard its hashes, extras, and markers, so those installs do not enforce
-`--require-hashes`. Build tools, some optional packages, and separate installers
-have additional dependency paths. An operator can also override lock usage.
+Bootstrap and build paths derive version constraints from the lock. Constraints alone
+discard hashes, extras, and markers. The source bootstrap also checks package hashes
+against the lock when planning verified installs. Build tools, some optional packages,
+and separate installers have additional dependency paths. An operator can also override lock usage.
 
 Because the launchers add components and `--with`/`--without` change them, a profile name alone
 is not an inventory of what was installed.

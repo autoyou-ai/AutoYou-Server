@@ -1,0 +1,16 @@
+# Copyright (c) 2026 OpenStorey LLC. All rights reserved.
+# Licensed under the AutoYou Source-Available License.
+# See LICENSE in the project root for license information.
+
+# Linux Docker Engine hosts with working Vulkan and /dev/dri access, including
+# supported Intel or AMD GPUs. This is not GPU passthrough for Docker Desktop.
+services:
+  ollama:
+    devices:
+      - /dev/dri:/dev/dri
+  autoyou:
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${AUTOYOU_VIDEO_GID:-44}"
+      - "${AUTOYOU_RENDER_GID:-109}"

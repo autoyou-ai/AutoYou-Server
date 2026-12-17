@@ -202,6 +202,7 @@ def test_media_prompt_enhancement_uses_selected_openrouter_model(openrouter_env,
     assert complete.call_args.kwargs["model"] == "openrouter/synthetic/tool-model"
     assert complete.call_args.kwargs["api_base"] == OPENROUTER_API_BASE
     assert complete.call_args.kwargs["api_key"] == "synthetic-openrouter-key"
+    assert complete.call_args.kwargs["timeout"] == 120
 
 
 @pytest.mark.asyncio

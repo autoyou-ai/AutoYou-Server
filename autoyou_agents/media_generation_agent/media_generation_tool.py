@@ -1870,7 +1870,10 @@ def ai_enhance_prompt(
         model_override=llm_model_override,
         max_tokens=360,
         temperature=0.4,
-        timeout=45,
+        # Large local models may need extra time on their first request while
+        # Ollama loads weights into RAM or GPU memory. Keep the request alive
+        # through that cold start instead of silently falling back to heuristics.
+        timeout=120,
     )
     if not raw:
         return _heuristic_enhance_prompt(prompt, media_type)

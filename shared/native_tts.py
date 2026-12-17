@@ -68,7 +68,13 @@ _ENGINE_LOCK = threading.Lock()
 def model_root() -> Path:
     # Test isolation wins even over an operator's explicit cache override.
     override = "" if os.getenv("AUTOYOU_TEST_ROOT") else os.getenv("AUTOYOU_TTS_MODEL_DIR", "")
-    return Path(override).expanduser().resolve() if override else get_user_data_dir("AutoYou") / "tts_models"
+    if override:
+        return Path(override).expanduser().resolve()
+    if os.getenv("AUTOYOU_MODEL_DATA_DIR", "").strip() and not os.getenv("AUTOYOU_TEST_ROOT"):
+        from shared.platform_runtime import get_model_data_dir
+
+        return get_model_data_dir("AutoYou") / "tts"
+    return get_user_data_dir("AutoYou") / "tts_models"
 
 
 def runtime_available() -> bool:

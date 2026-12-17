@@ -1675,11 +1675,14 @@ from shared.admin_legacy_dashboard import (
 from shared.ollama_context_policy import recommend_ollama_num_ctx
 
 def _pick_default_wizard_model() -> str:
-    """Return the recommended starter model based on available system RAM.
+    """Return an explicit Ollama model or the RAM-based starter model.
 
     > 24 GB total RAM   ->  qwen3.5:9b  (higher capability)
     <= 24 GB total RAM  ->  qwen3.5:4b  (fast, multimodal, comfortable on 16 GB machines)
     """
+    configured = str(os.getenv("OLLAMA_MODEL") or "").strip()
+    if configured:
+        return configured
     try:
         import psutil as _psutil
         total_gb = _psutil.virtual_memory().total / (1024 ** 3)
@@ -6101,7 +6104,7 @@ def _default_config() -> Dict[str, Any]:
             # structural marker, so most users want the clean final answer.
             "show_thinking": None,
             # Optional Ollama thinking level. None keeps the model family
-            # default; valid values are low, medium, high, and max.
+            # default. The supported levels depend on the model family.
             "thinking_level": None,
         },
         "telegram": {

@@ -32,9 +32,12 @@ from ollama_service import OllamaService
 from shared.openrouter_config import OPENROUTER_API_BASE, normalize_openrouter_model
 from shared.ollama_capabilities import (
     inspect_ollama_model_capabilities,
+    is_qwen4_model,
     resolve_installed_ollama_model,
+    resolve_ollama_sampling_preset,
     resolve_ollama_think_option,
 )
+from shared.ollama_gateway import resolve_ollama_thinking_enabled, resolve_ollama_thinking_level
 from shared.ollama_model_resolver import (
     choose_ollama_model,
     effective_ollama_model,
@@ -222,7 +225,7 @@ def _resolve_litellm_timeout_seconds() -> Optional[float]:
         return parsed
     return 1800.0
 
-def _resolve_ollama_thinking_enabled() -> bool:
+def _resolve_ollama_thinking_enabled(*, qwen4: bool = False) -> bool:
     """Return whether Ollama models should expose provider thinking streams.
 
     Gemma 4 can emit a useful final answer in normal content when thinking is
@@ -235,31 +238,12 @@ def _resolve_ollama_thinking_enabled() -> bool:
     override-precedence pattern as resolve_ollama_num_ctx()'s num_ctx
     override; None (the untouched default) falls back to the env vars below.
     """
-    cfg = _load_model_behavior_config()
-    if isinstance(cfg, dict) and cfg.get("show_thinking") is not None:
-        return bool(cfg.get("show_thinking"))
-
-    raw_value = (
-        os.getenv("AUTOYOU_OLLAMA_THINKING")
-        or os.getenv("OLLAMA_THINKING")
-        or os.getenv("OLLAMA_THINK")
-        or ""
-    )
-    return str(raw_value).strip().lower() in {"1", "true", "yes", "on", "enabled"}
+    return resolve_ollama_thinking_enabled(_load_model_behavior_config().get("show_thinking"), qwen4=qwen4)
 
 
 def _resolve_ollama_thinking_level() -> Optional[str]:
     """Return an optional Ollama thinking level selected by the operator."""
-    cfg = _load_model_behavior_config()
-    raw_value = cfg.get("thinking_level") if isinstance(cfg, dict) else None
-    if raw_value is None:
-        raw_value = (
-            os.getenv("AUTOYOU_OLLAMA_THINKING_LEVEL")
-            or os.getenv("OLLAMA_THINKING_LEVEL")
-            or ""
-        )
-    normalized = str(raw_value or "").strip().lower()
-    return normalized if normalized in {"low", "medium", "high", "max"} else None
+    return resolve_ollama_thinking_level(_load_model_behavior_config().get("thinking_level"))
 
 # A non-reasoning model spends its whole generation budget on the answer, so a
 # small cap is a real bound on verbosity. A reasoning model spends the budget on
@@ -403,7 +387,7 @@ def _installed_model_size_bytes(ollama_service: Any, model_name: str) -> Optiona
 def _build_mode_presets() -> Dict[str, Dict[str, Any]]:
     return {name: dict(params) for name, params in _MODE_PRESETS_BASE.items()}
 
-def get_litellm_behavior_kwargs() -> Dict[str, Any]:
+def get_litellm_behavior_kwargs(*, qwen4: bool = False, think: Any = None) -> Dict[str, Any]:
     """Read the current model_behavior config from ServerState and return LiteLlm kwargs.
 
     Priority (highest wins):
@@ -413,7 +397,7 @@ def get_litellm_behavior_kwargs() -> Dict[str, Any]:
     """
     cfg = _load_model_behavior_config()
     mode = str(cfg.get("mode", "accurate")).lower()
-    params = dict(_build_mode_presets().get(mode, {}))
+    params = resolve_ollama_sampling_preset(_build_mode_presets().get(mode, {}), mode=mode, qwen4=qwen4, think=think)
 
     # Advanced per-field overrides
     for key, cast in [("temperature", float), ("top_p", float),
@@ -668,24 +652,6 @@ def _configure_ollama_model(ollama_service: OllamaService) -> LiteLlm:
     os.environ[_ACTIVE_OLLAMA_MODEL_ENV] = selected_model
     os.environ.pop(_ACTIVE_OLLAMA_PARAMETER_SIZE_ENV, None)
 
-    behavior = get_litellm_behavior_kwargs()
-    merged = _compose_litellm_kwargs(behavior)
-    # Default temperature for local Ollama tool-calling agents to 0.1 when
-    # unconfigured, preventing llama.cpp default (temp=1.0) from causing control-token
-    # loops or generation collapse under large tool-schema prompts.
-    #
-    # A low temperature alone trades one collapse for another: near-greedy
-    # sampling with no repetition control makes a small model fall into a
-    # degenerate loop, observed with ministral-3:8b emitting "retrie: retrie:"
-    # for a full 1024-token budget. The default mode is "none", which supplies
-    # no sampling parameters at all, so the temperature floor has to carry its
-    # own repetition guard. These mirror the "accurate" preset and are only
-    # defaults - a configured mode or per-field override still wins.
-    merged.setdefault("temperature", 0.1)
-    merged.setdefault("top_p", 0.9)
-    merged.setdefault("repeat_penalty", 1.1)
-    thinking_enabled = _resolve_ollama_thinking_enabled()
-    thinking_level = _resolve_ollama_thinking_level()
     capability = None
     service_client = getattr(ollama_service, "client", None)
     if service_client is not None:
@@ -694,6 +660,27 @@ def _configure_ollama_model(ollama_service: OllamaService) -> LiteLlm:
             selected_model,
             client=service_client,
         )
+    qwen4 = is_qwen4_model(selected_model, capability)
+    thinking_enabled = _resolve_ollama_thinking_enabled(qwen4=qwen4)
+    think_option = resolve_ollama_think_option(
+        selected_model,
+        thinking_enabled,
+        level=_resolve_ollama_thinking_level(),
+        capabilities=capability,
+    )
+    if not qwen4 and not (capability and capability.get("available")):
+        # Older Ollama servers can lack capability data.
+        think_option = thinking_enabled
+    merged = _compose_litellm_kwargs(get_litellm_behavior_kwargs(qwen4=qwen4, think=think_option))
+    # These defaults avoid unstable tool calls and repetition in small local models.
+    merged.setdefault("temperature", 0.1)
+    merged.setdefault("top_p", 0.9)
+    merged.setdefault("repeat_penalty", 1.1)
+    if qwen4:
+        # LiteLLM otherwise rejects this OpenAI parameter before Ollama sees it.
+        merged["allowed_openai_params"] = ["presence_penalty"]
+    if think_option is not None:
+        merged["think"] = think_option
     if _coerce_positive_int(merged.get("num_ctx")) is None:
         # Sized to the GPU from the model's own cache cost when Ollama reports
         # it; the window is recorded so the server's direct callers match it
@@ -720,16 +707,6 @@ def _configure_ollama_model(ollama_service: OllamaService) -> LiteLlm:
         parameter_size = str(capability.get("parameter_size") or "").strip()
         if parameter_size:
             os.environ[_ACTIVE_OLLAMA_PARAMETER_SIZE_ENV] = parameter_size
-        think_option = resolve_ollama_think_option(
-            selected_model,
-            thinking_enabled,
-            level=thinking_level,
-            capabilities=capability,
-        )
-        if think_option is None:
-            merged.pop("think", None)
-        else:
-            merged["think"] = think_option
         logger.info(
             "Ollama model capabilities: model=%s family=%s capabilities=%s thinking=%s option=%s",
             selected_model,
@@ -738,12 +715,6 @@ def _configure_ollama_model(ollama_service: OllamaService) -> LiteLlm:
             capability.get("supports_thinking"),
             think_option,
         )
-    else:
-        # Older Ollama servers may not expose /api/show capabilities. Preserve
-        # the legacy boolean in that unknown-capability case, but never use it
-        # when Ollama explicitly reports that a model lacks thinking support.
-        merged.setdefault("think", thinking_enabled)
-        logger.info("Ollama thinking capability unavailable; using compatibility option=%s", merged.get("think"))
     reasoning_enabled = _think_option_enables_reasoning(merged.get("think"))
     num_predict = _resolve_ollama_num_predict(
         thinking=reasoning_enabled,

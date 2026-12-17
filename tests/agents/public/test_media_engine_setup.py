@@ -22,6 +22,16 @@ def test_native_asset_selection_avoids_driver_specific_binaries(system, machine,
     assert setup.select_sdcpp_asset(assets, system, machine) == assets[1]
 
 
+def test_windows_native_asset_selection_prefers_vulkan_when_the_runtime_is_available():
+    assets = [
+        {"name": "sd-master-bin-win-cpu-x64.zip"},
+        {"name": "sd-master-bin-win-vulkan-x64.zip"},
+    ]
+
+    assert setup.select_sdcpp_asset(assets, "Windows", "AMD64", prefer_vulkan=True) == assets[1]
+    assert setup.select_sdcpp_asset(assets, "Windows", "AMD64", prefer_vulkan=False) == assets[0]
+
+
 @pytest.mark.parametrize("system,machine,tag", [
     ("Windows", "arm64", "win_arm64"), ("Windows", "amd64", "win_amd64"),
     ("Windows", "x86", "win32"), ("Darwin", "arm64", "macosx_12_0_arm64"),
@@ -117,6 +127,36 @@ def test_linux_source_build_uses_the_machines_cores(monkeypatch, tmp_path):
     assert 1 <= real_build_jobs() <= max(1, (setup.os.cpu_count() or 2))
 
 
+def test_stable_diffusion_cpp_vulkan_handle_comparison_is_portable(tmp_path):
+    vulkan_dir = tmp_path / "ggml" / "src" / "ggml-vulkan"
+    vulkan_dir.mkdir(parents=True)
+    vulkan_source = vulkan_dir / "ggml-vulkan.cpp"
+    vulkan_source.write_text(
+        "if (device == VK_NULL_HANDLE) { cleanup(); }\n"
+        "    const bool layer_settings = ggml_vk_instance_layer_settings_available();\n"
+        "    VkBool32 enable_best_practice = layer_settings;\n"
+        "    std::vector<vk::LayerSettingEXT> settings = {\n"
+        "        {\n"
+        "            \"VK_LAYER_KHRONOS_validation\",\n"
+        "            \"validate_best_practices\",\n"
+        "            vk::LayerSettingTypeEXT::eBool32,\n"
+        "            1,\n"
+        "            &enable_best_practice\n"
+        "        },\n"
+        "    };\n"
+        "    vk::LayerSettingsCreateInfoEXT layer_setting_info(settings);\n"
+        "    vk::InstanceCreateInfo instance_create_info(vk::InstanceCreateFlags{}, &app_info, layers, extensions, &layer_setting_info);",
+        encoding="utf-8",
+    )
+
+    assert setup._patch_sdcpp_vulkan_null_handle_comparison(tmp_path)
+    patched = vulkan_source.read_text(encoding="utf-8")
+    assert "if (static_cast<VkDevice>(device) == VK_NULL_HANDLE)" in patched
+    assert "#if defined(VK_EXT_layer_settings)" in patched
+    assert "vk::InstanceCreateInfo instance_create_info(vk::InstanceCreateFlags{}, &app_info, layers, extensions, nullptr);" in patched
+    assert not setup._patch_sdcpp_vulkan_null_handle_comparison(tmp_path)
+
+
 def test_download_checks_the_official_digest_and_removes_partial_files(monkeypatch, tmp_path):
     data = b"synthetic engine"
     monkeypatch.setattr(setup.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(data))
@@ -193,6 +233,99 @@ def test_portable_model_install_verifies_before_replacing_existing_weights(monke
     with pytest.raises(RuntimeError, match="checksum failure"):
         setup.install_portable_image_model(tmp_path)
     assert existing.read_bytes() == b"synthetic existing model"
+
+
+def test_portable_video_model_installer_reuses_verified_local_weight(monkeypatch, tmp_path):
+    payload = b"synthetic video model"
+    asset = {
+        "repo": "hf:Comfy-Org/Wan-2.1",
+        "filename": "synthetic-video.safetensors",
+        "browser_download_url": "https://huggingface.co/Comfy-Org/Wan-2.1/resolve/abc/synthetic-video.safetensors",
+        "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+        "size": len(payload),
+    }
+    calls = []
+
+    def fake_download(model_asset, destination, repo):
+        calls.append((model_asset, repo))
+        destination.write_bytes(payload)
+
+    monkeypatch.setattr(setup, "WAN21_VIDEO_MODELS", {"diffusion_model": asset})
+    monkeypatch.setattr(setup, "download_release_asset", fake_download)
+    assert setup.install_portable_video_models(tmp_path) == {"diffusion_model": asset["filename"]}
+    assert setup.install_portable_video_models(tmp_path) == {"diffusion_model": asset["filename"]}
+    assert len(calls) == 1
+    assert calls[0][1] == asset["repo"]
+    assert (tmp_path / asset["filename"]).read_bytes() == payload
+
+
+def test_embedded_media_preparation_preserves_saved_engine_and_verified_models(monkeypatch, tmp_path):
+    from scripts import prepare_embedded_models
+    from shared import embedded_model_setup
+    from autoyou_agents.media_generation_agent import engines
+
+    models_dir = tmp_path / "custom-models"
+    models_dir.mkdir()
+    saved = tmp_path / "video.json"
+    saved.touch()
+    custom_cli = tmp_path / "custom-sd-cli"
+    custom_cli.touch()
+    custom_image = "custom-image.safetensors"
+    custom_video = "custom-video.safetensors"
+    custom_vae = "custom-vae.safetensors"
+    custom_text = "custom-text.gguf"
+    for name in (custom_image, custom_video, custom_vae, custom_text):
+        (models_dir / name).touch()
+    current = {
+        "engine": "wan2gp",
+        "allow_model_downloads": True,
+        "sdcpp_cli": str(custom_cli),
+        "sdcpp_models_dir": str(models_dir),
+        "sdcpp_image_model": custom_image,
+        "sdcpp_video_model": custom_video,
+        "sdcpp_video_vae": custom_vae,
+        "sdcpp_video_text_encoder": custom_text,
+    }
+    installs = []
+    config_updates = []
+
+    def install_engine(engine, root, run_step):
+        installs.append(engine)
+        return {"sdcpp_cli": str(custom_cli), "sdcpp_models_dir": str(models_dir), "engine": engine}
+
+    monkeypatch.setattr(embedded_model_setup, "get_model_data_dir", lambda app_name="AutoYou": tmp_path / "models")
+    monkeypatch.setattr(media, "_wan2gp_config_path", lambda: saved)
+    monkeypatch.setattr(media, "get_wan2gp_config", lambda: current)
+    monkeypatch.setattr(media, "save_wan2gp_config", config_updates.append)
+    monkeypatch.setattr(setup, "install_native_engine", install_engine)
+    monkeypatch.setattr(setup, "install_portable_image_model", lambda path: "default-image.safetensors")
+    monkeypatch.setattr(setup, "install_portable_video_models", lambda path: {
+        "diffusion_model": "default-video.safetensors",
+        "vae": "default-vae.safetensors",
+        "text_encoder": "default-text.gguf",
+    })
+
+    result = prepare_embedded_models.prepare_media_models()
+
+    assert installs == ["sdcpp"]
+    assert result["media_engine"] == "stable-diffusion.cpp"
+    assert config_updates[0]["engine"] == "wan2gp"
+    assert config_updates[0]["allow_model_downloads"] is True
+    assert config_updates[0]["sdcpp_image_model"] == custom_image
+    assert config_updates[0]["sdcpp_video_model"] == custom_video
+    assert config_updates[0]["sdcpp_video_vae"] == custom_vae
+    assert config_updates[0]["sdcpp_video_text_encoder"] == custom_text
+
+
+def test_full_ollama_model_setup_refuses_to_touch_live_state_under_test_root(monkeypatch, tmp_path):
+    from shared import embedded_model_setup
+
+    monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(tmp_path))
+
+    with pytest.raises(RuntimeError, match="disabled while AUTOYOU_TEST_ROOT is set"):
+        embedded_model_setup.prepare_ollama_model(progress=lambda _message: None)
+
+    assert not (tmp_path / "ollama-install").exists()
 
 
 @pytest.mark.parametrize("media_type", ["image", "video"])

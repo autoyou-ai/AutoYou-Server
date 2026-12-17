@@ -5,6 +5,7 @@ using System.Net.Http.Json;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32;
 
 namespace AutoYouWindowsHost.Hosting;
 
@@ -641,6 +642,30 @@ internal sealed class BackendHostService : IDisposable
         {
             environmentVariables["AUTOYOU_PACKAGED_RESOURCES_ROOT"] = backendDirectory;
         }
+        else
+        {
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var modelDataRoot = ReadUserEnvironmentVariable("AUTOYOU_MODEL_DATA_DIR");
+            if (string.IsNullOrWhiteSpace(modelDataRoot))
+            {
+                modelDataRoot = Path.Combine(localAppData, "AutoYou", "models");
+            }
+
+            environmentVariables["AUTOYOU_MODEL_DATA_DIR"] = modelDataRoot;
+            var ollamaModels = ReadUserEnvironmentVariable("OLLAMA_MODELS");
+            if (!string.IsNullOrWhiteSpace(ollamaModels))
+            {
+                environmentVariables["OLLAMA_MODELS"] = ollamaModels;
+            }
+            var ttsModels = ReadUserEnvironmentVariable("AUTOYOU_TTS_MODEL_DIR");
+            environmentVariables["AUTOYOU_TTS_MODEL_DIR"] = string.IsNullOrWhiteSpace(ttsModels)
+                ? Path.Combine(modelDataRoot, "tts")
+                : ttsModels;
+            var ollamaModel = ReadUserEnvironmentVariable("OLLAMA_MODEL");
+            environmentVariables["OLLAMA_MODEL"] = string.IsNullOrWhiteSpace(ollamaModel)
+                ? "qwen4:35b-a3b"
+                : ollamaModel;
+        }
 
         var releaseMetadata = ReadReleaseProfileMetadata(backendDirectory);
         if (!string.IsNullOrWhiteSpace(releaseMetadata.ReleaseProfile))
@@ -705,6 +730,26 @@ internal sealed class BackendHostService : IDisposable
             {
                 environmentVariables["AUTOYOU_TV_FFPROBE"] = ffprobeExe;
             }
+        }
+    }
+
+    private static string? ReadUserEnvironmentVariable(string name)
+    {
+        var processValue = Environment.GetEnvironmentVariable(name);
+        if (!string.IsNullOrWhiteSpace(processValue))
+        {
+            return processValue;
+        }
+
+        try
+        {
+            using var userEnvironment = Registry.CurrentUser.OpenSubKey("Environment", writable: false);
+            var value = userEnvironment?.GetValue(name) as string;
+            return string.IsNullOrWhiteSpace(value) ? null : value;
+        }
+        catch
+        {
+            return null;
         }
     }
 

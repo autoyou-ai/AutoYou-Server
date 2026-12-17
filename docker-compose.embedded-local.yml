@@ -1,0 +1,15 @@
+# Copyright (c) 2026 OpenStorey LLC. All rights reserved.
+# Licensed under the AutoYou Source-Available License.
+# See LICENSE in the project root for license information.
+
+# Use alternate loopback ports when native AutoYou already occupies 8001/8067/8081/8481.
+services:
+  autoyou:
+    ports: !override
+      - "127.0.0.1:28001:8001"
+      - "127.0.0.1:28067:8067"
+      - "127.0.0.1:28081:8081"
+      - "127.0.0.1:28481:8481"
+  signal:
+    ports: !override
+      - "127.0.0.1:28082:8080"

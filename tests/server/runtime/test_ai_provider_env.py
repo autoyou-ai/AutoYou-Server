@@ -23,6 +23,12 @@ import ollama_service as ollama_service_module
 from ollama_service import OllamaService
 
 
+def test_default_wizard_model_honors_the_packaged_model_selection(monkeypatch):
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen4:35b-a3b")
+
+    assert server._pick_default_wizard_model() == "qwen4:35b-a3b"
+
+
 def test_apply_google_api_config_to_env_uses_config_as_source_of_truth(monkeypatch):
     original_config = server.STATE.config
 

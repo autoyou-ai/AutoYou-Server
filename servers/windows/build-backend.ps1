@@ -1590,7 +1590,8 @@ Invoke-CheckedCommand -FilePath $pythonExe -Arguments @(
     "pip>=26.1.2,<27",
     "setuptools>=84.2.1,<85",
     "wheel",
-    "nuitka",
+    # Pin compiler behavior so local and CI Windows builds use the same toolchain.
+    "nuitka==4.4.4",
     "ordered-set",
     "zstandard"
 )
@@ -1809,6 +1810,10 @@ $nuitkaCommonArguments = @(
     "--output-dir=$nuitkaOutputRoot",
     "--output-filename=AutoYou.exe",
     "--nofollow-import-to=tests",
+    # This setup helper and its media-agent imports are compiled into
+    # runtime_modules by build_packaged_runtime_modules.py and resolved there
+    # after the launcher configures its bundled import paths.
+    "--nofollow-import-to=shared.embedded_model_setup",
     # pystray loads its Win32 backend (_win32) via dynamic importlib call.
     "--include-package=pystray",
     "--include-package-data=pystray",
@@ -1829,6 +1834,43 @@ $nuitkaCommonArguments = @(
     }) + @(
     "$repoRoot\autoyou_app.py"
 )
+
+# Nuitka standalone mode follows imports by default, even with
+# --nofollow-imports. Most third-party Python packages are already copied to
+# Backend/runtime_site_packages and loaded after AutoYou configures its bundled
+# import paths. Excluding them from the launcher avoids compiling duplicate
+# dependency graphs (and leaves the runtime package set as the single source of
+# truth). Keep the launcher's immediate GUI dependencies embedded.
+$launcherEmbeddedImportRoots = [System.Collections.Generic.HashSet[string]]::new(
+    [System.StringComparer]::OrdinalIgnoreCase
+)
+foreach ($moduleName in @("PIL", "pystray", "six", "pythoncom", "pywintypes")) {
+    [void]$launcherEmbeddedImportRoots.Add($moduleName)
+}
+$launcherExcludedImportRoots = [System.Collections.Generic.SortedSet[string]]::new(
+    [System.StringComparer]::OrdinalIgnoreCase
+)
+foreach ($entry in Get-ChildItem -LiteralPath $sitePackagesRoot -Force -ErrorAction SilentlyContinue) {
+    $moduleName = $null
+    if ($entry.PSIsContainer) {
+        $moduleName = $entry.Name
+    } elseif ($entry.Name -match "^(?<module>[A-Za-z_][A-Za-z0-9_]*)\.py$") {
+        $moduleName = $Matches.module
+    } elseif ($entry.Name -match "^(?<module>[A-Za-z_][A-Za-z0-9_]*)\.(pyd|dll)$") {
+        $moduleName = $Matches.module
+    }
+    if (-not $moduleName -or $moduleName -notmatch "^[A-Za-z_][A-Za-z0-9_]*$") {
+        continue
+    }
+    if ($launcherEmbeddedImportRoots.Contains($moduleName) -or $moduleName -match "^win32") {
+        continue
+    }
+    [void]$launcherExcludedImportRoots.Add($moduleName)
+}
+foreach ($moduleName in $launcherExcludedImportRoots) {
+    $nuitkaCommonArguments += "--nofollow-import-to=$moduleName"
+}
+Write-Host "Excluding $($launcherExcludedImportRoots.Count) staged third-party module roots from the launcher compile."
 
 if ($NuitkaDiagnostics) {
     $nuitkaCommonArguments = @(
@@ -1899,6 +1941,17 @@ if (-not $compiledDist) {
 Remove-Item $finalBackendRoot -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $finalBackendRoot | Out-Null
 Copy-Item (Join-Path $compiledDist.FullName "*") $finalBackendRoot -Recurse -Force
+
+# Stable-ABI extension modules such as cryptography's _rust.pyd depend on
+# python3.dll. Nuitka stages python312.dll, but that does not satisfy the
+# generic stable-ABI import used by these wheels.
+$pythonStableAbiDll = Join-Path $pythonBasePrefix "python3.dll"
+if (-not (Test-Path -LiteralPath $pythonStableAbiDll -PathType Leaf)) {
+    throw "Expected Python stable ABI shim at '$pythonStableAbiDll'."
+}
+Copy-Item -LiteralPath $pythonStableAbiDll -Destination (Join-Path $finalBackendRoot "python3.dll") -Force
+Write-Host "Bundled Python stable ABI shim: $pythonStableAbiDll"
+
 if ($AllowUnresolvedCodecLicenses) {
     Set-Content -LiteralPath (Join-Path $finalBackendRoot "LOCAL-TEST-ONLY-UNRESOLVED-CODECS.txt") `
         -Value "Internal testing only. x264/x265 licensing is unresolved. Do not distribute this build."

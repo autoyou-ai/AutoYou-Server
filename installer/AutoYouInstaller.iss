@@ -69,6 +69,7 @@ Name: "custom"; Description: "Custom setup"; Flags: iscustom
 
 [Components]
 Name: "core"; Description: "AutoYou desktop"; Types: easy custom; Flags: fixed
+Name: "fullmodels"; Description: "Full local AI models (about 50 GB; requires an Internet connection)"; Types: easy custom
 Name: "pi"; Description: "Pi coding subagent (downloads the optional Pi runtime)"; Types: easy
 Name: "tv"; Description: "AutoYou TV & media streaming (configures FFmpeg for playback)"; Types: easy
 
@@ -78,14 +79,18 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 [Files]
 ; Include the entire published desktop distribution.
 Source: "{#MyDistDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "MODEL-LICENSES.txt"; DestDir: "{app}\Legal"; Flags: ignoreversion
 Source: "Setup-PiCoding.ps1"; DestDir: "{app}\Installer"; Components: pi; Flags: ignoreversion
 Source: "Setup-FFmpeg.ps1"; DestDir: "{app}\Installer"; Components: tv; Flags: ignoreversion
+Source: "Setup-FullModels.ps1"; DestDir: "{app}\Installer"; Components: fullmodels; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\AutoYou"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\AutoYou"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{group}\Download or repair local AI models"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -ExecutionPolicy Bypass -File ""{app}\Installer\Setup-FullModels.ps1"" -AppRoot ""{app}"""; WorkingDir: "{app}"; Components: fullmodels
 
 [Run]
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Description: "Download full local AI models (about 50 GB)"; StatusMsg: "Preparing local chat, voice, image, and video models..."; Parameters: "-NoLogo -NoProfile -ExecutionPolicy Bypass -File ""{app}\Installer\Setup-FullModels.ps1"" -AppRoot ""{app}"""; WorkingDir: "{app}"; Components: fullmodels; Flags: postinstall runasoriginaluser waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch AutoYou"; Flags: postinstall nowait skipifsilent
 
 [Code]

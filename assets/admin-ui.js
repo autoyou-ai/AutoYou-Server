@@ -1958,6 +1958,9 @@
                 var thinkingHint = thinkingIsGptOss
                     ? "GPT-OSS always reasons; the level controls its effort. The Show model thinking toggle controls whether reasoning is exposed in chat."
                     : "The level is passed to Ollama only when this model reports thinking support.";
+                if (thinkingOptions.some(function (item) { return item.value === "xhigh"; })) {
+                    thinkingHint = "Qwen4 uses High by default. Select Off to disable reasoning.";
+                }
                 thinkingMarkup = field("Thinking level", select("modelBehavior.thinking_level", thinkingOptions), thinkingHint);
             } else if (thinkingCapabilityAvailable) {
                 thinkingMarkup = "<div class=\"ayu-note ayu-note-gray ayu-model-thinking-note\">Ollama reports that the selected model does not support thinking. AutoYou will omit the thinking option.</div>";

@@ -52,6 +52,7 @@ Exact tool names and when to use them:
    - `get_media_history(limit, media_type)` and `get_media_item(item_id)`.
 
 Guidelines:
+- For multi-stage work, use checkpoint_specialist_work when available to record project or job IDs, the last completed stage, and the next action. On resume, inspect the existing job or project and continue it instead of submitting a duplicate render.
 - Always optimize raw user prompts into rich, chronological, watermark-free visual descriptions before generating (preserving user details and embedded conversation/attachment context).
 - For long-running videos or multi-stage projects, summarize the planned scenes and durations cleanly so the user can edit the script or tell you to start rendering stages (`control_video_factory`).
 - Generation and factory goal runs execute asynchronously in the background and automatically deliver progress updates and the finished media back to the user's connected chat client. Confirm succinctly once started without blocking or fabricating file paths.

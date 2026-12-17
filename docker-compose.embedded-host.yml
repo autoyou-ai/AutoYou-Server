@@ -1,0 +1,33 @@
+# Copyright (c) 2026 OpenStorey LLC. All rights reserved.
+# Licensed under the AutoYou Source-Available License.
+# See LICENSE in the project root for license information.
+
+# Uses the machine's native Ollama runtime, which is required for Apple Metal
+# and Windows AMD GPU acceleration. The model pull is sent through Ollama's API.
+# The media engine uses the portable CPU backend in this Linux container.
+services:
+  autoyou:
+    environment:
+      AI_PROVIDER: ollama
+      OLLAMA_API_BASE: ${OLLAMA_API_BASE:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen4:35b-a3b}
+      AUTOYOU_STT_MODEL: ${AUTOYOU_STT_MODEL:-base}
+      AUTOYOU_TTS_MODEL_DIR: /home/autoyou/.local/share/AutoYou/tts_models
+      AUTOYOU_PREPARE_MEDIA_MODELS: "1"
+    depends_on:
+      signal:
+        condition: service_started
+      host-ollama-model-pull:
+        condition: service_completed_successfully
+    entrypoint: ["python", "scripts/prepare_embedded_models.py"]
+    command: ["--start-server"]
+
+  host-ollama-model-pull:
+    image: ${AUTOYOU_SERVER_IMAGE:-autoyou-server-autoyou:latest}
+    entrypoint: ["python", "scripts/pull_ollama_model.py"]
+    command: ["${OLLAMA_MODEL:-qwen4:35b-a3b}"]
+    environment:
+      OLLAMA_API_BASE: ${OLLAMA_API_BASE:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: "no"

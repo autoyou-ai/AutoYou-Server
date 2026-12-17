@@ -31,6 +31,7 @@ from autoyou_agents.admin_agent.agent import (
     verify_admin_totp,
 )
 from autoyou_agents.shared_tools.datetime_tool import get_current_datetime, inject_realtime_datetime_into_request
+from autoyou_agents.shared_tools.agent_execution import continuing_specialist_work
 from shared.session_execution import create_text_llm_response, create_tool_call_llm_response
 
 __debug_provenance_x__ = "AUTOYOU-PROVENANCE-X-email-232c161409db8cdea303c8e3"
@@ -259,6 +260,10 @@ def _looks_like_file_request(user_text: str) -> bool:
 
 async def _files_before_model_callback(callback_context: Any, llm_request: Any) -> Any:
     inject_realtime_datetime_into_request(llm_request)
+    # A checkpoint can quote a previous operation. Let the model reconcile it
+    # with current state. Each filesystem tool still enforces the admin session.
+    if continuing_specialist_work(AGENT_NAME):
+        return None
     user_text = _extract_text_from_llm_request(llm_request)
     if not user_text:
         return None

@@ -1,0 +1,41 @@
+AutoYou Windows model download notices
+=====================================
+
+The optional full-model setup downloads these data files directly from their
+upstream providers. The weights are not included in the AutoYou installer.
+Review each upstream license before redistribution or use.
+
+Chat and image understanding
+- Qwen4-35B-A3B, pulled as qwen4:35b-a3b through Ollama.
+- Apache License 2.0.
+- https://huggingface.co/Qwen/Qwen4-35B-A3B
+- https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE
+
+Speech transcription
+- Whisper Base, multilingual, downloaded by Faster Whisper.
+- Apache License 2.0.
+- https://huggingface.co/openai/whisper-base
+
+Text to speech
+- Supertonic 3 multilingual voice model: OpenRAIL-M model license; MIT SDK.
+- https://huggingface.co/supertone-oss-archive/supertonic-3
+- https://huggingface.co/supertone-oss-archive/supertonic-3/blob/main/LICENSE
+
+Image generation
+- Stable Diffusion 1.5 checkpoint: CreativeML OpenRAIL-M.
+- https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5
+
+Video generation
+- Wan 2.1 T2V 1.3B and UMT5 encoder: Apache License 2.0.
+- https://huggingface.co/Comfy-Org/Wan-2.1
+- https://huggingface.co/city96/umt5-xxl-encoder-gguf
+
+Runtime
+- Ollama: MIT License.
+- https://github.com/ollama/ollama
+- stable-diffusion.cpp: MIT License.
+- https://github.com/leejet/stable-diffusion.cpp
+- The Windows system voice is provided by Windows and is not downloaded here.
+
+Model availability, tags, licenses, and sizes can change upstream. The setup
+records a model setup log under %LOCALAPPDATA%\AutoYou\setup.

@@ -88,7 +88,7 @@ from shared.media_messaging import (
     public_media_reply_metadata,
 )
 from shared.ollama_context_policy import build_context_compaction_policy, resolve_ollama_keep_alive
-from shared.ollama_capabilities import inspect_ollama_model_capabilities, resolve_ollama_think_option
+from shared.ollama_capabilities import inspect_ollama_model_capabilities, is_qwen4_model, resolve_ollama_think_option
 from shared.ollama_model_resolver import effective_ollama_model
 from shared.ollama_gateway import (
     OllamaConversationStore,
@@ -2257,7 +2257,8 @@ async def send_message_to_native_ollama(
     model = await get_ollama_model(settings["api_base"], settings["model"])
     behavior = settings["behavior"]
     capability = await inspect_ollama_capabilities(settings["api_base"], model)
-    thinking_enabled = resolve_ollama_thinking_enabled(behavior.get("show_thinking"))
+    qwen4 = is_qwen4_model(model, capability)
+    thinking_enabled = resolve_ollama_thinking_enabled(behavior.get("show_thinking"), qwen4=qwen4)
     thinking_level = resolve_ollama_thinking_level(behavior.get("thinking_level"))
     think = (
         resolve_ollama_think_option(
@@ -2266,7 +2267,7 @@ async def send_message_to_native_ollama(
             level=thinking_level,
             capabilities=capability,
         )
-        if capability.get("available")
+        if capability.get("available") or qwen4
         else thinking_enabled
     )
     media_options = {}
@@ -2293,8 +2294,9 @@ async def send_message_to_native_ollama(
         message=message,
         session_id=session_id,
         system_prompt=system_prompt,
-        options=resolve_ollama_gateway_options(behavior, settings["presets"], model),
+        options=resolve_ollama_gateway_options(behavior, settings["presets"], model, think=think, capabilities=capability),
         think=think,
+        preserve_thinking=qwen4,
         turn_id=str((metadata or {}).get("client_prompt_id") or ""),
         **media_options,
     )

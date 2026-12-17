@@ -5071,6 +5071,37 @@ async def _route_assistant_mode_turn(callback_context: Any, user_text: str, invo
     )
 
 
+def _route_specialist_resume(callback_context: Any, user_text: str, invocation_id: str) -> Any:
+    from autoyou_agents.shared_tools.agent_execution import (
+        RESUMING_SPECIALIST_KEY,
+        latest_resumable_work,
+        specialist_resume_request,
+        specialist_waiting_message,
+    )
+
+    parts = user_text.strip().split(maxsplit=1)
+    if not parts or parts[0].casefold() != "/resume":
+        return None
+    state = callback_context.state
+    work = latest_resumable_work(state)
+    if work is None:
+        return create_text_llm_response("There is no unfinished specialist task in this conversation.")
+    update = parts[1] if len(parts) == 2 else ""
+    if work["status"] == "waiting" and not update:
+        return create_text_llm_response(specialist_waiting_message(work))
+    target = work["specialist"]
+    if not _is_runtime_agent_enabled(target):
+        return _unavailable_agent_response(target)
+    _state_set(state, RESUMING_SPECIALIST_KEY, target)
+    _mark_tool_dispatched_for_invocation(state, invocation_id)
+    _set_root_last_routed_agent(state, target)
+    _state_set(state, _ROOT_INVOCATION_AGENT_STATE_KEY, target)
+    return _dispatch_specialist_tool_call(
+        target, {"request": specialist_resume_request(work, update)},
+        custom_metadata={"route_target": target, "route_reason": "specialist_checkpoint_resume"},
+    )
+
+
 async def _root_router_before_model_callback(callback_context: Any, llm_request: Any) -> Any:
     """Deterministic routing shortcuts that fire before the LLM.
 
@@ -5107,6 +5138,11 @@ async def _root_router_before_model_callback(callback_context: Any, llm_request:
         if tracked_inv != invocation_id:
             _state_set(callback_context.state, _ROOT_INVOCATION_ID_TRACKING_KEY, invocation_id)
             _state_set(callback_context.state, _ROOT_INVOCATION_AGENT_STATE_KEY, root_prompt.AGENT_NAME)
+
+    if not _already_dispatched_tool_in_invocation(callback_context.state, invocation_id):
+        resumed = _route_specialist_resume(callback_context, routing_user_text, invocation_id)
+        if resumed is not None:
+            return resumed
 
     # Seamless cross-agent handoff dispatch in AgentTool mode:
     # When agent_builder_agent, website_agent, or games_agent prepares a handoff
@@ -6392,6 +6428,8 @@ def initialize_root_agent():
 
         wrap_sub_agents_as_tools = AgentTool is not None and _provider_requires_explicit_agent_tools()
         two_stage_routing = wrap_sub_agents_as_tools and _two_stage_routing_enabled()
+        from autoyou_agents.shared_tools.agent_execution import DURABLE_SPECIALISTS
+
         _SPECIALIST_AGENT_TOOLS.clear()
         _SPECIALIST_AGENT_DESCRIPTIONS.clear()
         sub_agents = []
@@ -6402,7 +6440,10 @@ def initialize_root_agent():
             if agent_instance is not None:
                 if wrap_sub_agents_as_tools:
                     try:
-                        agent_tool = AgentTool(agent_instance)
+                        if agent_name in DURABLE_SPECIALISTS:
+                            agent_tool = AgentTool(agent_instance, durable_work=True)
+                        else:
+                            agent_tool = AgentTool(agent_instance)
                         runtime_name = str(getattr(agent_instance, "name", "") or "").strip()
                         if two_stage_routing and runtime_name:
                             # Held in the registry, reachable through the

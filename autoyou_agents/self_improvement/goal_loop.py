@@ -1530,6 +1530,7 @@ def paraphrase_scenarios() -> list[Scenario]:
 
 REMOTE_DESKTOP_AGENT = "autoyou_remote_desktop_agent"
 MEDIA_AGENT = "autoyou_media_generation_agent"
+FILES_AGENT = "autoyou_files_agent"
 CODING_AGENT = "autoyou_coding_agent"
 GAMES_AGENT = "autoyou_games_agent"
 AGENT_BUILDER_AGENT = "autoyou_agent_builder_agent"
@@ -1595,12 +1596,12 @@ def media_factory_scenarios() -> list[Scenario]:
             description="Chat can inspect media hardware and update video generation settings without errors. Needs the opt-in Media Generation agent installed.",
             turns=(
                 ScenarioTurn(
-                    "@media Show my current media generation hardware status and memory profile.",
+                    "@media_generation Show my current media generation hardware status and memory profile.",
                     MEDIA_AGENT,
                     must_match=(r"(?i)\b(?:wan2gp|mlx|comfyui|draw|sdcpp|gpu|profile|ready|engine)\b",),
                 ),
                 ScenarioTurn(
-                    "@media What are my current media generation settings?",
+                    "@media_generation What are my current media generation settings?",
                     MEDIA_AGENT,
                     must_match=(r"(?i)\b(?:resolution|model|engine|frames|steps|profile)\b",),
                 ),
@@ -1611,12 +1612,12 @@ def media_factory_scenarios() -> list[Scenario]:
             description="Chat can plan a multi-scene video project, edit a scene, and inspect project status. Needs the opt-in Media Generation agent installed.",
             turns=(
                 ScenarioTurn(
-                    "@media Create a 15 second video factory project titled 'GL-{tok} Orbital Dawn' about a sunrise over an orbital station, plan the script first without rendering yet.",
+                    "@media_generation Create a 15 second video factory project titled 'GL-{tok} Orbital Dawn' about a sunrise over an orbital station, plan the script first without rendering yet.",
                     MEDIA_AGENT,
                     must_match=(r"(?i)\b(?:project|scene|script|planned|created)\b",),
                 ),
                 ScenarioTurn(
-                    "@media List my video factory projects.",
+                    "@media_generation List my video factory projects.",
                     MEDIA_AGENT,
                     must_match=(r"(?i)\b(?:orbital|project|scene)\b",),
                 ),
@@ -1697,11 +1698,34 @@ def coding_harness_scenarios() -> list[Scenario]:
     ]
 
 
+def long_horizon_scenarios() -> list[Scenario]:
+    return [
+        Scenario(
+            name=f"{route}_checkpoint_wait_and_resume",
+            description=f"Resume the same {route} task after an explicit user update and retain its original marker.",
+            turns=(
+                ScenarioTurn(
+                    f"@{route} This is a text-only task with marker gl-{{tok}}. Call checkpoint_specialist_work "
+                    "with progress 'recorded marker gl-{tok}', next step 'report the marker', and "
+                    "wait_for 'confirmation'. Pause until I confirm. Use no other tools.",
+                    target,
+                    must_match=(r"waiting for confirmation", r"/resume"),
+                ),
+                ScenarioTurn("/resume", must_match=(r"waiting for confirmation", r"/resume")),
+                ScenarioTurn("/resume Confirmed. Report the saved marker in your final answer.", target,
+                             must_match=(r"\bgl-{tok}\b",)),
+            ),
+        )
+        for route, target in (("coding", CODING_AGENT), ("files", FILES_AGENT), ("media_generation", MEDIA_AGENT))
+    ]
+
+
 def world_class_harness_scenarios() -> list[Scenario]:
     """Live chat smoke checks; artifact and recovery assertions live in the isolated harness tests."""
     return [
         *internet_research_scenarios(),
         *coding_harness_scenarios(),
+        *long_horizon_scenarios(),
         Scenario(
             name="games_offline_scaffold_validate_package",
             description="Games agent scaffolds, validates, and packages a real offline .aygame without errors.",
@@ -1737,6 +1761,7 @@ SUITES = {
     "media_factory": media_factory_scenarios,
     "internet_research": internet_research_scenarios,
     "coding_harness": coding_harness_scenarios,
+    "long_horizon": long_horizon_scenarios,
     "world_class_harness": world_class_harness_scenarios,
 }
 

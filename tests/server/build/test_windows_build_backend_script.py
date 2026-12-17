@@ -80,3 +80,30 @@ def test_windows_backend_build_waits_for_gui_import_smoke_and_skips_stdlib_site_
         '        } -CaptureOutput | Out-Null'
     ) in text.replace("\r\n", "\n")
     assert 'Copy-DirectoryContents -Source $stdlibRoot -Destination $runtimeStdlibRoot -ExcludeDirectories @("site-packages"' in text
+
+
+def test_windows_backend_bundles_the_python_stable_abi_shim():
+    text = BUILD_SCRIPT.read_text(encoding="utf-8")
+
+    assert '$pythonStableAbiDll = Join-Path $pythonBasePrefix "python3.dll"' in text
+    assert 'Destination (Join-Path $finalBackendRoot "python3.dll")' in text
+
+
+def test_windows_installer_uses_supported_postinstall_model_setup_flags():
+    installer = (REPO_ROOT / "installer" / "AutoYouInstaller.iss").read_text(encoding="utf-8")
+
+    assert "Setup-FullModels.ps1" in installer
+    assert "Flags: postinstall runasoriginaluser waituntilterminated" in installer
+    assert "ignoreexitcode" not in installer
+
+
+def test_unofficial_windows_installer_uses_short_payload_paths():
+    package_script = (REPO_ROOT / "servers" / "windows" / "package-unofficial.ps1").read_text(encoding="utf-8")
+
+    assert '$shortPayloadRoot = Join-Path $userProfileRoot ("AYPKG-" + [guid]::NewGuid()' in package_script
+    assert '"/DMyDistDir=$resolvedShortPayloadRoot"' in package_script
+    assert 'Join-Path $serverRoot "scripts\\copy_payload_fast.py"' in package_script
+    assert "--show-superproject-working-tree" in package_script
+    assert "$profile.commit -ne $source.serverCommit" in package_script
+    assert "verify_backend_hardening.py" in package_script
+    assert 'Remove-Item -LiteralPath $resolvedShortPayloadRoot -Recurse -Force' in package_script

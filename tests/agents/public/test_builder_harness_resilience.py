@@ -459,6 +459,112 @@ def test_event_cache_keeps_request_and_call_group_while_persisted_checkpoints_gr
     assert events[:2] == [goal, call]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("specialist", ["synthetic", "files_agent", "media_generation_agent"])
+async def test_specialist_waits_for_local_resume_after_database_reopen(tmp_path, monkeypatch, specialist):
+    from google.adk.agents import Agent
+    from google.adk.agents.invocation_context import InvocationContext
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.sessions import DatabaseSessionService
+    from google.adk.tools import ToolContext
+    from google.genai import types
+    from autoyou_agents import agent as root_agent_module
+    from autoyou_agents.shared_tools.agent_execution import (
+        DURABLE_SPECIALISTS, CheckpointedAgentTool, latest_resumable_work,
+    )
+
+    class SpecialistModel(BaseLlm):
+        model: str = "synthetic-durable-specialist"
+        requests: list[str] = []
+
+        async def generate_content_async(self, llm_request, stream=False):
+            request = llm_request.contents[-1].parts[0].text
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                part = types.Part.from_function_call(name="checkpoint_specialist_work", args={
+                    "progress": "Located marker reserved-fixture", "next_step": "Report the marker", "wait_for": "confirmation",
+                })
+            else:
+                part = types.Part(text="Reported reserved-fixture")
+            yield LlmResponse(content=types.Content(role="model", parts=[part]))
+
+    model = SpecialistModel()
+    if specialist == "files_agent":
+        from autoyou_agents.files_agent import agent as files
+
+        child = files.create_files_agent(model)
+    elif specialist == "media_generation_agent":
+        from autoyou_agents.media_generation_agent import agent as media
+
+        monkeypatch.setattr(media, "_start_media_notification_monitor", lambda: None)
+        child = media.create_media_generation_agent(model)
+    else:
+        child = Agent(name="synthetic_worker", model=model)
+    tool = CheckpointedAgentTool(child, durable_work=specialist == "synthetic" or specialist in DURABLE_SPECIALISTS)
+    parent = Agent(name="synthetic_root", model=model, tools=[tool])
+    monkeypatch.setattr(root_agent_module, "_is_runtime_agent_enabled", lambda name: name == child.name)
+    monkeypatch.setattr(root_agent_module, "_SPECIALIST_AGENT_TOOLS", {})
+    url = f"sqlite+aiosqlite:///{tmp_path / 'work.sqlite3'}"
+
+    def context(service, session, invocation_id):
+        return ToolContext(invocation_context=InvocationContext(
+            invocation_id=invocation_id, session=session, session_service=service, agent=parent,
+        ))
+
+    service = DatabaseSessionService(db_url=url)
+    try:
+        session = await service.create_session(app_name="synthetic", user_id="operator", session_id="work")
+        reply = await tool.run_async(args={"request": "Find marker reserved-fixture"},
+                                     tool_context=context(service, session, "synthetic-first"))
+        assert "Waiting for confirmation" in reply
+    finally:
+        await service.close()
+
+    reopened = DatabaseSessionService(db_url=url)
+    try:
+        restored = await reopened.get_session(app_name="synthetic", user_id="operator", session_id="work")
+        resumed_context = context(reopened, restored, "synthetic-resume")
+        assert latest_resumable_work(restored.state)["progress"] == "Located marker reserved-fixture"
+        reply = await tool.run_async(args={"request": "Continue anyway"}, tool_context=resumed_context)
+        assert "Waiting for confirmation" in reply and len(model.requests) == 1
+        waiting = root_agent_module._route_specialist_resume(resumed_context, "/resume", "synthetic-resume")
+        assert "Waiting for confirmation" in waiting.content.parts[0].text
+        action = root_agent_module._route_specialist_resume(resumed_context, "/resume confirmed", "synthetic-resume")
+        call = action.content.parts[0].function_call
+        assert call.name == child.name
+        assert "Located marker reserved-fixture" in call.args["request"] and "confirmed" in call.args["request"]
+        # Re-parsing the saved prompt as a fresh command could duplicate work.
+        if specialist == "files_agent":
+            monkeypatch.setattr(files, "_try_parse_file_op", lambda text: pytest.fail("replayed file request"))
+        elif specialist == "media_generation_agent":
+            monkeypatch.setattr(media, "_looks_like_generation_request", lambda text: pytest.fail("replayed render"))
+        assert await tool.run_async(args=call.args, tool_context=resumed_context) == "Reported reserved-fixture"
+        completed = await reopened.get_session(app_name="synthetic", user_id="operator", session_id="work")
+        assert latest_resumable_work(completed.state) is None
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_files_auth_reply_does_not_become_a_resumable_task(monkeypatch):
+    from google.adk.tools import AgentTool
+    from autoyou_agents.files_agent.agent import create_files_agent
+    from autoyou_agents.shared_tools.agent_execution import CheckpointedAgentTool, latest_resumable_work
+
+    async def verify(self, *, args, tool_context):
+        return "verification handled"
+
+    monkeypatch.setattr(AgentTool, "run_async", verify)
+    child = create_files_agent("synthetic")
+    tool = CheckpointedAgentTool(child, durable_work=True)
+    saved = {"specialist": child.name, "status": "waiting", "wait_for": "confirmation"}
+    context = SimpleNamespace(state={f"_autoyou_specialist_work_{child.name}": saved})
+    assert await tool.run_async(args={"request": "OTP 000000"}, tool_context=context) == "verification handled"
+    assert latest_resumable_work(context.state) is saved
+    assert "000000" not in json.dumps(context.state)
+
+
 def test_site_feed_redirect_cannot_reach_a_private_address(monkeypatch):
     from autoyou_agents.internet_agent import search_providers
     from shared import url_safety

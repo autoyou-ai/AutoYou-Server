@@ -76,7 +76,7 @@ def test_the_agent_model_is_sized_to_the_gpu_and_kept_loaded(auto_sizing, monkey
 
     created = []
     monkeypatch.setattr(model_config, "LiteLlm", lambda model, api_base, **kwargs: created.append(kwargs))
-    monkeypatch.setattr(model_config, "get_litellm_behavior_kwargs", lambda: {})
+    monkeypatch.setattr(model_config, "get_litellm_behavior_kwargs", lambda **_: {})
     monkeypatch.setattr(model_config, "_load_model_behavior_config", lambda: {})
 
     model_config._configure_ollama_model(Service())
@@ -85,6 +85,41 @@ def test_the_agent_model_is_sized_to_the_gpu_and_kept_loaded(auto_sizing, monkey
     assert created[0]["keep_alive"] == "30m"
     # The server's own callers (warm start, gateway, probes) read the same window.
     assert policy.resolve_context_window("synthetic-test:8b") == (32768, "gpu_estimate:test")
+
+
+@pytest.mark.parametrize(("level", "think", "temperature", "top_p", "presence_penalty"), [
+    (None, "high", 1.0, 0.95, 0.0),
+    ("xhigh", "xhigh", 1.0, 0.95, 0.0),
+    ("off", False, 0.7, 0.80, 1.5),
+])
+def test_qwen4_agent_and_gateway_use_the_same_sampling(monkeypatch, level, think, temperature, top_p, presence_penalty):
+    from shared.ollama_gateway import resolve_ollama_gateway_options
+
+    model = "qwen4:35b-a3b"
+    behavior = {"mode": "accurate", "thinking_level": level, "num_ctx": 16384, "show_thinking": False}
+    monkeypatch.setenv("OLLAMA_MODEL", model)
+    for name in ("AUTOYOU_OLLAMA_THINKING", "OLLAMA_THINKING", "OLLAMA_THINK"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(model_config, "_load_model_behavior_config", lambda: behavior)
+
+    class Service:
+        client = SimpleNamespace(show=lambda _: {"capabilities": ["thinking"], "details": {"family": "qwen4exp"}})
+
+        def is_available(self):
+            return True
+
+        def list_models(self):
+            return [model]
+
+    monkeypatch.setattr(model_config, "LiteLlm", lambda **kwargs: kwargs)
+    agent_options = model_config._configure_ollama_model(Service())
+    assert agent_options["think"] == think
+    assert agent_options["allowed_openai_params"] == ["presence_penalty"]
+    gateway_options = resolve_ollama_gateway_options(behavior, model_config._MODE_PRESETS_BASE, model, think=think)
+    expected = dict(temperature=temperature, top_p=top_p, top_k=20, min_p=0.0,
+                    presence_penalty=presence_penalty, repeat_penalty=1.0, num_ctx=16384)
+    assert {key: agent_options[key] for key in expected} == gateway_options == expected
+    assert policy.estimate_model_size_billions(model) == 35
 
 
 def test_a_memory_error_shrinks_the_window_for_every_later_call(auto_sizing, monkeypatch):

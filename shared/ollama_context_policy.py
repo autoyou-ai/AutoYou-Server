@@ -41,7 +41,8 @@ except Exception:  # pragma: no cover - optional dependency in some builds
 logger = logging.getLogger(__name__)
 
 
-_MODEL_SIZE_PATTERN = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*b(?![a-z])", re.IGNORECASE)
+# MoE tags can end in the active parameter count, for example 35b-a3b.
+_MODEL_SIZE_PATTERN = re.compile(r"(?<!-a)(?<!\d)(\d+(?:\.\d+)?)\s*b(?![a-z])", re.IGNORECASE)
 
 
 def get_total_system_ram_gb() -> Optional[float]:

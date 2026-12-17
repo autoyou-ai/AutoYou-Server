@@ -77,6 +77,43 @@ async def test_incomplete_ollama_response_does_not_enter_conversation(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_native_qwen4_replays_thinking_only_to_the_same_backend(monkeypatch):
+    posts = []
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def json(self):
+            return {"done": True, "message": {"content": "answer", "thinking": "synthetic trace"}}
+
+        def post(self, _url, *, json):
+            posts.append(copy.deepcopy(json))
+            return self
+
+    async def get_model(_base, model):
+        return model
+
+    monkeypatch.setattr(ollama_gateway, "get_ollama_model", get_model)
+    monkeypatch.setattr(ollama_gateway.aiohttp, "ClientSession", lambda **_: Response())
+    kwargs = dict(store=ollama_gateway.OllamaConversationStore(), ollama_api="http://127.0.0.1:11434",
+                  model="qwen4:35b-a3b", session_id="synthetic-session", think="high", preserve_thinking=True)
+    reply = await ollama_gateway.call_ollama_with_history(message="first", **kwargs)
+    assert reply["response"] == "answer"
+    assert "thinking" not in reply
+    await ollama_gateway.call_ollama_with_history(message="second", **kwargs)
+    assert posts[-1]["messages"][2] == {"role": "assistant", "content": "answer", "thinking": "synthetic trace"}
+    for overrides in ({"think": False}, {"ollama_api": "http://127.0.0.1:11435"}):
+        await ollama_gateway.call_ollama_with_history(message="follow-up", **{**kwargs, **overrides})
+        assert all("thinking" not in message for message in posts[-1]["messages"])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("provider", "sender_name", "result", "expected_name"),
     (

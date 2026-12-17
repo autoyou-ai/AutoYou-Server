@@ -1,0 +1,19 @@
+# Copyright (c) 2026 OpenStorey LLC. All rights reserved.
+# Licensed under the AutoYou Source-Available License.
+# See LICENSE in the project root for license information.
+
+# Linux Docker Engine only. Docker Desktop on Windows does not pass AMD GPUs
+# through to Linux containers; use the Windows Ollama host runtime there.
+services:
+  ollama:
+    image: ollama/ollama:rocm
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+  autoyou:
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${AUTOYOU_VIDEO_GID:-44}"
+      - "${AUTOYOU_RENDER_GID:-109}"

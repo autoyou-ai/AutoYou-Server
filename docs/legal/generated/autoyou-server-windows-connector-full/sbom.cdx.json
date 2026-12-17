@@ -4184,7 +4184,7 @@
         "value": "Not a resolved environment or an inspected release artifact."
       }
     ],
-    "timestamp": "2026-12-13T17:06:13+00:00",
+    "timestamp": "2026-12-17T21:21:03+00:00",
     "tools": [
       {
         "name": "generate_release_legal_artifacts.py",
@@ -4193,7 +4193,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:9dc7e1b8-5072-4b0a-890c-bbcb5fc517a2",
+  "serialNumber": "urn:uuid:5f1186d3-b48b-47d6-8efd-0a5eeed5a1b0",
   "specVersion": "1.5",
   "version": 1
 }

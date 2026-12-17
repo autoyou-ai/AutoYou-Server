@@ -53,6 +53,49 @@ the build as unofficial, retain required notices, and satisfy the licenses of
 everything actually bundled. A local build does not receive OpenStorey's
 signing identity, endorsement, or support commitment.
 
+## Self-distributable Windows installer
+
+From the AutoYou-Server checkout, run:
+
+```powershell
+.\servers\windows\package-unofficial.ps1
+```
+
+This builds the native Windows x64 tray app and backend with the full connector
+profile, audits the packaged backend, and compiles an unsigned Inno Setup
+installer. The outputs are:
+
+```text
+servers/windows/dist/unofficial/AutoYouSetup-win-x64-unofficial.exe
+servers/windows/dist/unofficial/SHA256SUMS.txt
+servers/windows/dist/unofficial/BUILD-MANIFEST.json
+```
+
+The Easy Setup choice downloads the full local model set after app installation:
+Qwen4 35B A3B through Ollama, multilingual Whisper Base, Supertonic 3, Stable
+Diffusion 1.5, and Wan 2.1 T2V 1.3B with its UMT5 encoder. It needs an Internet
+connection and about 50 GB of free storage. Qwen4 is a 37 GB text and image model;
+64 GB of system RAM is recommended for useful local inference. Windows system
+voices come from Windows. Model names, upstream licenses, and links are in
+`Legal\MODEL-LICENSES.txt` after installation.
+
+Other downloaded models use `%LOCALAPPDATA%\AutoYou\models`. Ollama keeps its
+model store in its normal per-user location, `%USERPROFILE%\.ollama\models`, so
+an existing Ollama installation can be reused. To put those stores on another
+drive, set these user environment variables before setup:
+
+```powershell
+[Environment]::SetEnvironmentVariable("AUTOYOU_MODEL_DATA_DIR", "D:\AutoYou\Models", "User")
+[Environment]::SetEnvironmentVariable("OLLAMA_MODELS", "D:\AutoYou\Models\Ollama", "User")
+```
+
+If setup is skipped or a download fails, run **Download or repair local AI
+models** from the AutoYou Start menu folder. The installer and model downloader
+are unsigned local builds. This Windows x64 installer is not a macOS or Linux
+package. Windows GPU acceleration depends on the local driver and backend; the
+image/video engine uses Vulkan when the Windows Vulkan runtime is available and
+falls back to CPU otherwise.
+
 ## Official release tools
 
 Release configuration, archive, installer, signing, and MSIX workflows have

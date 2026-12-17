@@ -40,6 +40,24 @@ def test_main_routes_private_desktop_mode_without_starting_server(monkeypatch, t
     assert calls == ["desktop"]
 
 
+def test_main_routes_model_preload_to_setup_without_starting_tray_or_server(monkeypatch, tmp_path):
+    from shared import embedded_model_setup
+
+    monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(tmp_path))
+    monkeypatch.setattr(autoyou_app, "APP_ROOT", tmp_path)
+    monkeypatch.setattr(autoyou_app, "_configure_runtime_import_paths", lambda _root: None)
+    monkeypatch.setattr(autoyou_app, "_configure_packaged_multiprocessing_spawn", lambda: None)
+    monkeypatch.setattr(autoyou_app, "_patch_dotenv_for_packaged_runtime", lambda: None)
+    monkeypatch.setattr(autoyou_app, "_default_adk_agent_dir", lambda: str(tmp_path))
+    calls = []
+    monkeypatch.setattr(embedded_model_setup, "run_full_model_setup_cli", lambda: calls.append("models") or 0)
+    monkeypatch.setattr(autoyou_app, "run_server_mode", lambda: calls.append("server"))
+    monkeypatch.setattr(autoyou_app, "TrayApp", lambda: (_ for _ in ()).throw(AssertionError("tray started")))
+
+    assert autoyou_app.main(["--preload-models"]) == "model-setup"
+    assert calls == ["models"]
+
+
 def test_ai_agent_server_enables_secure_storage_before_importing_server(monkeypatch, tmp_path):
     calls = []
     state = {"secure_storage_enabled": False}

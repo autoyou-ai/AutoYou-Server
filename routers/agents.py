@@ -19,8 +19,18 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from shared.http_errors import connection_error_text, internal_error_message
-from shared.ollama_capabilities import THINKING_LEVELS
-from shared.ollama_gateway import probe_ollama, reset_ollama_model_cache
+from shared.ollama_capabilities import (
+    CONFIGURABLE_THINKING_LEVELS,
+    is_qwen4_model,
+    resolve_ollama_sampling_preset,
+    resolve_ollama_think_option,
+)
+from shared.ollama_gateway import (
+    probe_ollama,
+    reset_ollama_model_cache,
+    resolve_ollama_thinking_enabled,
+    resolve_ollama_thinking_level,
+)
 from shared.odysseus_gateway import probe_odysseus, reset_odysseus_cache
 
 __debug_provenance_a__ = "AUTOYOU-PROVENANCE-A-schedule-a8b9cd0a195d9bffe3078258"
@@ -729,19 +739,7 @@ def register_routes(
         root_cfg = server.STATE.config or server._default_config()
         cfg = root_cfg.get("model_behavior", {})
         mode = cfg.get("mode", "accurate")
-        preset = modes.get(mode, modes["none"])
-        # Merge advanced overrides (non-None values) on top of preset
-        resolved = dict(preset["params"])
-        for key in ("temperature", "top_p", "top_k", "repeat_penalty", "num_ctx"):
-            val = cfg.get(key)
-            if val is not None:
-                try:
-                    resolved[key] = float(val) if key != "num_ctx" else int(val)
-                except (TypeError, ValueError):
-                    pass
         effective_num_ctx, effective_num_ctx_source = server._resolve_effective_behavior_num_ctx(cfg)
-        if effective_num_ctx is not None:
-            resolved["num_ctx"] = effective_num_ctx
         selected_model = str(root_cfg.get("ollama", {}).get("model") or "").strip()
         thinking_capability: Dict[str, Any] = {
             "name": selected_model,
@@ -780,6 +778,30 @@ def register_routes(
                         break
             except Exception as exc:
                 thinking_capability["capability_error"] = connection_error_text(exc)
+            if is_qwen4_model(selected_model, thinking_capability):
+                think = resolve_ollama_think_option(
+                    selected_model,
+                    resolve_ollama_thinking_enabled(cfg.get("show_thinking"), qwen4=True),
+                    level=resolve_ollama_thinking_level(cfg.get("thinking_level")),
+                    capabilities=thinking_capability,
+                )
+                for name, settings in modes.items():
+                    settings["params"] = resolve_ollama_sampling_preset(
+                        settings["params"], mode=name, qwen4=True, think=think
+                    )
+                modes["accurate"]["description"] = "Uses the Qwen4 recommended sampling for the selected thinking level."
+
+        preset = modes.get(mode, modes["none"])
+        resolved = dict(preset["params"])
+        for key in ("temperature", "top_p", "top_k", "repeat_penalty", "num_ctx"):
+            val = cfg.get(key)
+            if val is not None:
+                try:
+                    resolved[key] = float(val) if key != "num_ctx" else int(val)
+                except (TypeError, ValueError):
+                    pass
+        if effective_num_ctx is not None:
+            resolved["num_ctx"] = effective_num_ctx
         return {
             "mode": mode,
             "label": preset["label"],
@@ -842,12 +864,12 @@ def register_routes(
                 normalized_thinking_level = str(raw_thinking_level or "").strip().lower()
                 if normalized_thinking_level in {"", "auto", "default"}:
                     mb["thinking_level"] = None
-                elif normalized_thinking_level not in THINKING_LEVELS:
+                elif normalized_thinking_level not in CONFIGURABLE_THINKING_LEVELS:
                     return JSONResponse(
                         status_code=400,
                         content={
                             "success": False,
-                            "error": f"Invalid thinking_level. Valid values: auto, {', '.join(THINKING_LEVELS)}",
+                            "error": f"Invalid thinking_level. Valid values: auto, {', '.join(CONFIGURABLE_THINKING_LEVELS)}",
                         },
                     )
                 else:

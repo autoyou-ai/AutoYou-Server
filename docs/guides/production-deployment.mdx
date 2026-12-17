@@ -56,6 +56,64 @@ for the model and first-chat task.
 
 Build arguments let you leave out optional components, for example `AUTOYOU_INCLUDE_COGNEE=0` and `AUTOYOU_INCLUDE_TUNING=0`.
 
+### Embedded Ollama option
+
+To run Ollama beside AutoYou and pull the configured model on first startup, copy `docker.env.example` to `.env.docker`, replace `AUTOYOU_SERVER_PASSWORD`, then start Compose with both files:
+
+```bash
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.embedded.yml up --build
+```
+
+When native AutoYou already uses the default ports, append `-f docker-compose.embedded-local.yml` to use loopback ports `28001`, `28067`, `28081`, `28481`, and `28082` for the Docker stack.
+
+To start from a prebuilt multi-architecture OCI archive, load the platform for the current Docker host first. Use `linux/amd64` for Intel or AMD x64 systems and `linux/arm64` for Apple Silicon or ARM64 systems such as DGX Spark:
+
+```bash
+docker image load --input path/to/autoyou-server.oci.tar --platform linux/amd64
+# On an ARM64 host, use this platform instead:
+# docker image load --input path/to/autoyou-server.oci.tar --platform linux/arm64
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.embedded.yml -f docker-compose.embedded-local.yml up --no-build -d
+```
+
+The archive contains the AutoYou application image. Compose still pulls the Ollama image and prepares model weights into persistent volumes on first startup. Use the matching GPU overlay from the next section when the host supports it.
+
+To create a single ZIP bundle with the OCI archive, Compose files, license notices, and Windows/macOS/Linux installers, run:
+
+```bash
+python scripts/package_embedded_docker.py --image-archive path/to/autoyou-server.oci.tar --output path/to/autoyou-all-in-one.zip
+```
+
+The bundle installers load the matching CPU architecture, prompt for a server password, start Compose without rebuilding, and wait for the local service. First-run model downloads still require internet access and persistent Docker storage.
+
+The default model is `qwen4:35b-a3b`. Set `OLLAMA_MODEL` in `.env.docker` to choose another Ollama library tag. The model download is stored in the persistent `ollama-data` volume and runs before AutoYou starts. This is install-time model provisioning, not a 36 GB model baked into the portable application image. Keep enough disk space for the weights and model runtime.
+
+The embedded profile also prepares the multilingual faster-whisper model selected by `AUTOYOU_STT_MODEL` (default `base`), the pinned Supertonic 3 multilingual TTS model, and `espeak-ng` as the system voice. It builds the portable stable-diffusion.cpp engine and stores checksum-verified SD 1.5 image weights and Wan 2.1 T2V 1.3B video weights in the persistent `autoyou-data` volume. The video bundle includes its VAE and quantized UMT5 text encoder. These weights download during first setup rather than being copied into the app image.
+
+For Apple Metal on macOS or Windows AMD acceleration through a native Ollama install, use the host-Ollama overlay. It downloads the selected model through the host Ollama API, then starts AutoYou with that same host runtime:
+
+```bash
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.embedded-host.yml up --build
+```
+
+The host Ollama service must already be running and reachable at `OLLAMA_API_BASE`. The Compose network uses `host.docker.internal`; this was verified from the current Windows Docker Desktop host.
+
+Select a GPU overlay only on a matching Linux Docker host:
+
+```bash
+# NVIDIA GPU on Docker Desktop for Windows with WSL 2, Linux, or DGX Spark
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.embedded.yml -f docker-compose.embedded-nvidia.yml up --build
+
+# AMD ROCm on native Linux Docker Engine
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.embedded.yml -f docker-compose.embedded-amd.yml up --build
+
+# Intel or AMD Vulkan on native Linux Docker Engine
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.embedded.yml -f docker-compose.embedded-vulkan.yml up --build
+```
+
+GPU passthrough depends on the host platform and driver. Docker Desktop for Windows passes Linux-container GPUs through for NVIDIA, not AMD. For Windows AMD and macOS, use the host-Ollama overlay to pull the language model into the native Ollama runtime. The host overlay also works with Intel CPU or GPU when native Ollama is installed. A Linux container cannot use Apple's Metal GPU, so the Docker image-generation engine runs on CPU there. For Intel/AMD Linux, the Vulkan overlay requires a working host Vulkan driver, `/dev/dri`, and matching video/render group IDs when the defaults differ. The AMD overlay uses ROCm for Ollama and Vulkan for the portable media engine. The NVIDIA overlay requires a working NVIDIA Container Toolkit or supported Docker Desktop GPU-PV setup.
+
+The app image is multi-architecture for Linux AMD64 and ARM64 and prepares one portable image/video engine and model set on first startup. Vulkan acceleration is available on Linux hosts when the matching overlay and driver are installed; other Docker hosts use the portable CPU path for image and video generation. Native Windows AMD, Apple Metal, and host-specific GPU engines remain available through the desktop AutoYou runtime. One Linux container cannot pass Apple Metal through or use every host's CUDA, ROCm, and Vulkan stack with one binary. Keep `8001` bound to loopback unless you have deliberately configured a protected TLS route.
+
 ---
 
 ## 3. systemd (Linux)

@@ -301,6 +301,16 @@ class RuntimeModulePlan:
 
 
 def _is_skipped_path(relative_path: Path) -> bool:
+    # This nested package is a locally installed media engine, not AutoYou
+    # source. It can contain the operator's full Wan2GP checkout and generated
+    # media output, so exclude the whole subtree from both module and asset
+    # discovery.
+    if relative_path.parts[:3] == (
+        "autoyou_agents",
+        "media_generation_agent",
+        "media_generation_agent",
+    ):
+        return True
     if relative_path.parts[:1] == ("autoyou_agents",) and (
         _is_agent_runtime_data_path(relative_path)
         or (relative_path.suffix == ".py" and "desktop_assets" in relative_path.parts)

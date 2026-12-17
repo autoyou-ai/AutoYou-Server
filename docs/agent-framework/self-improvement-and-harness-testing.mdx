@@ -59,6 +59,18 @@ python -m autoyou_agents.self_improvement.goal_loop \
 
 Finish the runtime's normal setup and agreement review in the admin app before enabling automatic repair. The repair mode requires an authenticated local development runtime and a Git checkout. The harness compares files before and after the repair request. A successful agent-only edit reloads the agent worker and runs the same checks in a fresh session. A missing edit, failed reload, checkout revision change, or edit outside `autoyou_agents/` leaves a report for review.
 
+### Pause and resume specialist work locally
+
+Coding, Website, Agent Builder, CLI, App Builder, Files, and Media Generation can save progress and a next step when routed as specialist tools. The checkpoint lives in the same local ADK session store as the conversation. If a specialist pauses for input, send `/resume` followed by the update in that conversation. After an interrupted run, `/resume` continues the most recent unfinished task.
+
+Files still requires an active admin session for filesystem access. Use the regular verification flow for one-time codes. Address Media Generation with `@media_generation` because `@media` can select the media library. Media Factory keeps its own render and scene state. Use the project's pause, resume, and cancel controls for a running render. Resuming the conversation gives the specialist the saved request as context and asks it to check existing work before taking another action.
+
+The offline harness checks a pause, an attempted resume without the required update, and a successful continuation that recalls the original task marker. Run it against an isolated local AutoYou runtime with an Ollama model and the Coding, Files, and Media Generation agents enabled.
+
+```bash
+python -m autoyou_agents.self_improvement.goal_loop --suite long_horizon --offline --admin-port 18001 --ai-agent-port 18081 --auth-port 18002
+```
+
 ### CLI options
 
 ```powershell

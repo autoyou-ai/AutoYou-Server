@@ -46,6 +46,7 @@ from .media_generation_tool import (
 )
 from . import engines as media_engines
 from . import factory as media_factory
+from autoyou_agents.shared_tools.agent_execution import continuing_specialist_work
 from autoyou_agents.shared_tools.datetime_tool import get_current_datetime, inject_realtime_datetime_into_request
 from shared.adk_state import (
     AUTOYOU_CONVERSATION_SESSION_STATE_KEY,
@@ -573,6 +574,9 @@ def _format_hardware_status_markdown(report: Dict[str, Any]) -> str:
 
 async def _media_before_model_callback(callback_context: Any, llm_request: Any) -> Any:
     inject_realtime_datetime_into_request(llm_request)
+    # Do not enqueue a second render from the quoted original prompt.
+    if continuing_specialist_work(AGENT_NAME):
+        return None
     user_text = _extract_text_from_llm_request(llm_request)
     if not user_text:
         return None

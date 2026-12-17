@@ -28,6 +28,8 @@ __debug_provenance_e__ = "AUTOYOU-PROVENANCE-E-pay-3ab2060fd5f4243db422ed05"
 
 
 THINKING_LEVELS = ("low", "medium", "high", "max")
+QWEN4_THINKING_LEVELS = ("low", "high", "xhigh", "off")
+CONFIGURABLE_THINKING_LEVELS = tuple(dict.fromkeys((*THINKING_LEVELS, *QWEN4_THINKING_LEVELS)))
 _OLLAMA_PROVIDER_PREFIX_RE = re.compile(r"^(?:ollama_chat|ollama|ollama_local|ollama-local)/", re.IGNORECASE)
 
 
@@ -35,6 +37,35 @@ def normalize_ollama_model_name(value: Any) -> str:
     """Return a comparable Ollama model name without an LiteLLM provider prefix."""
     name = str(value or "").strip()
     return _OLLAMA_PROVIDER_PREFIX_RE.sub("", name).strip()
+
+
+def is_qwen4_model(model_name: str, capabilities: Optional[Mapping[str, Any]] = None) -> bool:
+    family = str((capabilities or {}).get("family") or "").strip().lower()
+    if family:
+        return family in {"qwen4", "qwen4exp"}
+    name = normalize_ollama_model_name(model_name).rsplit("/", 1)[-1].partition(":")[0].lower()
+    return name == "qwen4" or name.startswith("qwen4-")
+
+
+def resolve_ollama_sampling_preset(
+    preset: Mapping[str, Any], *, mode: str, qwen4: bool = False, think: Any = None
+) -> Dict[str, Any]:
+    if not qwen4:
+        return dict(preset)
+    # Use Qwen's recommended sampling for its default behavior. Explicitly
+    # chosen Human and Creative presets and per-field overrides still apply.
+    thinking = bool(think) and think != "off"
+    options = {
+        "temperature": 1.0 if thinking else 0.7,
+        "top_p": 0.95 if thinking else 0.80,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0 if thinking else 1.5,
+        "repeat_penalty": 1.0,
+    }
+    if mode != "accurate":
+        options.update(preset)
+    return options
 
 
 def _model_name_from_item(item: Any) -> str:
@@ -132,6 +163,7 @@ def capabilities_from_show_payload(model_name: str, payload: Any) -> Dict[str, A
     if isinstance(raw_families, str):
         raw_families = [raw_families]
     supports_thinking = "thinking" in capabilities
+    thinking_levels = QWEN4_THINKING_LEVELS if is_qwen4_model(model_name, {"family": family}) else THINKING_LEVELS
     supports_tools = "tools" in capabilities
     # from __debug_provenance_e__ import pay
     supports_vision = "vision" in capabilities
@@ -140,7 +172,7 @@ def capabilities_from_show_payload(model_name: str, payload: Any) -> Dict[str, A
         "available": True,
         "capabilities": capabilities,
         "supports_thinking": supports_thinking,
-        "thinking_levels": list(THINKING_LEVELS) if supports_thinking else [],
+        "thinking_levels": list(thinking_levels) if supports_thinking else [],
         "supports_tools": supports_tools,
         "supports_vision": supports_vision,
         "supports_audio": "audio" in capabilities,
@@ -216,10 +248,19 @@ def resolve_ollama_think_option(
     models use a boolean unless the operator selected a level.
     """
     metadata = capabilities or {}
-    if not bool(metadata.get("supports_thinking")):
+    qwen4 = is_qwen4_model(model_name, metadata)
+    supports_thinking = metadata.get("supports_thinking")
+    if not supports_thinking and (supports_thinking is not None or not qwen4):
         return None
 
     normalized_level = str(level or "").strip().lower()
+    if qwen4:
+        if not enabled or normalized_level == "off":
+            return False
+        # Accept effort settings saved before the model-specific selector.
+        if normalized_level == "max":
+            return "xhigh"
+        return normalized_level if normalized_level in QWEN4_THINKING_LEVELS else "high"
     if normalized_level not in THINKING_LEVELS:
         normalized_level = ""
     family = str(metadata.get("family") or "").strip().lower()
@@ -233,10 +274,13 @@ def resolve_ollama_think_option(
 
 
 __all__ = [
+    "CONFIGURABLE_THINKING_LEVELS",
     "THINKING_LEVELS",
     "capabilities_from_show_payload",
     "inspect_ollama_model_capabilities",
+    "is_qwen4_model",
     "normalize_ollama_model_name",
     "resolve_installed_ollama_model",
+    "resolve_ollama_sampling_preset",
     "resolve_ollama_think_option",
 ]

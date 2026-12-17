@@ -132,6 +132,23 @@ def test_runtime_module_plan_excludes_autoyou_lite_from_main_bundle(tmp_path):
     assert "autoyou_lite/server.py" not in compiled_paths
 
 
+def test_runtime_module_plan_excludes_local_media_engine_checkout_and_output(tmp_path):
+    _populate_required_runtime_sources(tmp_path)
+    _write_text(tmp_path / "autoyou_agents" / "media_generation_agent" / "engine_install.py")
+    runtime_root = tmp_path / "autoyou_agents" / "media_generation_agent" / "media_generation_agent"
+    _write_text(runtime_root / "wan2gp" / "engine.py")
+    _write_text(runtime_root / "wan2gp" / "website" / "index.html", "local engine UI\n")
+    _write_text(runtime_root / "output" / "generated.png", "local generated output\n")
+
+    plan = runtime_builder.build_runtime_module_plan(tmp_path)
+    compiled_paths = {spec.source_relative_path.as_posix() for spec in plan.compile_specs}
+    asset_paths = {path.as_posix() for path in plan.asset_files}
+
+    assert "autoyou_agents/media_generation_agent/engine_install.py" in compiled_paths
+    assert not any("autoyou_agents/media_generation_agent/media_generation_agent/" in path for path in compiled_paths)
+    assert not any("autoyou_agents/media_generation_agent/media_generation_agent/" in path for path in asset_paths)
+
+
 def test_runtime_module_plan_omits_model_picker_and_llmfit_only_on_macos(tmp_path, monkeypatch):
     _populate_required_runtime_sources(tmp_path)
     _write_text(tmp_path / "autoyou_agents" / "model_picker_agent" / "agent.py")
