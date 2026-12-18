@@ -836,9 +836,17 @@ def _sanitize_text_for_tts(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     return cleaned.strip()
 
-def _live_speech_parts(text: str) -> Iterator[str]:
+@dataclass
+class _CallVoice:
+    """Per-call continuity when a local model is still downloading or fails."""
+    language: str = ""
+    system_fallback: bool = False
+
+
+def _live_speech_parts(text: str, *, multilingual: bool = False) -> Iterator[str]:
     """Prefer complete phrases for the first frame, then amortize engine overhead."""
-    limit = 104
+    first = True
+    limit = 72 if multilingual else 104
     while len(text) > limit:
         window = text[:limit + 1]
         ends = [m.end() for m in re.finditer(r"[.!?](?=\s)|[\u3002\uff01\uff1f]", window)
@@ -846,14 +854,20 @@ def _live_speech_parts(text: str) -> Iterator[str]:
         if not ends:
             ends = [m.end() for m in re.finditer(r"[,;:](?=\s)|[\uff0c\u3001]", window)
                     if 32 <= m.end() <= limit]
-        split = ends[-1] if ends else window.rfind(" ")
+        if ends:
+            split = ends[0] if first and multilingual else ends[-1]
+        else:
+            split = window.rfind(" ")
         if split < 12:
             split = limit
             while split < len(text) and unicodedata.category(text[split]).startswith("M"):
                 split += 1
         yield text[:split].strip()
         text = text[split:].lstrip()
-        limit = 232
+        # The short opener gives the next synthesis less playback time to
+        # finish. Keep that second phrase short, too, before using longer parts.
+        limit = (96 if first else 144) if multilingual else 232
+        first = False
     if text:
         yield text
 
@@ -1927,6 +1941,7 @@ class AudioManager:
             _env_float("AUTOYOU_STT_INIT_TIMEOUT_SECONDS", 180.0),
         )
         self._tts_generation = 0
+        self._call_voice: Optional[_CallVoice] = None
         self._spoken_reply = ""
         self._speech_pending = False
         self._speech_overlap = None
@@ -1962,6 +1977,22 @@ class AudioManager:
 
     def set_tts_track(self, track: TTSAudioStreamTrack):
         self.tts_track = track
+
+    def set_voice_call_active(self, active: bool) -> None:
+        """Only an actual voice call should pay for local TTS initialization."""
+        if not active:
+            self._call_voice = None
+        elif not self._closed and self._call_voice is None:
+            self._call_voice = _CallVoice()
+            self._warm_call_voice(self._current_settings())
+
+    @staticmethod
+    def _warm_call_voice(settings: Dict[str, Any]) -> None:
+        if settings["tts"]["provider"] in {"auto", "native"}:
+            try:
+                native_tts.prewarm(settings)
+            except Exception as exc:
+                LOGGER.warning("Could not start local speech warmup (%s)", type(exc).__name__)
 
     def set_playback_track(self, track: TTSAudioStreamTrack):
         self.playback_track = track
@@ -2048,6 +2079,7 @@ class AudioManager:
         if self._closed:
             return
         self._closed = True
+        self._call_voice = None
         if hasattr(self, "_preview_lock"):
             self._end_preview_pause(resume=False)
         self._stt_generation += 1
@@ -2103,6 +2135,9 @@ class AudioManager:
         stt_changed = initial or old_settings.get("stt") != settings.get("stt")
 
         if tts_changed:
+            if getattr(self, "_call_voice", None) is not None:
+                self._call_voice = _CallVoice()
+                self._warm_call_voice(settings)
             # On Linux/WSL in Python mode, pyttsx3 synthesis often runs in a
             # short-lived subprocess. Cancel any in-flight speech first so the
             # next utterance picks up the new voice/rate immediately.
@@ -3362,10 +3397,20 @@ class AudioManager:
     def _live_tts_files(self, text, settings, generation, context, chunked) -> Iterator[str]:
         provider = settings["tts"]["provider"]
         suffix = ".aiff" if provider == "system" and sys.platform == "darwin" else ".wav"
-        if chunked and len(text) > 104 and provider in {"native", "auto"}:
-            # Short fragments may be ambiguous. Pick the language from the entire answer.
-            settings = {**settings, "tts": {**settings["tts"], "_language_sample": text}}
-        for part in _live_speech_parts(text) if chunked else (text,):
+        multilingual = provider in {"native", "auto"}
+        if multilingual:
+            # Resolve pronunciation once per reply. Never persist transient call
+            # state or text in the user's settings, or share it with voice notes.
+            call = getattr(self, "_call_voice", None) or _CallVoice()
+            hint = (settings["stt"].get("language") or
+                    getattr(getattr(self, "recorder", None), "detected_language", "") or call.language)
+            tts = dict(settings["tts"])
+            language = tts.get("language") or detect_language(text, hint)
+            if language:
+                call.language = language
+            tts.update(_reply_language=language, _language_sample=text, _call_voice=call, _live_reply=True)
+            settings = {**settings, "tts": tts}
+        for part in _live_speech_parts(text, multilingual=multilingual) if chunked else (text,):
             if not self._is_tts_generation_active(generation):
                 return
             fd, path = tempfile.mkstemp(suffix=suffix)
@@ -3423,8 +3468,15 @@ class AudioManager:
                     self._speech_pending = False
 
     def _synthesize_native_tts(self, text: str, temp_path: str, settings: Dict[str, Any]):
-        language = settings["tts"].get("language") or detect_language(settings["tts"].get("_language_sample", text), settings["stt"].get("language", ""))
+        language = self._reply_language(text, settings)
         self._native_tts_with_status(text, temp_path, settings, language)
+
+    @staticmethod
+    def _reply_language(text: str, settings: Dict[str, Any]) -> str:
+        tts = settings["tts"]
+        if "_reply_language" in tts:
+            return tts["_reply_language"]
+        return tts.get("language") or detect_language(text, settings["stt"].get("language", ""))
 
     def _report_speech_detail(self, detail: str) -> None:
         readiness = getattr(self, "_last_readiness_status", None)
@@ -3442,17 +3494,37 @@ class AudioManager:
         self._report_speech_detail("Multilingual speech output ready.")
 
     def _synthesize_auto_tts(self, text: str, temp_path: str, settings: Dict[str, Any]):
-        language = settings["tts"].get("language") or detect_language(settings["tts"].get("_language_sample", text), settings["stt"].get("language", ""))
-        voices = list_system_tts_voices()
-        model = settings["tts"]["native"]["model"]
-        if not settings["tts"].get("language"):  # a language the owner chose is kept
-            speakable = set(native_tts.model_languages(model)).union(*(voice_languages(item) for item in voices))
-            language = speakable_language(settings["tts"].get("_language_sample", text), language, settings["stt"].get("language", ""), speakable)
-        voice = matching_system_voice(voices, language, settings["tts"].get("system_voice", ""))
-        if not language and not native_tts.model_installed(model):
-            # No language to go by and no offline model yet: the system's own voice, not silence.
+        tts = settings["tts"]
+        model = tts["native"]["model"]
+        call = tts.get("_call_voice")
+        language = self._reply_language(text, settings)
+        supported = native_tts.model_languages(model)
+        runtime = native_tts.runtime_available()
+        installed = runtime and native_tts.model_installed(model)
+        voices = None
+        if language and language not in supported and not tts.get("language"):
+            voices = list_system_tts_voices()
+            speakable = set(supported).union(*(voice_languages(item) for item in voices))
+            language = speakable_language(tts.get("_language_sample", text), language,
+                                          settings["stt"].get("language", ""), speakable)
+        can_speak = not language or language in supported
+        failure = None
+        if installed and can_speak and not (call and call.system_fallback):
+            try:
+                self._native_tts_with_status(text, temp_path, settings, language)
+                LOGGER.info("Auto TTS engine=%s preset=%s language=%s", model, tts["native"]["voice"], language or "auto")
+                return
+            except Exception as exc:
+                failure = exc
+                LOGGER.warning("Local model synthesis failed (%s), trying a system voice", type(exc).__name__)
+
+        if voices is None:
+            voices = list_system_tts_voices()
+        voice = matching_system_voice(voices, language, tts.get("system_voice", ""))
+        if not language:
+            # An ambiguous reply must still work on an offline, system-only host.
             usable = [str(item.get("id", "")) for item in voices if item.get("id") != CUSTOM_VOICE_SYSTEM_VOICE_ID]
-            chosen = settings["tts"].get("system_voice", "")
+            chosen = tts.get("system_voice", "")
             voice = chosen if chosen in usable else next(iter(usable), "")
         if voice:
             local_settings = normalize_speech_config(settings)
@@ -3460,12 +3532,21 @@ class AudioManager:
             local_settings["tts"]["_resolved_language"] = language
             try:
                 self._synthesize_system_tts(text, temp_path, local_settings)
+                if call and can_speak:
+                    # A download may finish during a reply. Retry the local model
+                    # at the next call boundary, not in the middle of conversation.
+                    call.system_fallback = True
+                LOGGER.info("Auto TTS engine=system language=%s", language or "auto")
                 return
             except Exception as exc:
                 LOGGER.warning("System TTS failed for language %s; trying native TTS: %s", language, exc)
         if language == "zh" and emotivoice_status()["ready"]:
             synthesize_emotivoice(text, temp_path, settings)
             return
+        if failure is not None:
+            raise failure
+        if not runtime:
+            raise RuntimeError("No matching system voice and local multilingual speech is unavailable")
         self._native_tts_with_status(text, temp_path, settings, language)
 
     def _synthesize_custom_voice_tts(

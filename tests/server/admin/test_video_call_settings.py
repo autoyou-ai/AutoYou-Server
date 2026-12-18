@@ -1639,9 +1639,13 @@ def test_background_audio_control_suppresses_and_restores_outbound_audio(monkeyp
 
     class FakeAudioManager:
         def __init__(self):
+            self.call_states = []
             self.stop_calls = []
             self.playback_stop_calls = []
             self.tts_track = None
+
+        def set_voice_call_active(self, active):
+            self.call_states.append(active)
 
         def stop_speaking(self, *, source):
             self.stop_calls.append(source)
@@ -1701,6 +1705,7 @@ def test_background_audio_control_suppresses_and_restores_outbound_audio(monkeyp
             assert local_audio_track.disabled is True
             assert "background_audio_mode" in audio_manager.stop_calls
             assert "background_audio_mode" in audio_manager.playback_stop_calls
+            assert audio_manager.call_states == []
 
             await webrtc._handle_voice_call_control_message(
                 SimpleNamespace(
@@ -1711,6 +1716,7 @@ def test_background_audio_control_suppresses_and_restores_outbound_audio(monkeyp
 
             assert transceiver.sender.track is restored_track
             assert transceiver.direction == "sendrecv"
+            assert audio_manager.call_states == [True]
 
             await webrtc._handle_voice_call_control_message(
                 SimpleNamespace(
@@ -1734,6 +1740,7 @@ def test_background_audio_control_suppresses_and_restores_outbound_audio(monkeyp
                     payload={"event": "call_state", "active": False, "platform": "ios"},
                 )
             )
+            assert audio_manager.call_states == [True, False]
 
             await webrtc._handle_voice_call_control_message(
                 SimpleNamespace(

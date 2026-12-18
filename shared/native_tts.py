@@ -61,8 +61,9 @@ CATALOG = {
 }
 _STATE_LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
-_ENGINES: dict[str, Any] = {}
+_ENGINES: dict[Path, tuple[Any, dict[str, Any]]] = {}
 _ENGINE_LOCK = threading.Lock()
+_WARMING: set[tuple[Path, str]] = set()
 
 
 def model_root() -> Path:
@@ -217,6 +218,87 @@ def start_download_job(model: str) -> dict[str, Any]:
     return job
 
 
+def _engine_and_style(root: Path, name: str, voice: str) -> tuple[Any, Any]:
+    """Called under _ENGINE_LOCK. Keep one model and its small set of presets."""
+    if voice not in VOICES:
+        raise ValueError("Unknown local voice preset")
+    if root not in _ENGINES:
+        from supertonic import TTS
+
+        _ENGINES.clear()
+        engine = TTS(model=name, model_dir=root, auto_download=False,
+                     intra_op_num_threads=max(1, min(4, os.cpu_count() or 1)), inter_op_num_threads=1)
+        _ENGINES[root] = (engine, {})
+    engine, styles = _ENGINES[root]
+    if voice not in styles:
+        styles[voice] = engine.get_voice_style(voice)
+    return engine, styles[voice]
+
+
+def prewarm(settings: dict[str, Any]) -> None:
+    """Load the local voice off the call control thread, without producing audio."""
+    tts = settings["tts"]
+    config = tts["native"]
+    name, voice = config["model"], config["voice"]
+    download = config["auto_download"]
+    language = tts.get("language")
+    if (tts["provider"] not in {"auto", "native"} or not runtime_available()
+            or (language and language not in model_languages(name))):
+        return
+    key = (model_root() / name, voice)
+    with _STATE_LOCK:
+        if key in _WARMING:
+            return
+        _WARMING.add(key)
+
+    def prepare() -> None:
+        try:
+            if not download and not model_installed(name):
+                return
+            root = ensure_model(name, download=download)
+            with _ENGINE_LOCK:
+                _engine_and_style(root, name, voice)
+            if not language:
+                # Load the detector once before an actual response needs it.
+                from shared.speech_language import detect_language
+
+                detect_language("The local speech model is ready.")
+            LOGGER.info("Local speech ready model=%s preset=%s", name, voice)
+        except Exception as exc:
+            # The normal reply path can still retry or use a system voice.
+            LOGGER.warning("Local speech warmup failed for %s (%s)", name, type(exc).__name__)
+        finally:
+            with _STATE_LOCK:
+                _WARMING.discard(key)
+
+    try:
+        threading.Thread(target=prepare, daemon=True, name="AutoYou-TTS-Warmup").start()
+    except RuntimeError:
+        with _STATE_LOCK:
+            _WARMING.discard(key)
+        raise
+
+
+def _trim_live_padding(waveform, sample_rate: int):
+    """Keep quiet consonants and natural pauses, removing only outer model padding."""
+    import numpy as np
+
+    # Supertonic returns a mono float waveform shaped (1, samples). Measure
+    # 10 ms windows before PCM conversion. A quiet buffer is left untouched.
+    width = max(1, sample_rate // 100)
+    samples = waveform.reshape(-1)
+    frames = samples.size // width
+    if not frames or waveform.shape[-1] != samples.size:
+        return waveform
+    levels = samples[:frames * width].reshape(frames, width).std(axis=1)
+    active = np.flatnonzero(levels >= 0.00025)
+    if not active.size:
+        return waveform
+    start = max(0, int(active[0]) - 7) * width
+    end = (int(active[-1]) + 1 + 15) * width
+    return waveform[..., start:end]
+
+
 def synthesize(text: str, output_path: str, settings: dict[str, Any], language: str = "") -> None:
     tts = settings["tts"]
     config = tts["native"]
@@ -229,12 +311,9 @@ def synthesize(text: str, output_path: str, settings: dict[str, Any], language: 
     # The SDK's session and random latent state are shared. Serialize inference
     # for callers from multiple calls/voice-note workers, with a bounded cache.
     with _ENGINE_LOCK:
-        from supertonic import TTS
-
-        key = str(root)
-        if key not in _ENGINES:
-            _ENGINES.clear()
-            _ENGINES[key] = TTS(model=name, model_dir=root, auto_download=False, intra_op_num_threads=max(1, min(4, os.cpu_count() or 1)), inter_op_num_threads=1)
-        engine = _ENGINES[key]
-        waveform, _ = engine.synthesize(text, voice_style=engine.get_voice_style(config["voice"]), lang=language or "na", speed=min(2.0, max(0.7, float(tts["rate"]))), verbose=False)
-        engine.save_audio(waveform, output_path)
+        engine, style = _engine_and_style(root, name, config["voice"])
+        waveform, _ = engine.synthesize(text, voice_style=style, lang=language or "na",
+                                       speed=min(2.0, max(0.7, float(tts["rate"]))), verbose=False)
+    if tts.get("_live_reply"):
+        waveform = _trim_live_padding(waveform, engine.sample_rate)
+    engine.save_audio(waveform, output_path)

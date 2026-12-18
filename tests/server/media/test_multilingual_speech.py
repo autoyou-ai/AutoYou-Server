@@ -177,6 +177,8 @@ def test_auto_tts_speaks_with_a_system_voice_when_the_language_guess_is_unsure(m
 
 def test_auto_tts_downloads_for_reply_language_without_using_english_voice(monkeypatch, tmp_path):
     manager = audio_manager.AudioManager.__new__(audio_manager.AudioManager)
+    monkeypatch.setattr(native_tts, "runtime_available", lambda: True)
+    monkeypatch.setattr(native_tts, "model_installed", lambda model: False)
     monkeypatch.setattr(audio_manager, "detect_language", lambda *args: "es")
     monkeypatch.setattr(audio_manager, "list_system_tts_voices", lambda: [{"id": "english", "languages": "en-US"}])
     monkeypatch.setattr(manager, "_synthesize_system_tts", lambda *args: pytest.fail("English voice must not be used for Spanish"))
@@ -188,6 +190,7 @@ def test_auto_tts_downloads_for_reply_language_without_using_english_voice(monke
 
 def test_auto_tts_uses_installed_matching_voice_before_downloading(monkeypatch, tmp_path):
     manager = audio_manager.AudioManager.__new__(audio_manager.AudioManager)
+    monkeypatch.setattr(native_tts, "model_installed", lambda model: False)
     monkeypatch.setattr(audio_manager, "detect_language", lambda *args: "fr")
     monkeypatch.setattr(audio_manager, "list_system_tts_voices", lambda: [{"id": "french", "languages": "fr-FR"}])
     captured = []

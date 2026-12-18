@@ -5326,7 +5326,7 @@ def _speech_summary(cfg: Optional[Dict[str, Any]] = None) -> str:
     provider = tts_cfg["provider"]
 
     if provider == "auto":
-        tts_summary = "Automatic local TTS (matching system voice or downloadable multilingual model)"
+        tts_summary = f"Automatic local TTS ({tts_cfg['native']['model']}, voice {tts_cfg['native']['voice']}, system fallback)"
     elif provider == "native":
         tts_summary = f"Native multilingual TTS ({tts_cfg['native']['model']}, voice {tts_cfg['native']['voice']})"
     elif provider == "system":

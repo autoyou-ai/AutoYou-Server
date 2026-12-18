@@ -107,7 +107,8 @@ For Qwen4, Auto keeps high effort for ordinary work, lowers it for simple lookup
 skips thinking for greetings and uses extra effort for complex recovery. Choose a
 fixed level in model settings to override this behavior.
 
-During calls, local speech can start with the first phrase. A consistent partial
+When a voice call starts, AutoYou prepares the selected Supertonic voice in the
+background. Local speech can start with the first phrase. A consistent partial
 transcript can pause a reply briefly. Only confirmed speech can interrupt the
 reply or reach an agent. Wait Until I Finish Talking (WUIFT) still holds the
 turn until you press the button or mute. The Stop Talking button remains immediate.
@@ -333,10 +334,12 @@ are downloaded separately through the speech settings when needed.
 
 - **Speak in your language.** Leave **STT language** on `auto` and a multilingual model detects
   the language you speak. Locales such as `ja-JP` and `es-MX` are accepted.
-- **Hear replies in that language.** **Auto TTS**, the default, detects the reply's language and
-  picks a matching installed system voice. The local Supertonic 3 model speaks `ar, bg, hr, cs,
+- **Hear replies in the same voice.** **Auto TTS**, the default, keeps your selected Supertonic 3
+  preset across supported languages. Language detection guides pronunciation. Supertonic 3 speaks `ar, bg, hr, cs,
   da, nl, en, et, fi, fr, de, el, hi, hu, id, it, ja, ko, lv, lt, pl, pt, ro, ru, sk, sl, es, sv,
-  tr, uk, vi`, and works offline after a one-time download of about 401 MB.
+  tr, uk, vi`, and works offline after a one-time download of about 401 MB. Auto can use a
+  matching system voice when the model or language is unavailable. If a download finishes
+  while a system voice is speaking, the model takes over on the next call.
 - **Choose your voice.** System voices, ten Supertonic voice presets, a custom voice you train
   in the Voice Training app, EmotiVoice for Chinese and English, or hosted OpenAI and Azure
   speech.
@@ -807,8 +810,8 @@ pricing and limits.
 <summary><strong>Which languages can I speak?</strong></summary>
 
 Speech recognition detects the language when **STT language** is `auto` and a multilingual model is
-selected. Spoken replies use a matching system voice or the local Supertonic 3 model, which covers
-31 languages. Your chat model must also understand the language.
+selected. Auto TTS prefers the selected Supertonic 3 preset across its 31 supported languages.
+It can use an installed system voice for other languages. Your chat model must also understand the language.
 
 </details>
 

@@ -12082,6 +12082,15 @@ class WebRTCManager:
                 screen_mode = "ended"
             was_screen = self._screen_session_active(str(session_id or ""))
             alias_ids = self._set_voice_call_client_active(str(session_id or ""), active and not screen_requested)
+            # Pairing also creates audio tracks for idle/background clients.
+            # Only prepare a voice once the caller has enabled spoken replies.
+            for alias in self._ordered_related_session_ids(str(session_id or "")):
+                manager = _runtime.STATE.audio_managers.get(alias)
+                set_call = getattr(manager, "set_voice_call_active", None)
+                if callable(set_call):
+                    set_call(active and not screen_requested and screen_mode != "game"
+                             and _runtime._get_ai_audio_replies_enabled(cfg=live_cfg))
+                    break
             if was_screen and self._screen_session_for_session(str(session_id or ""))["mode"] != screen_mode:
                 await self._release_remote_desktop_control(str(session_id or ""))
             self._set_screen_session(str(session_id or ""), screen_mode)

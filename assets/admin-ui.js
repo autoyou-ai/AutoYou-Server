@@ -3163,7 +3163,7 @@
             id: "auto",
             eyebrow: "Automatic local speech",
             label: "Auto TTS",
-            description: "Match the reply language to a system voice, or download a local multilingual model when needed.",
+            description: "Keep one Supertonic 3 voice across languages. Use a local fallback when the model or language is unavailable.",
             badgeLabel: "Local",
             badgeTone: "green"
         },
@@ -3171,7 +3171,7 @@
             id: "native",
             eyebrow: "Downloadable local speech",
             label: "Native multilingual TTS",
-            description: "Use a downloaded ONNX model for speech across its supported languages.",
+            description: "Use only the selected Supertonic voice for supported languages.",
             badgeLabel: "Local",
             badgeTone: "green"
         },
@@ -10863,10 +10863,10 @@
             var nativeStatus = getByPath(state.speechLibrary, "status.native_tts", {});
             var nativeModels = getByPath(nativeStatus, "models", []);
             if (provider === "auto") {
-                fields.push(field("Preferred system voice", select("speech.system_voice", buildSystemVoiceOptions()), "Used when it matches the reply language. Other languages choose their own voice."));
+                fields.push(field("Fallback system voice", select("speech.system_voice", buildSystemVoiceOptions()), "Used when Supertonic is unavailable and this voice matches the reply language."));
             }
             fields.push(field("TTS language", input("speech.tts_language", { placeholder: "auto" }), "Leave blank or use auto to detect the reply language. A code such as es or ja fixes pronunciation; it does not translate the reply."));
-            fields.push(field("Local voice", select("speech.native_voice", buildSimpleOptions(getByPath(nativeStatus, "voices", ["F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5"]), getByPath(state.forms, "speech.native_voice", "F1")))));
+            fields.push(field("Supertonic voice", select("speech.native_voice", buildSimpleOptions(getByPath(nativeStatus, "voices", ["F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5"]), getByPath(state.forms, "speech.native_voice", "F1")))));
             fields.push(field("Automatic model downloads", select("speech.native_auto_download", [{ value: "true", label: "Download as needed" }, { value: "false", label: "Installed only" }]), "The first download needs an internet connection. Installed models work offline."));
             if (Array.isArray(nativeModels) && nativeModels.length) {
                 fields.push(field("Native model", select("speech.native_model", nativeModels.map(function (model) { return { value: model.model, label: model.label }; }))));
@@ -10874,7 +10874,9 @@
                     return "<div class=\"ayu-note\"><strong>" + escapeHtml(model.label) + "</strong><p>Languages: " + escapeHtml(model.languages.join(", ")) + ". Download: " + escapeHtml((model.size_bytes / 1000000).toFixed(0)) + " MB.</p><p>" + escapeHtml(model.license) + " - <a href=\"" + escapeHtml(model.license_url) + "\" target=\"_blank\" rel=\"noopener noreferrer\">Model license</a></p>" + badge(model.installed ? "Installed" : "Available", model.installed ? "green" : "blue") + (!model.installed ? button("Download now", "speech-download-native:" + model.model, "secondary", "plus") : "") + "</div>";
                 }).join("");
             }
-            nativeMarkup += "<div class=\"ayu-note\">Native speech runtime: " + (nativeStatus.runtime_available ? "available" : "missing from this build") + ". Auto TTS uses a matching installed system voice first. Chinese also uses EmotiVoice when its models are installed. Other languages need an installed system voice or a suitable speech provider.</div>";
+            nativeMarkup += "<div class=\"ayu-note\">Native speech runtime: " + (nativeStatus.runtime_available ? "available" : "missing from this build") +
+                ". The server prepares the selected voice when a call begins." +
+                (provider === "auto" ? " If a system voice starts the call during a download, it stays in use until the next call. Chinese can also use installed EmotiVoice models." : "") + "</div>";
         }
         if (provider === "system") {
             fields.push(field("System voice", select("speech.system_voice", buildSystemVoiceOptions()), "Leave empty to use the operating system default voice."));
