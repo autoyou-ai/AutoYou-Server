@@ -46,6 +46,7 @@ import litellm
 
 from autoyou_agents import prompt as root_prompt
 from autoyou_agents.litellm_ollama_adapter import (
+    _extract_latest_user_request,
     fit_messages_to_context_window,
     is_context_overflow_error,
     is_ollama_chat_model,
@@ -59,6 +60,7 @@ from autoyou_agents.litellm_ollama_adapter import (
     summarize_tool_names_for_debug,
 )
 from autoyou_agents.model_config import (
+    apply_task_effort,
     get_model_config,
     model_uses_compact_root_tool_routing,
     resolve_ollama_num_ctx,
@@ -418,13 +420,15 @@ def _learn_from_response_usage(
         conversation_context.observe_prompt_tokens(model, estimated, prompt_tokens)
 
 
-def _with_ollama_runtime_options(model_name: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+def _with_ollama_runtime_options(model_name: Any, kwargs: Dict[str, Any], messages=None) -> Dict[str, Any]:
     """Apply the model's placement, its measured context limit, and per-agent output floor.
 
     Set when Ollama could not allocate the cache or the model spilled onto the
     CPU at start; every call then asks for the same smaller window, so the
     model is not loaded again at the larger size.
     """
+    if kwargs.get("think") == "high" and messages:
+        kwargs = apply_task_effort(model_name, _extract_latest_user_request(messages), kwargs)
     if ollama_cpu_only(model_name):
         kwargs = {**kwargs, "num_gpu": 0}
     limit = _ollama_context_limit(model_name)
@@ -479,7 +483,9 @@ async def _patched_acompletion(*args, **kwargs):
 
     is_ollama = is_ollama_chat_model(model_name)
     if is_ollama:
-        kwargs = _with_ollama_runtime_options(model_name, kwargs)
+        kwargs = _with_ollama_runtime_options(
+            model_name, kwargs, kwargs.get("messages", args[1] if len(args) > 1 else None)
+        )
     # Unfitted (but prepared) messages: a refit after an overflow re-selects
     # from the whole history rather than from an already-trimmed copy.
     original_messages = None
@@ -708,7 +714,7 @@ try:
                     sorted(kwargs.keys()),
                 )
             if is_ollama:
-                kwargs = _with_ollama_runtime_options(model, kwargs)
+                kwargs = _with_ollama_runtime_options(model, kwargs, messages)
                 tools = prepare_tools_for_ollama(tools)
                 prepared_messages = prepare_messages_for_ollama(list(messages) if messages else [])
                 messages = _fit_ollama_request(model, prepared_messages, tools, kwargs)
@@ -2477,7 +2483,7 @@ def _build_effective_agent_instruction(installed_agent_names: list[str]) -> str:
                 "specialist tools receive text only. Prefer attachment paths and show the Page or Notes link "
                 "from the tool result. Treat internal blob IDs as private.",
                 "Use [SYSTEM CLOCK] for current dates and get_current_datetime for precise times. For "
-                "[voice transcript] reply briefly without markdown. Ask for a repeat if the transcript is unclear.",
+                "[voice transcript] reply briefly without markdown. Follow clear spoken corrections. Ignore noise and echo. Clarify uncertain names, numbers or actions before using tools.",
                 "Use recent relevant turns to resolve references, continue incomplete requests, and redo "
                 "corrected requests. Follow [Conversation state] when present. Handoff the needed context, "
                 "then answer the user from the specialist's result.",

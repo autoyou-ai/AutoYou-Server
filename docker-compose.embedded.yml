@@ -9,7 +9,9 @@ services:
     environment:
       AI_PROVIDER: ollama
       OLLAMA_API_BASE: http://ollama:11434
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen4:35b-a3b}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-auto}
+      AUTOYOU_PREPARE_OLLAMA_MODEL: "1"
+      AUTOYOU_GPU_MEMORY_GB: ${AUTOYOU_GPU_MEMORY_GB:-}
       AUTOYOU_STT_MODEL: ${AUTOYOU_STT_MODEL:-base}
       AUTOYOU_TTS_MODEL_DIR: /home/autoyou/.local/share/AutoYou/tts_models
       AUTOYOU_PREPARE_MEDIA_MODELS: "1"
@@ -18,8 +20,6 @@ services:
         condition: service_started
       ollama:
         condition: service_healthy
-      ollama-model-pull:
-        condition: service_completed_successfully
     entrypoint: ["python", "scripts/prepare_embedded_models.py"]
     command: ["--start-server"]
 
@@ -36,19 +36,6 @@ services:
       timeout: 5s
       retries: 12
       start_period: 15s
-
-  ollama-model-pull:
-    image: ollama/ollama:latest
-    entrypoint: ["ollama"]
-    command: ["pull", "${OLLAMA_MODEL:-qwen4:35b-a3b}"]
-    environment:
-      OLLAMA_HOST: http://ollama:11434
-    depends_on:
-      ollama:
-        condition: service_healthy
-    restart: "no"
-    volumes:
-      - ollama-data:/root/.ollama
 
 volumes:
   ollama-data:

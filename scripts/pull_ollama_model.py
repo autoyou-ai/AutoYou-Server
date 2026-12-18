@@ -15,6 +15,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from shared.local_model_policy import starter_model
 
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -27,6 +34,13 @@ def pull_model(model: str, api_base: str) -> None:
     base = str(api_base or "").strip().rstrip("/")
     if not base.startswith(("http://", "https://")):
         raise ValueError("OLLAMA_API_BASE must be an HTTP or HTTPS URL")
+
+    with urllib.request.urlopen(f"{base}/api/tags", timeout=10) as response:
+        installed = json.load(response).get("models", [])
+    tagged = model if ":" in model else f"{model}:latest"
+    if any(item.get("name") in {model, tagged} for item in installed):
+        print(f"Ollama already has {model}", flush=True)
+        return
 
     payload = json.dumps({"name": model, "stream": True}).encode("utf-8")
     request = urllib.request.Request(
@@ -71,11 +85,12 @@ def pull_model(model: str, api_base: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", nargs="?", default=os.getenv("OLLAMA_MODEL", "qwen4:35b-a3b"))
+    parser.add_argument("model", nargs="?", default=os.getenv("OLLAMA_MODEL", "auto"))
     args = parser.parse_args()
     api_base = os.getenv("OLLAMA_API_BASE", "http://host.docker.internal:11434")
-    pull_model(args.model, api_base)
-    print(f"Ollama model ready: {args.model}", flush=True)
+    model = starter_model(args.model)
+    pull_model(model, api_base)
+    print(f"Ollama model ready: {model}", flush=True)
     return 0
 
 

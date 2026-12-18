@@ -2175,7 +2175,7 @@ def preseed_tunnelmole(venv_python: Path) -> None:
 # attention lets Ollama keep the context cache in 8 bits, which roughly halves
 # the memory each token of context takes. A value the user already set is kept.
 OLLAMA_SERVE_DEFAULTS = {"OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "q8_0"}
-DEFAULT_OLLAMA_MODEL = "qwen3.5:4b"
+
 
 
 def ollama_installed_models() -> Optional[List[str]]:
@@ -2194,7 +2194,9 @@ def ensure_default_ollama_model(ollama: Optional[str], pull: bool) -> None:
     With any chat model installed AutoYou uses it in place of a missing default
     (shared.ollama_model_resolver), so there is nothing to recommend.
     """
-    model = str(os.environ.get("OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL).strip()
+    from shared.local_model_policy import starter_model
+
+    model = starter_model()
     installed = ollama_installed_models()
     if installed is None or not model:
         return

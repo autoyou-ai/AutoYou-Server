@@ -234,11 +234,31 @@ def inspect_ollama_model_capabilities(
         }
 
 
+def qwen4_task_effort(message: str) -> str:
+    """Keep high effort unless a turn has a clear reason to use another level."""
+    text = " ".join(str(message or "").casefold().split())
+    voice = text.startswith("[voice transcript]")
+    text = text.removeprefix("[voice transcript]").strip(" .!?,")
+    if re.fullmatch(r"(?:hi|hey|hello|thanks|thank you|good morning|good night|goodbye)(?: autoyou)?", text):
+        return "off"
+    if re.search(r"\b(?:self[- ]improvement|root cause analysis|prove rigorously|deep research|"
+                 r"recover (?:a |the )?failed (?:plan|workflow|run)|think extra hard)\b", text):
+        return "xhigh"
+    if len(text) <= 120 and not re.search(r"\b(?:and|then|except|after|before|compare|analyze|explain|plan)\b", text):
+        if re.fullmatch(r"(?:list|show)(?: me)?(?: the| my)? (?:files|folders|downloads|open tabs|installed agents)", text):
+            return "low"
+        if voice and re.fullmatch(r"(?:what(?:'s| is) (?:the )?(?:date|time|weather)(?: (?:in|for) [\w ]+)?|"
+                                  r"what time is it(?: in [\w ]+)?|can you hear me|repeat that)", text):
+            return "low"
+    return "high"
+
+
 def resolve_ollama_think_option(
     model_name: str,
     enabled: bool,
     *,
     level: Optional[str] = None,
+    request_text: str = "",
     capabilities: Optional[Mapping[str, Any]] = None,
 ) -> Any:
     """Return the Ollama ``think`` value, or ``None`` when it must be omitted.
@@ -255,6 +275,8 @@ def resolve_ollama_think_option(
 
     normalized_level = str(level or "").strip().lower()
     if qwen4:
+        if not normalized_level and request_text:
+            normalized_level = qwen4_task_effort(request_text)
         if not enabled or normalized_level == "off":
             return False
         # Accept effort settings saved before the model-specific selector.
@@ -283,4 +305,5 @@ __all__ = [
     "resolve_installed_ollama_model",
     "resolve_ollama_sampling_preset",
     "resolve_ollama_think_option",
+    "qwen4_task_effort",
 ]

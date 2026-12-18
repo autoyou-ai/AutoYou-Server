@@ -6,6 +6,10 @@ upstream providers. The weights are not included in the AutoYou installer.
 Review each upstream license before redistribution or use.
 
 Chat and image understanding
+AutoYou recommends one model based on system and GPU memory. You can set OLLAMA_MODEL to choose another.
+- Qwen3.5-4B or Qwen3.5-9B, pulled as qwen3.5:4b or qwen3.5:9b.
+- https://huggingface.co/Qwen/Qwen3.5-4B/blob/main/LICENSE
+- https://huggingface.co/Qwen/Qwen3.5-9B/blob/main/LICENSE
 - Qwen4-35B-A3B, pulled as qwen4:35b-a3b through Ollama.
 - Apache License 2.0.
 - https://huggingface.co/Qwen/Qwen4-35B-A3B

@@ -321,3 +321,39 @@ def test_the_parameter_count_ollama_reports_beats_the_name_outside_the_known_fam
     monkeypatch.setenv("AUTOYOU_ACTIVE_OLLAMA_MODEL", "ministral-3:8b")
     monkeypatch.setenv("AUTOYOU_ACTIVE_OLLAMA_PARAMETER_SIZE", "8.9B")
     assert model_config.resolve_agent_harness_profile("ollama_chat/ministral-3:8b") == model_config.AGENT_HARNESS_COMPACT
+
+@pytest.mark.parametrize("request_text,expected", [
+    ("Hello!", False),
+    ("[voice transcript] What time is it?", "low"),
+    ("List my files", "low"),
+    ("List my files and compare these invoices", "high"),
+    ("Continue building the app", "high"),
+    ("Generate a short video and a matching soundtrack", "high"),
+    ("Run a self-improvement review", "xhigh"),
+])
+def test_task_effort_is_per_request_and_shared_with_native(monkeypatch, request_text, expected):
+    from shared.ollama_capabilities import resolve_ollama_think_option
+    for name in ("AUTOYOU_OLLAMA_THINKING_LEVEL", "OLLAMA_THINKING_LEVEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(model_config, "_load_model_behavior_config", lambda: {"mode": "accurate"})
+    defaults = {"think": "high", "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0}
+    model = "ollama_chat/qwen4:35b-a3b"
+    messages = [{"role": "user", "content": [{"type": "text", "text": request_text}]}]
+    actual = root_agent_module._with_ollama_runtime_options(model, defaults, messages)
+    assert actual["think"] == expected == resolve_ollama_think_option(model, True, request_text=request_text)
+    assert actual["temperature"] == (0.7 if expected is False else 1.0)
+    assert actual["presence_penalty"] == (1.5 if expected is False else 0.0)
+    assert defaults["think"] == "high" and defaults["temperature"] == 1.0
+
+
+def test_explicit_thinking_and_custom_sampling_take_priority(monkeypatch):
+    model = "qwen4:35b-a3b"
+    monkeypatch.setattr(model_config, "_load_model_behavior_config", lambda: {"thinking_level": "high"})
+    assert model_config.apply_task_effort(model, "Hello", {"think": "high"}) == {"think": "high"}
+    monkeypatch.setattr(model_config, "_load_model_behavior_config", lambda: {})
+    monkeypatch.delenv("AUTOYOU_OLLAMA_THINKING_LEVEL", raising=False)
+    monkeypatch.delenv("OLLAMA_THINKING_LEVEL", raising=False)
+    assert model_config.apply_task_effort(model, "Hello", {"think": "high", "top_p": 0.42})["top_p"] == 0.42
+    assert model_config.apply_task_effort(model, "Hello", {"think": "low"}) == {"think": "low"}
+    assert model_config.apply_task_effort(model, "Hello", {}) == {}
+    assert model_config.apply_task_effort("other", "Hello", {"think": "high"}) == {"think": "high"}

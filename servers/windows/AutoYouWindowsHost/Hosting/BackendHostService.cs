@@ -662,9 +662,10 @@ internal sealed class BackendHostService : IDisposable
                 ? Path.Combine(modelDataRoot, "tts")
                 : ttsModels;
             var ollamaModel = ReadUserEnvironmentVariable("OLLAMA_MODEL");
-            environmentVariables["OLLAMA_MODEL"] = string.IsNullOrWhiteSpace(ollamaModel)
-                ? "qwen4:35b-a3b"
-                : ollamaModel;
+            if (!string.IsNullOrWhiteSpace(ollamaModel))
+            {
+                environmentVariables["OLLAMA_MODEL"] = ollamaModel;
+            }
         }
 
         var releaseMetadata = ReadReleaseProfileMetadata(backendDirectory);

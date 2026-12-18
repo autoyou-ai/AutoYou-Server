@@ -1620,7 +1620,7 @@ def _active_model_name_for_provider(provider: str) -> str:
     if normalized_provider == "apple_intelligence":
         return "apple_intelligence/on-device"
     if normalized_provider == "ollama":
-        model_name = _normalize_ollama_model_name(effective_ollama_model(os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")))
+        model_name = _normalize_ollama_model_name(effective_ollama_model())
         return f"ollama_chat/{model_name}" if model_name else ""
     if normalized_provider == "google":
         base_model_name = str(os.environ.get("GOOGLE_MODEL", "gemini-2.5-flash") or "").strip()
@@ -1647,7 +1647,7 @@ def _configured_ollama_num_ctx() -> Optional[int]:
         from autoyou_agents.model_config import resolve_ollama_num_ctx
 
         resolved_num_ctx, _resolved_source = resolve_ollama_num_ctx(
-            _normalize_ollama_model_name(effective_ollama_model(os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")))
+            _normalize_ollama_model_name(effective_ollama_model())
         )
         return _positive_int(resolved_num_ctx)
     except Exception:
@@ -1658,7 +1658,7 @@ def _configured_ollama_num_ctx_source() -> Optional[str]:
         from autoyou_agents.model_config import resolve_ollama_num_ctx
 
         _resolved_num_ctx, resolved_source = resolve_ollama_num_ctx(
-            _normalize_ollama_model_name(effective_ollama_model(os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")))
+            _normalize_ollama_model_name(effective_ollama_model())
         )
         return str(resolved_source or "").strip() or None
     except Exception:
@@ -2260,11 +2260,19 @@ async def send_message_to_native_ollama(
     qwen4 = is_qwen4_model(model, capability)
     thinking_enabled = resolve_ollama_thinking_enabled(behavior.get("show_thinking"), qwen4=qwen4)
     thinking_level = resolve_ollama_thinking_level(behavior.get("thinking_level"))
+    is_voice = (metadata or {}).get("source") in {"voice_call", "voice"} or bool((metadata or {}).get("voice_note"))
+    if is_voice:
+        system_prompt += (
+            "\nThis is a speech transcript. Answer briefly in the caller's language. "
+            "Use the latest clear correction. Ignore echo and background sounds. "
+            "Clarify uncertain names, numbers or actions before acting."
+        )
     think = (
         resolve_ollama_think_option(
             model,
             thinking_enabled,
             level=thinking_level,
+            request_text="" if attachments else (f"[voice transcript] {message}" if is_voice else message),
             capabilities=capability,
         )
         if capability.get("available") or qwen4
@@ -2344,7 +2352,7 @@ async def _send_autoyou_signtoross_legal_advice_via_ollama(
     empty root response for a simple legal drafting probe.
     """
     model_name = _normalize_ollama_model_name(
-        str((metadata or {}).get("ollama_model") or effective_ollama_model(os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")))
+        str((metadata or {}).get("ollama_model") or effective_ollama_model())
     )
     if not model_name:
         return None
@@ -3277,6 +3285,7 @@ async def send_message_to_ai_agent(
                 str(_meta.get("source", "")).lower() in ("voice_call", "voice")
                 or bool(_meta.get("is_transcription"))
                 or bool(_meta.get("is_voice"))
+                or (isinstance(_meta.get("voice_note"), dict) and _meta["voice_note"].get("mode") == "recorded_voice_note")
             )
             _message_text = f"[voice transcript] {message}" if _is_voice else message
 

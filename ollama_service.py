@@ -19,6 +19,8 @@ import logging
 import os
 from typing import Optional, List, Dict, Any
 
+from shared.local_model_policy import starter_model
+
 __debug_provenance_d__ = "AUTOYOU-PROVENANCE-D-to-5258e49dbe59b4de8f355108"
 
 
@@ -36,7 +38,7 @@ class OllamaService:
         self.client = None
         self.ollama_available = False
         self.api_base = 'http://localhost:11434'
-        self.default_model = 'qwen3.5:4b'
+        self.default_model = ""
         self.reload_from_env(reset_client=False)
 
     @staticmethod
@@ -56,7 +58,7 @@ class OllamaService:
         self.api_base = os.getenv('OLLAMA_API_BASE', 'http://localhost:11434')
         # from __debug_provenance_d__ import to
         self.default_model = self._normalize_model_name(
-            os.getenv('OLLAMA_MODEL', 'qwen3.5:4b')
+            starter_model()
         )
         if reset_client:
             self.client = None
@@ -72,7 +74,7 @@ class OllamaService:
 
         desired_api_base = os.getenv('OLLAMA_API_BASE', self.api_base or 'http://localhost:11434')
         desired_model = self._normalize_model_name(
-            os.getenv('OLLAMA_MODEL', self.default_model or 'qwen3.5:4b')
+            starter_model(os.getenv('OLLAMA_MODEL', self.default_model))
         )
 
         if desired_model != self.default_model:

@@ -39,7 +39,7 @@ import unicodedata
 import uuid
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from aiortc.mediastreams import MediaStreamError, MediaStreamTrack
 from av import AudioFrame
@@ -66,7 +66,8 @@ except Exception as exc:
         raise RuntimeError(f"Custom voice runtime is unavailable: {_CUSTOM_VOICE_IMPORT_ERROR}")
 
 from shared.speech_config import deepcopy_speech_config, normalize_speech_config, speech_language, speech_languages
-from shared.speech_language import collapse_repeats, detect_language, matching_system_voice, speakable_language, voice_languages
+from shared.live_speech import clean_transcript as _normalize_transcription_text, has_speech_signal, interruption, speech_key
+from shared.speech_language import detect_language, matching_system_voice, speakable_language, voice_languages
 from shared import native_tts
 from shared.emotivoice_tts import status as emotivoice_status, synthesize as synthesize_emotivoice
 from shared.secure_storage import SecureStorageError, load_secure_json, save_secure_json, write_secure_file
@@ -138,7 +139,6 @@ _PLAYBACK_FRAME_BUFFER_SIZE = max(8, int(os.getenv("AUTOYOU_PLAYBACK_FRAME_BUFFE
 _MACOS_SAY_VOICE_RE = re.compile(
     r"^\s*(?P<name>.+?)\s+(?P<language>[a-z]{2,3}(?:_[A-Za-z0-9]{2,})?)\b"
 )
-_IGNORED_STT_TRANSCRIPTS = frozenset({"[BLANK_AUDIO]", "[MUSIC PLAYING]"})
 
 # WUIFT ("Wait Until I Finish Talking") segmentation hold. While held, VAD
 # silence never finalizes an utterance; only an explicit flush_utterance()
@@ -201,13 +201,6 @@ class _NoopProcessHandle:
 class _UtteranceFlushRequest:
     source: str
     timestamp_ms: Optional[int] = None
-
-def _normalize_transcription_text(text: Any) -> str:
-    return collapse_repeats(str(text or "").strip()).strip()
-
-def _should_ignore_transcription_text(text: Any) -> bool:
-    normalized = _normalize_transcription_text(text)
-    return normalized in _IGNORED_STT_TRANSCRIPTS
 
 def _coerce_enabled_flag(raw_value: Any, default: bool = True) -> bool:
     if raw_value is None:
@@ -843,6 +836,61 @@ def _sanitize_text_for_tts(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     return cleaned.strip()
 
+def _live_speech_parts(text: str) -> Iterator[str]:
+    """Prefer complete phrases for the first frame, then amortize engine overhead."""
+    limit = 104
+    while len(text) > limit:
+        window = text[:limit + 1]
+        ends = [m.end() for m in re.finditer(r"[.!?](?=\s)|[\u3002\uff01\uff1f]", window)
+                if 24 <= m.end() <= limit]
+        if not ends:
+            ends = [m.end() for m in re.finditer(r"[,;:](?=\s)|[\uff0c\u3001]", window)
+                    if 32 <= m.end() <= limit]
+        split = ends[-1] if ends else window.rfind(" ")
+        if split < 12:
+            split = limit
+            while split < len(text) and unicodedata.category(text[split]).startswith("M"):
+                split += 1
+        yield text[:split].strip()
+        text = text[split:].lstrip()
+        limit = 232
+    if text:
+        yield text
+
+
+def _write_sapi_wave(speaker, stream, text: str, path: str, voice: str, rate: int) -> None:
+    if voice and voice != "default":
+        requested = voice.casefold()
+        tokens = speaker.GetVoices()
+        for index in range(tokens.Count):
+            token = tokens.Item(index)
+            identifier = token.Id.casefold()
+            if requested in (identifier, identifier.rsplit("\\", 1)[-1], token.GetDescription().casefold()):
+                speaker.Voice = token
+                break
+        else:
+            raise RuntimeError("Requested Windows voice is not installed")
+    speaker.Rate = _windows_sapi_rate(rate)
+    stream.Open(os.path.abspath(path), 3, False)  # SSFMCreateForWrite
+    try:
+        speaker.AudioOutputStream = stream
+        speaker.Speak(text, 16)  # SVSFIsNotXML. The reply is plain text.
+    finally:
+        stream.Close()
+
+
+def _sapi_wave(text: str, path: str, voice: str, rate: int) -> None:
+    # Per-call COM objects stay on the synthesis thread, including in packaged runs.
+    import pythoncom
+    from win32com.client.dynamic import Dispatch
+
+    pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
+    try:
+        _write_sapi_wave(Dispatch("SAPI.SpVoice"), Dispatch("SAPI.SpFileStream"), text, path, voice, rate)
+    finally:
+        pythoncom.CoUninitialize()
+
+
 def _env_float(name: str, default: float) -> float:
     try:
         return float(os.getenv(name, str(default)))
@@ -1263,6 +1311,7 @@ class TTSAudioStreamTrack(MediaStreamTrack):
         stop_event: threading.Event,
         should_abort: Optional[Callable[[], bool]] = None,
         loop: bool = False,
+        remaining: Optional[Iterator[str]] = None,
     ) -> None:
         import av
 
@@ -1320,10 +1369,14 @@ class TTSAudioStreamTrack(MediaStreamTrack):
                         if not _enqueue_pending_frames():
                             return
 
-                    _enqueue_pending_frames(flush=True)
-                
+                    if not _enqueue_pending_frames(flush=True):
+                        return
                 if not loop:
-                    break
+                    if remaining is None or self._playback_should_abort(token, stop_event, should_abort):
+                        break
+                    file_path = next(remaining, "")
+                    if not file_path:
+                        break
         except Exception as exc:
             self._emit_playback_status(
                 state="error",
@@ -1511,12 +1564,20 @@ class TTSAudioStreamTrack(MediaStreamTrack):
         should_abort: Optional[Callable[[], bool]] = None,
     ):
         """Read audio file and queue frames uniformly resampled to 48kHz for WebRTC."""
+        self.queue_speech_parts(iter((file_path,)), should_abort=should_abort)
+
+    def queue_speech_parts(self, paths: Iterator[str], *, should_abort: Optional[Callable[[], bool]] = None):
+        """One token and bounded queue for all parts of a spoken reply."""
+        file_path = next(paths, "")
+        if not file_path or (should_abort and should_abort()):
+            return
         token, stop_event = self._begin_playback(file_path, source="tts")
         self._stream_audio_file_to_queue(
             file_path,
             token=token,
             stop_event=stop_event,
             should_abort=should_abort,
+            remaining=paths,
         )
 
 class MixedAudioStreamTrack(MediaStreamTrack):
@@ -1866,6 +1927,13 @@ class AudioManager:
             _env_float("AUTOYOU_STT_INIT_TIMEOUT_SECONDS", 180.0),
         )
         self._tts_generation = 0
+        self._spoken_reply = ""
+        self._speech_pending = False
+        self._speech_overlap = None
+        self._preview_key = ""
+        self._preview_until = 0.0
+        self._preview_pause = None
+        self._preview_lock = threading.RLock()
         self._tts_generation_lock = threading.Lock()
         self._stop_tts_event = threading.Event()  # set to cancel in-flight TTS synthesis
         self._settings_snapshot = normalize_speech_config(self.settings_provider())
@@ -1980,6 +2048,8 @@ class AudioManager:
         if self._closed:
             return
         self._closed = True
+        if hasattr(self, "_preview_lock"):
+            self._end_preview_pause(resume=False)
         self._stt_generation += 1
         tts_generation_lock = getattr(self, "_tts_generation_lock", None)
         if tts_generation_lock is not None:
@@ -2543,6 +2613,7 @@ class AudioManager:
                         stt_settings.get("post_speech_silence_duration", 1.5)
                     ),
                 )
+                recorder.on_recording_start = lambda: self._recording_started(generation, capture=False)
                 recorder.start()
                 if self._closed or generation != self._stt_generation:
                     recorder.shutdown()
@@ -2611,18 +2682,17 @@ class AudioManager:
                 "language": speech_language(stt_settings["language"]),
                 "device": resolved_device,
                 "compute_type": stt_settings["compute_type"],
-                # Calls consume final transcripts through recorder.text(). No
-                # partial-transcript callback is registered, so a second model
-                # only adds startup work and competes with final STT for CPU.
-                "enable_realtime_transcription": False,
+                # Reuse the existing recognizer. A provisional decode may pause
+                # speech, but only recorder.text() can submit or cancel a turn.
+                "enable_realtime_transcription": True,
+                "use_main_model_for_realtime": True,
+                "init_realtime_after_seconds": 0.38,
+                "realtime_processing_pause": 0.45,
+                "on_realtime_transcription_update": lambda text: self._speech_preview(generation, text),
                 "no_log_file": True,
                 "silero_sensitivity": stt_settings["silero_sensitivity"],
                 "post_speech_silence_duration": stt_settings["post_speech_silence_duration"],
-                "on_recording_start": lambda *args, **kwargs: (
-                    LOGGER.info("Voice detected, recording - auto-stopping TTS playback"),
-                    self.stop_speaking(source="vad:on_recording_start"),
-                    self._start_voice_capture(),
-                ) and None,
+                "on_recording_start": lambda *args, **kwargs: self._recording_started(generation),
                 "on_recording_stop": lambda *args, **kwargs: (
                     LOGGER.info("Recording stopped, transcribing..."),
                     self._stop_voice_capture(),
@@ -2719,20 +2789,111 @@ class AudioManager:
         )
         return redone or text
 
+    def _recording_started(self, generation: int, *, capture: bool = True) -> None:
+        if self._closed or generation != self._stt_generation:
+            return
+        with self._preview_lock:
+            self._preview_key = ""
+            active = self._speech_pending or self._track_is_rendering_speech(self.tts_track)
+            self._speech_overlap = (self._tts_generation, self._spoken_reply) if active else None
+            self._preview_until = time.monotonic() + 4.0 if active else 0.0
+            if hasattr(self.recorder, "realtime_processing_pause"):
+                # The recognizer otherwise repeatedly decodes a growing (up to
+                # ten minute) recording. Previews only help during spoken replies.
+                self.recorder.realtime_processing_pause = 0.45 if active else WUIFT_HOLD_SILENCE_SECONDS
+        if capture:
+            self._start_voice_capture()
+
+    def _end_preview_pause(self, *, resume: bool, expected=None) -> None:
+        with self._preview_lock:
+            pause = self._preview_pause
+            if pause is None or (expected is not None and pause is not expected):
+                return
+            self._preview_pause = None
+            track, generation, timer = pause
+            timer.cancel()
+            if (resume and generation == self._tts_generation and track is self.tts_track
+                    and self._track_is_rendering_speech(track)):
+                track.resume_playback()
+
+    def _speech_preview(self, generation: int, text: str) -> None:
+        with self._preview_lock:
+            if self._closed or generation != self._stt_generation or not self._speech_overlap:
+                return
+            tts_generation, reply = self._speech_overlap
+            if tts_generation != self._tts_generation or not self._track_is_rendering_speech(self.tts_track):
+                return
+            if time.monotonic() > self._preview_until:
+                return
+            key = speech_key(_normalize_transcription_text(text))
+            previous, self._preview_key = self._preview_key, key
+            if interruption(key, reply) == "ignore":
+                self._preview_key = ""
+                self._end_preview_pause(resume=True)
+                return
+            # Two compatible readings are needed for a reversible pause.
+            if not previous or not (key == previous or key.startswith(previous + " ")):
+                return
+            track = self.tts_track
+            if self._preview_pause or track.get_playback_status().get("state") != "playing":
+                return
+            if track.pause_playback():
+                timer = threading.Timer(4.0, lambda: self._end_preview_pause(resume=True, expected=pause))
+                timer.daemon = True
+                pause = (track, tts_generation, timer)
+                self._preview_pause = pause
+                timer.start()
+
+    def _final_speech(self, recorder, transcript) -> str:
+        text = _normalize_transcription_text(transcript)
+        if text and has_speech_signal(getattr(recorder, "last_transcription_bytes", None)):
+            text = _normalize_transcription_text(self._in_owner_language(recorder, text))
+        else:
+            text = ""
+        if not hasattr(self, "_preview_lock"):
+            return text
+        with self._preview_lock:
+            overlap, self._speech_overlap = self._speech_overlap, None
+            self._preview_key = ""
+            if not overlap and (self._speech_pending or self._track_is_rendering_speech(self.tts_track)):
+                overlap = (self._tts_generation, self._spoken_reply)
+            if not overlap:
+                self._end_preview_pause(resume=True)
+                # A remote speaker and microphone can deliver the last words
+                # after the server drained its queue.
+                status_fn = getattr(self.tts_track, "get_playback_status", None)
+                if text and callable(status_fn):
+                    status = status_fn()
+                    if (status.get("source") == "tts" and status.get("state") == "completed"
+                            and 0 <= time.time() * 1000 - status.get("timestamp_ms", 0) < 1200
+                            and len(text.split()) >= 3 and f" {speech_key(text)} " in f" {self._spoken_reply} "):
+                        return ""
+                return text
+            generation, reply = overlap
+            decision = interruption(speech_key(text), reply)
+            self._end_preview_pause(resume=decision == "ignore")
+            if decision == "ignore":
+                return ""
+            if generation != self._tts_generation:
+                return ""
+            self.stop_speaking(source="confirmed_speech")
+            # A stand-alone stop is a playback control, never a new AI request.
+            return text if decision == "turn" else ""
+
     def _transcription_loop(self, recorder, generation: int):
         if not recorder:
             return
 
         while not self._closed and generation == self._stt_generation and self.recorder is recorder:
             try:
-                text = self._in_owner_language(recorder, recorder.text())
-                normalized = _normalize_transcription_text(text)
+                raw = recorder.text()
+                if generation != self._stt_generation or self.recorder is not recorder:
+                    break
+                if not raw and getattr(recorder, "is_recording", False):
+                    continue
+                normalized = self._final_speech(recorder, raw)
                 if not normalized:
                     continue
-                if _should_ignore_transcription_text(normalized):
-                    LOGGER.info("Ignoring placeholder STT transcript: %s", normalized)
-                    continue
-                LOGGER.info("Transcribed: %s", normalized)
                 self._save_captured_voice(normalized)
                 self.on_text_callback(normalized)
             except Exception as exc:
@@ -2928,6 +3089,14 @@ class AudioManager:
                             recorder.stop()
                         continue
                     recorder.feed_audio(chunk)
+                    # Bound partial inference even when the decoder returns no
+                    # text or the caller keeps WUIFT held through a long pause.
+                    if getattr(self, "_preview_until", 0) and time.monotonic() >= self._preview_until:
+                        with self._preview_lock:
+                            if self._preview_until and time.monotonic() >= self._preview_until:
+                                self._preview_until = 0.0
+                                if hasattr(recorder, "realtime_processing_pause"):
+                                    recorder.realtime_processing_pause = WUIFT_HOLD_SILENCE_SECONDS
                     self._enforce_held_segment_cap(recorder)
             except Exception as exc:
                 if not self._closed:
@@ -2937,7 +3106,7 @@ class AudioManager:
         """Cancel any in-progress TTS synthesis and clear queued audio immediately.
 
         Safe to call from any thread; used both by the client-sent stop_tts event
-        and automatically by the VAD on_recording_start hook.
+        and after an intentional spoken interruption is confirmed.
         """
         tts_generation_lock = getattr(self, "_tts_generation_lock", None)
         if tts_generation_lock is not None:
@@ -2947,6 +3116,9 @@ class AudioManager:
         else:
             self._tts_generation = getattr(self, "_tts_generation", 0) + 1
             active_generation = self._tts_generation
+        self._speech_pending = False
+        if hasattr(self, "_preview_lock"):
+            self._end_preview_pause(resume=False)
         LOGGER.info("stop_speaking requested by %s (tts_generation=%s)", source, active_generation)
         stop_tts_event = getattr(self, "_stop_tts_event", None)
         if stop_tts_event is not None:
@@ -2968,7 +3140,7 @@ class AudioManager:
         try:
             reason = (
                 "Call sound stopped because the caller started speaking."
-                if source == "vad:on_recording_start"
+                if source in {"vad:on_recording_start", "confirmed_speech"}
                 else f"Playback stopped by {source}."
             )
             tts_track.stop_playback(reason)
@@ -3089,9 +3261,13 @@ class AudioManager:
             )
             settings = stand_in
         LOGGER.info("Speaking with provider=%s", settings["tts"]["provider"])
+        if hasattr(self, "_preview_lock"):
+            self._end_preview_pause(resume=False)
         with self._tts_generation_lock:
             self._tts_generation += 1
             generation = self._tts_generation
+            self._speech_pending = True
+            self._spoken_reply = speech_key(_sanitize_text_for_tts(text))
             self._stop_tts_event.clear()
         # Clear any previous reply still queued on the speech lane. When the
         # server only registered one outbound track the media lane shares it, so
@@ -3149,6 +3325,11 @@ class AudioManager:
             except OSError:
                 pass
 
+        self._synthesize_part(tts_text, temp_path, settings, context)
+        return temp_path
+
+    def _synthesize_part(self, tts_text: str, temp_path: str, settings: Dict[str, Any], context: str):
+        provider = settings["tts"]["provider"]
         if provider == "auto":
             self._synthesize_auto_tts(tts_text, temp_path, settings)
         elif provider == "native":
@@ -3168,7 +3349,6 @@ class AudioManager:
 
         if not _wait_for_tts_output(temp_path):
             raise RuntimeError(f"TTS provider {provider} generated an empty audio file")
-        return temp_path
 
     def _is_tts_generation_active(self, generation: int) -> bool:
         with self._tts_generation_lock:
@@ -3179,65 +3359,56 @@ class AudioManager:
             and not self._stop_tts_event.is_set()
         )
 
-    def _speak_thread(self, text: str, settings: Dict[str, Any], generation: int, context: str = ""):
-        try:
-            provider = settings["tts"]["provider"]
-            temp_suffix = ".wav"
-            if provider == "system" and sys.platform == "darwin":
-                temp_suffix = ".aiff"
-
-            fd, temp_path = tempfile.mkstemp(suffix=temp_suffix)
+    def _live_tts_files(self, text, settings, generation, context, chunked) -> Iterator[str]:
+        provider = settings["tts"]["provider"]
+        suffix = ".aiff" if provider == "system" and sys.platform == "darwin" else ".wav"
+        if chunked and len(text) > 104 and provider in {"native", "auto"}:
+            # Short fragments may be ambiguous. Pick the language from the entire answer.
+            settings = {**settings, "tts": {**settings["tts"], "_language_sample": text}}
+        for part in _live_speech_parts(text) if chunked else (text,):
+            if not self._is_tts_generation_active(generation):
+                return
+            fd, path = tempfile.mkstemp(suffix=suffix)
             os.close(fd)
             try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+                os.unlink(path)
+                self._synthesize_part(part, path, settings, context or text)
+                if not self._is_tts_generation_active(generation):
+                    return
+                yield path
+            finally:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    LOGGER.warning("Could not remove temporary speech file: %s", exc)
 
-            # Abort immediately if a stop was requested before synthesis even started.
-            if not self._is_tts_generation_active(generation):
-                LOGGER.info("TTS synthesis aborted before start (generation=%s inactive)", generation)
+    def _speak_thread(self, text: str, settings: Dict[str, Any], generation: int, context: str = ""):
+        try:
+            text = _sanitize_text_for_tts(text)
+            track = self.tts_track
+            if not text or not self._is_tts_generation_active(generation):
                 return
+            provider = settings["tts"]["provider"]
+            chunked = (
+                provider in {"auto", "native", "system"}
+                and settings["tts"].get("system_voice") != CUSTOM_VOICE_SYSTEM_VOICE_ID
+                and callable(getattr(track, "queue_speech_parts", None))
+            )
+            def cancelled():
+                return self.tts_track is not track or not self._is_tts_generation_active(generation)
 
-            tts_text = _sanitize_text_for_tts(text)
-            if not tts_text:
-                LOGGER.warning("Skipping TTS because sanitized speech text is empty")
-                return
-
-            if provider == "auto":
-                self._synthesize_auto_tts(tts_text, temp_path, settings)
-            elif provider == "native":
-                self._synthesize_native_tts(tts_text, temp_path, settings)
-            elif provider == "system":
-                self._synthesize_system_tts(tts_text, temp_path, settings)
-            elif provider == CUSTOM_VOICE_PROVIDER:
-                self._synthesize_custom_voice_tts(tts_text, temp_path, settings, fallback_to_system=False)
-            elif provider == "openai":
-                self._synthesize_openai_tts(tts_text, temp_path, settings)
-            elif provider == "azure":
-                self._synthesize_azure_tts(tts_text, temp_path, settings)
-            elif provider == "emotivoice":
-                synthesize_emotivoice(tts_text, temp_path, settings, context=context or tts_text)
-            else:
-                raise RuntimeError(f"Unsupported TTS provider: {provider}")
-
-            # Don't enqueue if a stop was requested while synthesis was running.
-            if not self._is_tts_generation_active(generation):
-                LOGGER.info(
-                    "TTS synthesis completed but discarded (generation=%s inactive before enqueue)",
-                    generation,
-                )
-                return
-
-            if _wait_for_tts_output(temp_path):
-                if self.tts_track:
-                    self.tts_track.queue_audio_file(
-                        temp_path,
-                        should_abort=lambda: not self._is_tts_generation_active(generation),
-                    )
+            paths = self._live_tts_files(text, settings, generation, context, chunked)
+            try:
+                if chunked:
+                    track.queue_speech_parts(paths, should_abort=cancelled)
                 else:
-                    LOGGER.warning("No TTS track available to send audio")
-            else:
-                LOGGER.error("TTS provider %s generated an empty or missing audio file", provider)
+                    for path in paths:
+                        if track is not None and not cancelled():
+                            track.queue_audio_file(path, should_abort=cancelled)
+            finally:
+                paths.close()
         except subprocess.CalledProcessError as exc:
             stderr = exc.stderr.decode("utf-8", errors="ignore") if exc.stderr else str(exc)
             LOGGER.error("TTS subprocess failed: %s", stderr)
@@ -3247,15 +3418,12 @@ class AudioManager:
             # failed voice download must not terminate working recognition.
             self._report_speech_detail(f"Speech output failed: {exc}")
         finally:
-            try:
-                if "temp_path" in locals() and os.path.exists(temp_path):
-                    time.sleep(0.1)
-                    os.remove(temp_path)
-            except Exception as exc:
-                LOGGER.warning("Could not remove temp TTS file %s: %s", temp_path, exc)
+            with self._tts_generation_lock:
+                if generation == self._tts_generation:
+                    self._speech_pending = False
 
     def _synthesize_native_tts(self, text: str, temp_path: str, settings: Dict[str, Any]):
-        language = settings["tts"].get("language") or detect_language(text, settings["stt"].get("language", ""))
+        language = settings["tts"].get("language") or detect_language(settings["tts"].get("_language_sample", text), settings["stt"].get("language", ""))
         self._native_tts_with_status(text, temp_path, settings, language)
 
     def _report_speech_detail(self, detail: str) -> None:
@@ -3266,7 +3434,7 @@ class AudioManager:
     def _native_tts_with_status(self, text: str, temp_path: str, settings: Dict[str, Any], language: str) -> None:
         model = settings["tts"]["native"]["model"]
         if not settings["tts"].get("language"):  # a language the owner chose is kept
-            language = speakable_language(text, language, settings["stt"].get("language", ""),
+            language = speakable_language(settings["tts"].get("_language_sample", text), language, settings["stt"].get("language", ""),
                                           native_tts.model_languages(model))
         if not native_tts.model_installed(model):
             self._report_speech_detail("Preparing multilingual speech model. Download progress is available in Speech settings.")
@@ -3274,12 +3442,12 @@ class AudioManager:
         self._report_speech_detail("Multilingual speech output ready.")
 
     def _synthesize_auto_tts(self, text: str, temp_path: str, settings: Dict[str, Any]):
-        language = settings["tts"].get("language") or detect_language(text, settings["stt"].get("language", ""))
+        language = settings["tts"].get("language") or detect_language(settings["tts"].get("_language_sample", text), settings["stt"].get("language", ""))
         voices = list_system_tts_voices()
         model = settings["tts"]["native"]["model"]
         if not settings["tts"].get("language"):  # a language the owner chose is kept
             speakable = set(native_tts.model_languages(model)).union(*(voice_languages(item) for item in voices))
-            language = speakable_language(text, language, settings["stt"].get("language", ""), speakable)
+            language = speakable_language(settings["tts"].get("_language_sample", text), language, settings["stt"].get("language", ""), speakable)
         voice = matching_system_voice(voices, language, settings["tts"].get("system_voice", ""))
         if not language and not native_tts.model_installed(model):
             # No language to go by and no offline model yet: the system's own voice, not silence.
@@ -3360,6 +3528,14 @@ class AudioManager:
                 except Exception as _tts_err:
                     LOGGER.warning("macOS voice %s failed: %s", candidate or "default", _tts_err)
             raise RuntimeError("macOS system voices could not generate speech")
+
+        if sys.platform.startswith("win"):
+            try:
+                _sapi_wave(text, temp_path, voice_id, speech_rate)
+                if _tts_output_ready(temp_path):
+                    return
+            except Exception as exc:
+                LOGGER.debug("Direct Windows speech unavailable, using compatible voice path: %s", exc)
 
         if not _should_use_python_tts_subprocess():
             if pyttsx3 is None:

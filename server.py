@@ -1675,20 +1675,11 @@ from shared.admin_legacy_dashboard import (
 from shared.ollama_context_policy import recommend_ollama_num_ctx
 
 def _pick_default_wizard_model() -> str:
-    """Return an explicit Ollama model or the RAM-based starter model.
+    """Use the same concrete model as native setup, Docker and source bootstrap."""
+    from shared.local_model_policy import starter_model
 
-    > 24 GB total RAM   ->  qwen3.5:9b  (higher capability)
-    <= 24 GB total RAM  ->  qwen3.5:4b  (fast, multimodal, comfortable on 16 GB machines)
-    """
-    configured = str(os.getenv("OLLAMA_MODEL") or "").strip()
-    if configured:
-        return configured
-    try:
-        import psutil as _psutil
-        total_gb = _psutil.virtual_memory().total / (1024 ** 3)
-        return "qwen3.5:9b" if total_gb > 24.0 else "qwen3.5:4b"
-    except Exception:
-        return "qwen3.5:4b"
+    return starter_model()
+
 
 def _configured_ollama_model_for_behavior() -> str:
     """The model in use, for behavior defaults: an installed one if the configured one is not."""
@@ -1735,7 +1726,7 @@ def setup_default_environment_variables():
     }
 
     for key, default_value in default_env_vars.items():
-        if not os.getenv(key):
+        if not os.getenv(key) or (key == "OLLAMA_MODEL" and os.getenv(key, "").strip().lower() == "auto"):
             os.environ[key] = default_value
             print(f"Set default environment variable: {key}={default_value}")
         else:
@@ -6903,6 +6894,8 @@ def _apply_google_api_config_to_env() -> None:
 
     # ── Ollama / Google (legacy section) ─────────────────────────────────────
     configured_ollama_model = str(ollama_config.get("model") or "").strip()
+    if configured_ollama_model.casefold() == "auto":
+        configured_ollama_model = DEFAULT_WIZARD_MODEL
     env_ollama_model = str(os.getenv("OLLAMA_MODEL") or "").strip()
     preserve_packaged_env = str(os.getenv("AUTOYOU_PACKAGED_RUNTIME") or "").strip().lower() in {"1", "true", "yes", "on"}
     ollama_api_base = _effective_ollama_api_base(STATE.config)

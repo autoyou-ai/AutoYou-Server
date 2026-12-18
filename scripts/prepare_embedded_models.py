@@ -43,6 +43,15 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if not args.full and _enabled("AUTOYOU_PREPARE_OLLAMA_MODEL"):
+        # Resolve in the server container where the selected GPU devices and
+        # memory limits are visible. Keep the exact tag through execv.
+        from scripts.pull_ollama_model import pull_model
+        from shared.local_model_policy import starter_model
+        model = starter_model()
+        pull_model(model, os.environ["OLLAMA_API_BASE"])
+        os.environ["OLLAMA_MODEL"] = model
+
     result = prepare_models(include_ollama=args.full, include_media=True if args.full else None)
     print(
         "Embedded speech models are ready: "

@@ -86,6 +86,9 @@ def test_the_ollama_bootstrap_starts_gets_an_8_bit_cache_and_a_log(ollama_env, t
 
 
 def test_a_missing_default_model_is_named_with_the_command_to_get_it(monkeypatch, capsys):
+    from shared import local_model_policy
+    monkeypatch.setattr(local_model_policy, "system_memory_limit", lambda: 16 * 1024 ** 3)
+    monkeypatch.setattr(local_model_policy, "detect_gpu_memory", lambda: None)
     monkeypatch.delenv("OLLAMA_MODEL", raising=False)
     monkeypatch.setattr(bootstrap, "ollama_installed_models", lambda: [])
     ran = []

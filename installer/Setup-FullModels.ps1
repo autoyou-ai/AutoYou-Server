@@ -41,10 +41,9 @@ if ([string]::IsNullOrWhiteSpace($ttsModels)) {
 }
 $env:AUTOYOU_TTS_MODEL_DIR = $ttsModels
 $ollamaModel = Get-UserSetting "OLLAMA_MODEL"
-if ([string]::IsNullOrWhiteSpace($ollamaModel)) {
-    $ollamaModel = "qwen4:35b-a3b"
+if (-not [string]::IsNullOrWhiteSpace($ollamaModel)) {
+    $env:OLLAMA_MODEL = $ollamaModel
 }
-$env:OLLAMA_MODEL = $ollamaModel
 
 $logPath = Join-Path $localAppData "AutoYou\setup\model-preload.log"
 $logDirectory = Split-Path -Parent $logPath
@@ -54,7 +53,7 @@ $env:AUTOYOU_MODEL_SETUP_LOG = $logPath
 
 Write-Host "AutoYou full local model setup"
 Write-Host "Model files: $modelRoot"
-Write-Host "Expected download: about 50 GB, with an Internet connection required"
+Write-Host "Expected download: up to about 50 GB depending on the selected model. Internet connection required"
 Write-Host "The setup can be retried later from the AutoYou Start menu folder."
 Write-Host ""
 

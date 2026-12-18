@@ -205,7 +205,40 @@ def _system_ram() -> tuple[Optional[int], Optional[int]]:
         memory = psutil.virtual_memory()
         return int(memory.total), int(memory.available)
     except Exception:
+        # Source bootstrap can run before the Python dependencies are installed.
+        try:
+            if sys.platform == "darwin":
+                return int(_run(["/usr/sbin/sysctl", "-n", "hw.memsize"])), None
+            if os.name == "nt":
+                import ctypes
+                class MemoryStatus(ctypes.Structure):
+                    _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                                ("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
+                                ("remaining", ctypes.c_ulonglong * 5)]
+                status = MemoryStatus()
+                status.length = ctypes.sizeof(status)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                    return int(status.total), int(status.free)
+            else:
+                return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"), None
+        except (AttributeError, OSError, ValueError, TypeError):
+            pass
         return None, None
+
+
+def system_memory_limit() -> int:
+    """Total memory accessible to this installation, including container limits."""
+    total, _ = _system_ram()
+    if sys.platform.startswith("linux"):
+        for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+            try:
+                with open(path, encoding="ascii") as handle:
+                    limit = int(handle.read(64).strip())
+                if 0 < limit < (total or 2 ** 60):
+                    total = limit
+            except (ValueError, OSError):
+                continue
+    return total or 0
 
 
 def _apple_wired_limit_bytes() -> Optional[int]:

@@ -44,6 +44,7 @@ from typing import Any, Callable, Dict, List, Optional
 import httpx
 
 from shared import ollama_installer
+from shared.local_model_policy import MODEL_DOWNLOAD_BYTES as _KNOWN_MODEL_BYTES
 from shared.ollama_model_resolver import (
     OllamaModelResolution,
     forget_installed_models,
@@ -60,11 +61,6 @@ STATE_UNREACHABLE = "unreachable"
 STATE_SETTING_UP = "setting_up"
 STATE_NOT_USED = "not_used"
 
-# Download sizes shown before consent, for the starter models AutoYou chooses.
-_KNOWN_MODEL_BYTES = {
-    "qwen3.5:4b": 3_400_000_000,
-    "qwen3.5:9b": 6_600_000_000,
-}
 _STEP_TITLES = {
     "install": "Install Ollama",
     "start": "Start Ollama",

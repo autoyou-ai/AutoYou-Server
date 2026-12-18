@@ -84,10 +84,33 @@ release, Docker image, and Lite package.
 
 ### 1. Install a local model runtime
 
-Install [Ollama](https://ollama.com/download) and leave it running. AutoYou starts it when it
-can, and can also download the default model, `qwen3.5:4b` (several GB), when you pass
-`--pull-default-model` in step 3. To use only a cloud provider instead, skip this step and
-pick the provider in step 4.
+Install [Ollama](https://ollama.com/download) and leave it running. AutoYou starts it when
+available. Use `--pull-default-model` in step 3 to download the recommended model.
+To use only a cloud provider, skip this step and choose the provider in step 4.
+
+Source bootstrap, Windows model setup and the embedded Docker profiles recommend
+a local model using the memory visible to the server. Read the table from the top.
+The first matching row applies. Memory figures allow for driver reservations.
+
+| System memory and GPU capacity | Recommended model | Approximate model download |
+| --- | --- | --- |
+| At least 31 GiB RAM and 31 GiB GPU capacity, or at least 47 GiB unified memory with 31 GiB usable by the GPU | `qwen4:35b-a3b` | 37 GB |
+| At least 15 GiB RAM and 10 GiB GPU capacity, or more than 24 GiB RAM with no detected GPU | `qwen3.5:9b` | 6.6 GB |
+| Other machines, including unknown memory | `qwen3.5:4b` | 3.4 GB |
+
+These are starting points. The model library shows which tag is installed. Existing
+model selections are retained. Set `OLLAMA_MODEL` to an exact tag to override the
+recommendation. A container using a native Ollama service can set
+`AUTOYOU_GPU_MEMORY_GB` if the host GPU is invisible to the container.
+
+For Qwen4, Auto keeps high effort for ordinary work, lowers it for simple lookups,
+skips thinking for greetings and uses extra effort for complex recovery. Choose a
+fixed level in model settings to override this behavior.
+
+During calls, local speech can start with the first phrase. A consistent partial
+transcript can pause a reply briefly. Only confirmed speech can interrupt the
+reply or reach an agent. Wait Until I Finish Talking (WUIFT) still holds the
+turn until you press the button or mute. The Stop Talking button remains immediate.
 
 ### 2. Get the server
 

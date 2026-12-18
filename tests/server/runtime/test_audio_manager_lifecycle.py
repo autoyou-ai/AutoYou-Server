@@ -378,7 +378,9 @@ def test_call_stt_delivers_final_text_without_loading_partial_transcription_mode
     manager = AudioManager(transcripts.append, settings_provider=lambda: settings)
     try:
         _wait_until(lambda: transcripts == ["Synthetic voice request."])
-        assert captured["enable_realtime_transcription"] is False
+        assert captured["enable_realtime_transcription"] is True
+        assert captured["use_main_model_for_realtime"] is True
+        assert callable(captured["on_realtime_transcription_update"])
         assert manager.get_readiness_status()["state"] == "ready"
     finally:
         manager.close()

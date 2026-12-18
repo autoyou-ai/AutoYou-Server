@@ -17,9 +17,9 @@ from typing import Callable
 
 import httpx
 
+from shared.local_model_policy import LARGE as QWEN_MODEL, MODEL_DOWNLOAD_BYTES, starter_model
 from shared.platform_runtime import get_model_data_dir
 
-QWEN_MODEL = "qwen4:35b-a3b"
 OLLAMA_API_BASE = "http://127.0.0.1:11434"
 ProgressFn = Callable[[str], None]
 
@@ -89,13 +89,14 @@ def _ollama_ready(timeout: float = 75.0) -> bool:
 
 
 def prepare_ollama_model(progress: ProgressFn = _default_reporter) -> str:
-    """Install/start Ollama as needed, then pull the pinned distribution model."""
+    """Install/start Ollama as needed, then pull the selected local model."""
     if os.getenv("AUTOYOU_TEST_ROOT", "").strip():
         raise RuntimeError("Full Ollama downloads are disabled while AUTOYOU_TEST_ROOT is set.")
 
+    model = starter_model()
     model_root = _configure_model_paths()
     progress(f"Model storage: {model_root}")
-    progress(f"Checking for {QWEN_MODEL} in Ollama")
+    progress(f"Checking for {model} in Ollama")
     try:
         with httpx.Client(timeout=2.0) as client:
             response = client.get(f"{OLLAMA_API_BASE}/api/tags")
@@ -109,9 +110,9 @@ def prepare_ollama_model(progress: ProgressFn = _default_reporter) -> str:
         for entry in (data or {}).get("models", [])
         if isinstance(entry, dict)
     }
-    if QWEN_MODEL.casefold() in installed or f"{QWEN_MODEL}:latest".casefold() in installed:
-        progress(f"{QWEN_MODEL} is already installed")
-        return QWEN_MODEL
+    if model.casefold() in installed or f"{model}:latest".casefold() in installed:
+        progress(f"{model} is already installed")
+        return model
 
     ollama_executable = _download_ollama(progress, model_root)
     if not _ollama_ready(timeout=0.25):
@@ -130,19 +131,21 @@ def prepare_ollama_model(progress: ProgressFn = _default_reporter) -> str:
         percent = _progress_percent(done, total)
         now = time.monotonic()
         if status and (now - last_report["time"] >= 5 or percent != last_report["percent"]):
-            label = f"Pulling {QWEN_MODEL}: {percent}%" if percent is not None else f"Pulling {QWEN_MODEL}: {status}"
+            label = f"Pulling {model}: {percent}%" if percent is not None else f"Pulling {model}: {status}"
             progress(label)
             last_report.update(time=now, percent=percent if percent is not None else -1)
 
-    progress(f"Downloading {QWEN_MODEL} through Ollama (about 37 GB)")
+    size = MODEL_DOWNLOAD_BYTES.get(model.casefold())
+    estimate = f" (about {size / 1e9:g} GB)" if size else ""
+    progress(f"Downloading {model} through Ollama{estimate}")
     pull_model(
         OLLAMA_API_BASE,
-        QWEN_MODEL,
+        model,
         progress=report_pull,
         cancelled=lambda: False,
     )
-    progress(f"{QWEN_MODEL} is ready for text and image input")
-    return QWEN_MODEL
+    progress(f"{model} is ready")
+    return model
 
 
 def prepare_speech_models(progress: ProgressFn = _default_reporter) -> dict[str, str]:
@@ -297,7 +300,7 @@ def run_full_model_setup_cli() -> int:
         log_path.write_text("AutoYou full local model setup\n", encoding="utf-8")
         report("Starting full local model setup")
         report(f"Expected model data location: {get_model_data_dir('AutoYou')}")
-        report("Required downloads: Qwen 4 35B A3B, Whisper Base, Supertonic 3, Stable Diffusion 1.5, Wan 2.1")
+        report(f"Required downloads: {starter_model()}, Whisper Base, Supertonic 3, Stable Diffusion 1.5, Wan 2.1")
         report("Available Windows system voices are provided by Windows")
         result = prepare_models(include_ollama=True, include_media=True, progress=report)
         report("All requested local models and media tools are ready")

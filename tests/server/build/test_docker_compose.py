@@ -94,24 +94,21 @@ def test_embedded_ollama_compose_pulls_model_into_persistent_private_volume():
     services = overlay["services"]
     server = services["autoyou"]
     ollama = services["ollama"]
-    pull = services["ollama-model-pull"]
+    assert "ollama-model-pull" not in services
 
     assert server["environment"]["AI_PROVIDER"] == "ollama"
     assert server["environment"]["OLLAMA_API_BASE"] == "http://ollama:11434"
-    assert server["environment"]["OLLAMA_MODEL"] == "${OLLAMA_MODEL:-qwen4:35b-a3b}"
+    assert server["environment"]["OLLAMA_MODEL"] == "${OLLAMA_MODEL:-auto}"
     assert server["environment"]["AUTOYOU_STT_MODEL"] == "${AUTOYOU_STT_MODEL:-base}"
     assert server["environment"]["AUTOYOU_TTS_MODEL_DIR"] == "/home/autoyou/.local/share/AutoYou/tts_models"
     assert server["environment"]["AUTOYOU_PREPARE_MEDIA_MODELS"] == "1"
     assert server["entrypoint"] == ["python", "scripts/prepare_embedded_models.py"]
     assert server["command"] == ["--start-server"]
-    assert "ollama-model-pull" in server["depends_on"]
-    assert server["depends_on"]["ollama-model-pull"]["condition"] == "service_completed_successfully"
+    assert server["environment"]["AUTOYOU_PREPARE_OLLAMA_MODEL"] == "1"
+    assert server["depends_on"]["ollama"]["condition"] == "service_healthy"
     assert ollama["image"] == "ollama/ollama:latest"
     assert ollama["volumes"] == ["ollama-data:/root/.ollama"]
     assert not ollama.get("ports")
-    assert pull["command"] == ["pull", "${OLLAMA_MODEL:-qwen4:35b-a3b}"]
-    assert pull["environment"]["OLLAMA_HOST"] == "http://ollama:11434"
-    assert pull["volumes"] == ["ollama-data:/root/.ollama"]
 
 
 def test_embedded_model_preparation_uses_persistent_auto_data_paths():
@@ -150,18 +147,16 @@ def test_embedded_host_ollama_overlay_pulls_into_native_gpu_runtime():
     base = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     overlay = yaml.safe_load((REPO_ROOT / "docker-compose.embedded-host.yml").read_text(encoding="utf-8"))
     server = overlay["services"]["autoyou"]
-    pull = overlay["services"]["host-ollama-model-pull"]
+    assert "host-ollama-model-pull" not in overlay["services"]
 
     assert base["services"]["autoyou"]["image"] == "${AUTOYOU_SERVER_IMAGE:-autoyou-server-autoyou:latest}"
     assert server["environment"]["OLLAMA_API_BASE"] == "${OLLAMA_API_BASE:-http://host.docker.internal:11434}"
-    assert pull["image"] == base["services"]["autoyou"]["image"]
-    assert pull["entrypoint"] == ["python", "scripts/pull_ollama_model.py"]
-    assert pull["command"] == ["${OLLAMA_MODEL:-qwen4:35b-a3b}"]
-    assert pull["restart"] == "no"
+    assert server["environment"]["AUTOYOU_PREPARE_OLLAMA_MODEL"] == "1"
+    assert "host.docker.internal:host-gateway" in server["extra_hosts"]
     assert server["environment"]["AUTOYOU_PREPARE_MEDIA_MODELS"] == "1"
     assert server["entrypoint"] == ["python", "scripts/prepare_embedded_models.py"]
     assert server["command"] == ["--start-server"]
-    assert server["depends_on"]["host-ollama-model-pull"]["condition"] == "service_completed_successfully"
+    assert "starter_model()" in (REPO_ROOT / "scripts/prepare_embedded_models.py").read_text(encoding="utf-8")
 
 
 def test_docker_image_can_build_the_portable_media_engine():

@@ -948,6 +948,7 @@ def test_synthesize_system_tts_retries_with_windows_sapi_when_python_output_is_e
 
     monkeypatch.setattr(audio_manager_module, "_should_use_python_tts_subprocess", lambda: True)
     monkeypatch.setattr(audio_manager_module.sys, "platform", "win32")
+    monkeypatch.setattr(audio_manager_module, "_sapi_wave", lambda *args: None)
 
     def fake_run(args, **kwargs):
         calls.append(args[0])

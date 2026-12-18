@@ -69,7 +69,7 @@ Name: "custom"; Description: "Custom setup"; Flags: iscustom
 
 [Components]
 Name: "core"; Description: "AutoYou desktop"; Types: easy custom; Flags: fixed
-Name: "fullmodels"; Description: "Full local AI models (about 50 GB; requires an Internet connection)"; Types: easy custom
+Name: "fullmodels"; Description: "Full local AI models (up to about 50 GB; requires an Internet connection)"; Types: easy custom
 Name: "pi"; Description: "Pi coding subagent (downloads the optional Pi runtime)"; Types: easy
 Name: "tv"; Description: "AutoYou TV & media streaming (configures FFmpeg for playback)"; Types: easy
 
@@ -90,7 +90,7 @@ Name: "{autodesktop}\AutoYou"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktop
 Name: "{group}\Download or repair local AI models"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -ExecutionPolicy Bypass -File ""{app}\Installer\Setup-FullModels.ps1"" -AppRoot ""{app}"""; WorkingDir: "{app}"; Components: fullmodels
 
 [Run]
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Description: "Download full local AI models (about 50 GB)"; StatusMsg: "Preparing local chat, voice, image, and video models..."; Parameters: "-NoLogo -NoProfile -ExecutionPolicy Bypass -File ""{app}\Installer\Setup-FullModels.ps1"" -AppRoot ""{app}"""; WorkingDir: "{app}"; Components: fullmodels; Flags: postinstall runasoriginaluser waituntilterminated
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Description: "Download full local AI models (up to about 50 GB)"; StatusMsg: "Preparing local chat, voice, image, and video models..."; Parameters: "-NoLogo -NoProfile -ExecutionPolicy Bypass -File ""{app}\Installer\Setup-FullModels.ps1"" -AppRoot ""{app}"""; WorkingDir: "{app}"; Components: fullmodels; Flags: postinstall runasoriginaluser waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch AutoYou"; Flags: postinstall nowait skipifsilent
 
 [Code]

@@ -39,6 +39,7 @@ from shared.ollama_capabilities import (
 )
 from shared.ollama_gateway import resolve_ollama_thinking_enabled, resolve_ollama_thinking_level
 from shared.ollama_model_resolver import (
+    configured_ollama_model,
     choose_ollama_model,
     effective_ollama_model,
     resolve_ollama_model,
@@ -241,6 +242,27 @@ def _resolve_ollama_thinking_enabled(*, qwen4: bool = False) -> bool:
     return resolve_ollama_thinking_enabled(_load_model_behavior_config().get("show_thinking"), qwen4=qwen4)
 
 
+def apply_task_effort(model: str, request: str, options: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply automatic Qwen4 effort per turn without mutating shared LiteLLM defaults."""
+    if not request or options.get("think") != "high" or not is_qwen4_model(model):
+        return options
+    if _resolve_ollama_thinking_level() is not None:
+        return options
+    think = resolve_ollama_think_option(model, True, request_text=request)
+    if think == "high":
+        return options
+    adjusted = {**options, "think": think}
+    if think is False:
+        # Recompute only fields still at the thinking preset. Keep per-call
+        # adjustments, custom presets and the specialist's output budget.
+        before = get_litellm_behavior_kwargs(qwen4=True, think="high")
+        after = get_litellm_behavior_kwargs(qwen4=True, think=False)
+        for name, value in after.items():
+            if name not in options or options[name] == before.get(name):
+                adjusted[name] = value
+    return adjusted
+
+
 def _resolve_ollama_thinking_level() -> Optional[str]:
     """Return an optional Ollama thinking level selected by the operator."""
     return resolve_ollama_thinking_level(_load_model_behavior_config().get("thinking_level"))
@@ -322,7 +344,7 @@ def _filter_ollama_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in kwargs.items() if k not in _OLLAMA_ONLY_KWARGS}
 
 def _configured_ollama_model_name() -> str:
-    return str(os.getenv("OLLAMA_MODEL", "qwen3.5:4b") or "qwen3.5:4b").strip()
+    return configured_ollama_model()
 
 def _load_model_behavior_config() -> Dict[str, Any]:
     try:

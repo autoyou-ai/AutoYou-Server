@@ -35,6 +35,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from shared.local_model_policy import starter_model
 from shared.ollama_capabilities import normalize_ollama_model_name, resolve_installed_ollama_model
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ EFFECTIVE_MODEL_ENV = "AUTOYOU_EFFECTIVE_OLLAMA_MODEL"
 # The configured model the published answer was derived from. A config change
 # makes the published answer stale until the next probe.
 EFFECTIVE_FOR_ENV = "AUTOYOU_EFFECTIVE_OLLAMA_MODEL_FOR"
-DEFAULT_OLLAMA_MODEL = "qwen3.5:4b"
+DEFAULT_OLLAMA_MODEL = starter_model("")
 DEFAULT_API_BASE = "http://localhost:11434"
 
 STATE_READY = "ready"
@@ -212,7 +213,8 @@ class OllamaModelResolution:
 
 
 def configured_ollama_model(default: str = DEFAULT_OLLAMA_MODEL) -> str:
-    return normalize_ollama_model_name(os.environ.get(CONFIGURED_MODEL_ENV) or default)
+    tag = normalize_ollama_model_name(os.environ.get(CONFIGURED_MODEL_ENV) or default)
+    return DEFAULT_OLLAMA_MODEL if tag.casefold() == "auto" else tag
 
 
 def ollama_api_base() -> str:
@@ -226,6 +228,8 @@ def effective_ollama_model(configured: Any = None, *, default: str = DEFAULT_OLL
     configured model.
     """
     wanted = normalize_ollama_model_name(configured) if configured else configured_ollama_model(default)
+    if wanted.casefold() == "auto":
+        wanted = DEFAULT_OLLAMA_MODEL
     published = normalize_ollama_model_name(os.environ.get(EFFECTIVE_MODEL_ENV) or "")
     published_for = normalize_ollama_model_name(os.environ.get(EFFECTIVE_FOR_ENV) or "")
     if published and published_for.casefold() == wanted.casefold():
@@ -287,6 +291,8 @@ def resolve_ollama_model(
     child processes, and logs a substitution once.
     """
     wanted = normalize_ollama_model_name(configured) if configured else configured_ollama_model()
+    if wanted.casefold() == "auto":
+        wanted = DEFAULT_OLLAMA_MODEL
     base = str(api_base or ollama_api_base()).strip().rstrip("/")
     if installed is None:
         now = time.monotonic()

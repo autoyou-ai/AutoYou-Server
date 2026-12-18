@@ -1959,7 +1959,7 @@
                     ? "GPT-OSS always reasons; the level controls its effort. The Show model thinking toggle controls whether reasoning is exposed in chat."
                     : "The level is passed to Ollama only when this model reports thinking support.";
                 if (thinkingOptions.some(function (item) { return item.value === "xhigh"; })) {
-                    thinkingHint = "Qwen4 uses High by default. Select Off to disable reasoning.";
+                    thinkingHint = "Auto uses High for most requests, Off for greetings, Low for simple lookups and XHigh for complex recovery. Select a level to keep it fixed.";
                 }
                 thinkingMarkup = field("Thinking level", select("modelBehavior.thinking_level", thinkingOptions), thinkingHint);
             } else if (thinkingCapabilityAvailable) {
@@ -8822,7 +8822,9 @@
             // Nothing installed yet: one consent sets it all up; the choices below can wait.
             return localAiCard + "<div class=\"ayu-inline-actions\">" + button("Set up the rest first", "setup-model-later", "ghost", "arrowRight", "sm") + "</div>";
         }
-        return field("Local model", select("aiProvider.ollama_model", options), "Continue uses this selection. Models that need downloading are marked above.")
+        var recommended = getByPath(state.setup.payload, "ollama.recommended_model", "");
+        var hint = (recommended ? "Recommended for this computer: " + recommended + ". " : "") + "Continue uses this selection. Models that need downloading are marked above.";
+        return field("Local model", select("aiProvider.ollama_model", options), hint)
             + "<div id=\"ayu-setup-model-status\" class=\"ayu-note ayu-note-" + (matches.length === 1 && !state.setup.modelCheckError ? "green" : "amber") + "\" role=\"status\" tabindex=\"-1\">" + status + (matches.length !== 1 ? "<div class=\"ayu-inline-actions\">" + button("Set up the rest first", "setup-model-later", "ghost", "arrowRight", "sm") + "</div>" : "") + "</div>"
             + "<div class=\"ayu-inline-actions\">" + button("Save local model", "setup-save-local-model", "secondary", "save", "sm") + button("Download or manage models", "setup-open-screen:ai:models", "secondary", "download", "sm") + "</div>";
     }

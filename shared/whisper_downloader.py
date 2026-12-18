@@ -587,6 +587,7 @@ class WhisperCppRecorder:
 
         self._audio_buffer: list[bytes] = []
         self._buffer_lock = threading.Lock()
+        self.on_recording_start = None
         self._utterance_queue: queue.Queue[str] = queue.Queue()
         self._running = False
         self._stop_event = threading.Event()
@@ -699,6 +700,9 @@ class WhisperCppRecorder:
             if not should_transcribe:
                 return
 
+            from shared.live_speech import has_speech_signal
+            if not has_speech_signal(pcm):
+                return
             transcription = self._transcribe(pcm)
             if transcription:
                 self._utterance_queue.put(transcription)
@@ -736,6 +740,8 @@ class WhisperCppRecorder:
                 chunk_duration = self._pcm_duration_seconds(chunk)
 
                 if is_speech:
+                    if not speech_buffer and self.on_recording_start:
+                        self.on_recording_start()
                     speech_buffer.append(chunk)
                     silence_duration = 0.0
                     buffered_duration += chunk_duration
