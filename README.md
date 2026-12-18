@@ -191,10 +191,11 @@ secret manager. Keep real passwords out of shared commands, issues, and screensh
    show the **Set up your phone** QR. In the app's **Settings**, scan it (**Automatic
    Configuration > Scan QR** on iPhone, **Scan setup QR** on Android), confirm, and tap **Connect**.
 
-   Or pair by hand: on the app's **Connection** tab, tap **Local Pair - same Wi-Fi / network**
-   and enter an address and port from the **Local Pair** panel. Under **More configuration**, enter
-   the server password and match the **Security Mode** and **Pairing Security Tier** set in
-   **Security**. Secure Professional also asks for the current authenticator code.
+   To pair by hand, choose **Local Pair** on the app's **Connection** tab and enter an address
+   and port from the **Local Pair** panel. Open **More configuration → Local Pair Settings**,
+   enter the server password and match the computer's **Security Mode**. Use **Secure** or
+   **Secure Professional** on Wi-Fi. Both use Enhanced pairing automatically. Secure Professional
+   also asks for the current authenticator code.
 5. Open **Chat** and send:
 
    > Format this list with one item per line, each starting with a dash and a space. Output only the list: Buy apples, Return library books, Water plants.
@@ -524,8 +525,10 @@ store.
 | **Quick Pairing** (B)   | A client can pair with a single chat message. Best compatibility.                       |
 | **Enhanced Pairing** (A) | Every client must complete an extra hello round trip first, which makes guessing harder. |
 
-Local Pair, Bluetooth Pair, and Cloud Pair always use the Enhanced flow; Auto Pair and one-time
-codes follow your setting.
+In secure modes, Local Pair, Bluetooth Pair and Cloud Pair use Enhanced pairing automatically.
+For Auto Pair, one-time codes and Telegram Link, the mobile app can use Enhanced with either
+server tier. Quick requires a server that allows Tier B. WebRTC negotiates transport security
+separately from this password exchange.
 
 **Access roles for paired browsers.** A paired device's browser gets the `viewer`, `editor`, or
 `admin` role. Credentials and security settings can be changed only from the computer itself or
