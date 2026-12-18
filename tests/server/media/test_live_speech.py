@@ -4,6 +4,10 @@
 # AI/ML training use prohibited without written authorization (License S3.9).
 
 """Synthetic call audio only. Never access a real microphone or play sound locally."""
+import os
+import sys
+import threading
+import time
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -183,3 +187,66 @@ def test_caption_never_repeats_a_spoken_answer(call):
     call._recording_started(call._stt_generation)
     call._speech_preview(call._stt_generation, "here is the weather")
     assert not any(e.get("event") == "transcript_preview" for e in events)
+
+
+def test_caption_budget_expires_without_decoder_callbacks(call):
+    call.tts_track = None
+    received = []
+    call.recorder.feed_audio = received.append
+    call.set_transcript_previews(True)
+    call._recording_started(call._stt_generation, capture=False)
+    call._caption_until = time.monotonic() - 1
+    call.input_queue.put_nowait(b"\0" * 640)
+    call.input_queue.put_nowait(None)
+    call._feed_audio_loop()
+    assert received == [b"\0" * 640]
+    assert call._caption_until == 0
+    assert call.recorder.realtime_processing_pause == audio.WUIFT_HOLD_SILENCE_SECONDS
+    call._recording_started(call._stt_generation, capture=False)
+    assert call.recorder.realtime_processing_pause == 1.2
+
+
+@pytest.mark.skipif(sys.platform != "win32" or os.getenv("AUTOYOU_TEST_REALTIME_STT") != "1",
+                    reason="requires the optional RealtimeSTT runtime and Windows speech synthesis")
+def test_live_synthetic_speech_captions_then_one_final(tmp_path, monkeypatch):
+    """Feed synthesized 20 ms PCM frames through the same headless recorder as a call."""
+    import soundfile
+    from scipy.signal import resample_poly
+
+    assert os.environ.get("AUTOYOU_TEST_ROOT")
+    assert audio.AudioToTextRecorder is not None
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path / "torch"))
+    path = tmp_path / "synthetic.wav"
+    audio._sapi_wave(
+        "The yellow umbrella is by the front door and the blue notebook is on the table by the window.",
+        str(path), "default", audio.SYSTEM_TTS_BASE_RATE,
+    )
+    samples, rate = soundfile.read(path, always_2d=True)
+    mono = resample_poly(samples.mean(axis=1), 16000, rate)
+    pcm = bytes(16000) + (mono.clip(-1, 1) * 32767).astype("<i2").tobytes() + bytes(64000)
+    captions, turns = [], []
+    finished = threading.Event()
+
+    def status(event):
+        if event["event"] == "transcript_preview":
+            captions.append(event["detail"])
+
+    def submit(text):
+        turns.append(text)
+        finished.set()
+
+    settings = {"stt": {"model": "base", "device": "cpu", "compute_type": "int8",
+                        "language": "en", "post_speech_silence_duration": 0.9}}
+    manager = audio.AudioManager(submit, settings_provider=lambda: settings, status_callback=status)
+    try:
+        manager._voice_capture_enabled = False
+        manager.set_transcript_previews(True)
+        assert manager._stt_initialization_event.wait(60) and manager.recorder is not None
+        for offset in range(0, len(pcm), 640):
+            manager.process_audio_chunk(pcm[offset:offset + 640])
+            time.sleep(0.02)
+        assert finished.wait(15)
+        assert any(captions) and captions[-1] == ""
+        assert len(turns) == 1 and "umbrella" in turns[0].lower()
+    finally:
+        manager.close()

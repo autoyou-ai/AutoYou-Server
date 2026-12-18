@@ -3181,6 +3181,10 @@ class AudioManager:
                     recorder.feed_audio(chunk)
                     # Bound partial inference even when the decoder returns no
                     # text or the caller keeps WUIFT held through a long pause.
+                    if getattr(self, "_caption_until", 0) and time.monotonic() >= self._caption_until:
+                        with self._preview_lock:
+                            if recorder is self.recorder and self._caption_until and time.monotonic() >= self._caption_until:
+                                self._end_caption()
                     if getattr(self, "_preview_until", 0) and time.monotonic() >= self._preview_until:
                         with self._preview_lock:
                             if self._preview_until and time.monotonic() >= self._preview_until:
