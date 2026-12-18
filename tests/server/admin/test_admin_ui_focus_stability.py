@@ -76,7 +76,11 @@ def test_empty_chat_keeps_the_conversation_space_for_history_and_composer():
     chat_rules = [body for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", styles) if "ayu-chat" in selector]
     assert chat_rules
     assert not any("min-height: 320px" in body for body in chat_rules)
-    assert "max-height: 190px" in styles
+    # A compact picker uses the thread's grid cell. A 190px cap previously
+    # left only a single history row after the search and filter controls.
+    assert ".ayu-chat-workspace.history-open .ayu-chat-history { display: flex; }" in styles
+    assert ".ayu-chat-workspace.history-open .ayu-chat-thread { visibility: hidden; }" in styles
+    assert not any("max-height: 190px" in body for body in chat_rules)
 
 
 def test_admin_ui_live_pollers_request_passive_renders():

@@ -67,3 +67,31 @@ async def test_the_answer_replaces_the_announcement_on_the_phone(monkeypatch, tm
         and not (sent.payload.get("metadata") or {}).get("is_progress")
     ]
     assert replies == [("Let me calculate that.", True), (ANSWER, True), (ANSWER, False)]
+
+
+@pytest.mark.asyncio
+async def test_caption_control_stays_on_its_active_transport_and_is_never_replayed(monkeypatch, tmp_path):
+    import server
+
+    session = "synthetic-live"
+    webrtc, channel, _, _ = connect_device(tmp_path, monkeypatch)
+    session_token = object()
+    manager = SimpleNamespace(_caption_session=session_token)
+    monkeypatch.setitem(server.STATE.audio_managers, session, manager)
+    payload = {"event": "transcript_preview", "detail": "first words", "_session": session_token}
+    await webrtc._publish_voice_call_status(session, payload)
+    assert not channel.sent
+    webrtc.voice_call_client_active_by_session[session] = True
+    monkeypatch.setattr(webrtc, "_assistant_gates_calls", lambda key: True)
+    await webrtc._publish_voice_call_status(session, payload)
+    assert not channel.sent
+    monkeypatch.setattr(webrtc, "_assistant_gates_calls", lambda key: False)
+    await webrtc._publish_voice_call_status(session, payload)
+    assert len(channel.sent) == 1
+    wire = channel.sent[0].payload
+    assert wire["detail"] == "first words"
+    assert "_session" not in wire
+    assert session not in webrtc.voice_call_status_by_session
+    manager._caption_session = object()
+    await webrtc._publish_voice_call_status(session, payload)
+    assert len(channel.sent) == 1

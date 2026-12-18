@@ -91,6 +91,7 @@ def build_admin_ui_shell_html(*, page_title: str, current_theme: str) -> str:
   <title>{escaped_title}</title>
   <link rel="icon" type="image/png" href="/assets/logo.png">
   <link rel="stylesheet" href="/assets/admin-ui.css">
+  <link rel="stylesheet" href="/assets/chat-rich.css">
 </head>
 <body>
   <div id="autoyou-admin-root">
@@ -98,6 +99,7 @@ def build_admin_ui_shell_html(*, page_title: str, current_theme: str) -> str:
       <p style="margin: 0; font-size: 16px; line-height: 1.5; text-align: center;">Loading AutoYou server admin...</p>
     </main>
   </div>
+  <script src="/assets/chat-rich.js"></script>
   <script src="/assets/admin-ui.js"></script>
 </body>
 </html>

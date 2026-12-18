@@ -31,6 +31,9 @@ AUTOYOU_ASSISTANT_TURN_STATE_KEY = "autoyou_assistant_turn"
 # message). Set by the server on every run; the root then adds a system note
 # instead of the server sending made-up words as the user.
 AUTOYOU_TURN_CONTINUATION_STATE_KEY = "autoyou_turn_continuation"
+# Per-run budget. A negative value clears goal mode on an ordinary turn.
+AUTOYOU_GOAL_REMAINING_STATE_KEY = "autoyou_goal_remaining"
+GOAL_CHECKPOINT = "[[goal:continue]]"
 # Lightweight descriptors for media/file attachments present on the current turn
 # and the most recent media attachments in the session (no raw base64 payloads).
 AUTOYOU_TURN_ATTACHMENTS_STATE_KEY = "autoyou_turn_attachments"

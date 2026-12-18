@@ -99,6 +99,7 @@ if(scenario.startsWith('outdated')) {
         complete(posts[1].request_id);await until(()=>state.chat.turns.length===0);
         assert.equal(stopCalls,scenario==='stop'||scenario==='preaccept'?1:0);
         assert.equal(state.chat.messages.filter(m=>m.role==='assistant').length,['queue','acklost'].includes(scenario)?2:1);
+        if(['queue','acklost'].includes(scenario))assert.deepEqual(state.chat.messages.map(m=>m.role),['user','assistant','user','assistant']);
         if(['stop','preaccept'].includes(scenario))assert.equal(state.chat.messages[0].deliveryState,'stopped');
     }
 }

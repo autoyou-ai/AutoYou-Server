@@ -73,3 +73,24 @@ async def test_sync_chat_remains_compatible_and_job_routes_require_login():
         assert (await client.post("/api/chat", json={"message": "synthetic"})).status_code == 401
         assert (await client.get("/api/chat/requests/synthetic-turn")).status_code == 401
         assert (await client.post("/api/chat/requests/synthetic-turn/stop")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_admin_preview_is_scoped_and_never_survives_stop():
+    ready = asyncio.Event()
+
+    async def handler(request, url, **kwargs):
+        await kwargs["on_chunk"]({"content": {"parts": [{"text": "## Update"}, {"thought": True, "text": "hidden"}]}})
+        ready.set()
+        await asyncio.Event().wait()
+
+    app, _ = application(handler)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://testserver") as client:
+        sent = await client.post("/api/chat", json={"async": True, "message": "synthetic", "session_id": "synthetic-turn"})
+        await asyncio.wait_for(ready.wait(), timeout=2)
+        path = "/api/chat/requests/" + sent.json()["request_id"]
+        preview = await client.get(path)
+        assert preview.json()["preview"] == "## Update"
+        assert preview.json()["response"] is None and preview.headers.get("cache-control") == "no-store"
+        stopped = await client.post(path + "/stop")
+        assert "preview" not in stopped.json() and stopped.json()["status"] == "stopped"

@@ -538,7 +538,11 @@
         // A pressed pointer counts too: a background render between mousedown and
         // mouseup replaces the button under the cursor and the click is lost.
         // Selected text counts as well: a refresh would clear what the reader is copying.
-        return renderState.composing || renderState.pointerDown || Boolean(activeAdminControl()) || hasActiveTextSelection();
+        // Live inputs stay mounted. Let their search results and status panels
+        // update while typing, but leave native pickers and IME sessions alone.
+        var active = activeAdminControl();
+        return renderState.composing || renderState.pointerDown || hasActiveTextSelection()
+            || Boolean(active && (active.tagName === "SELECT" || active.isContentEditable));
     }
 
     function attrSelector(name, value) {
@@ -563,7 +567,9 @@
         }
         syncBoundControl(element);
         var snapshot = {
-            screen: state.screen,
+            screen: root.firstElementChild.getAttribute("data-screen") || state.screen,
+            node: element,
+            editor: element.getAttribute("data-editor") || "",
             tag: String(element.tagName || "").toLowerCase(),
             type: String(element.getAttribute("type") || "").toLowerCase(),
             bind: element.getAttribute("data-bind") || "",
@@ -595,6 +601,7 @@
                 return false;
             }
         }
+        if (snapshot.editor && snapshot.editor !== element.getAttribute("data-editor")) return false;
         if (snapshot.bind && element.getAttribute("data-bind") !== snapshot.bind) {
             return false;
         }
@@ -648,8 +655,9 @@
         if (!snapshot || snapshot.screen !== state.screen || !root) {
             return;
         }
+        if (snapshot.node && snapshot.node === document.activeElement && snapshot.node.isConnected) return;
         var element = findControlForSnapshot(snapshot);
-        if (!element || element.disabled) {
+        if (!element || element.disabled || element.closest("[hidden], [inert]")) {
             return;
         }
         var chatDraftChanged = snapshot.role === "chat-input" && state.chat.composer !== snapshot.value;
@@ -679,8 +687,8 @@
         }
     }
 
-    // Every applied render rebuilds the page, which would drop keyboard focus to
-    // the page body. Keep it on the tab, button, link or disclosure that had it.
+    // A section or conditional panel may change shape. Recover the equivalent
+    // keyboard target if it moved to a different container.
     function captureActiveTab() {
         var element = document.activeElement;
         if (!root || !element || !root.contains(element) || isAdminFormControl(element)) {
@@ -713,7 +721,7 @@
         }
         var matches = root.querySelectorAll(focusTargetSelector(snapshot));
         var element = matches[snapshot.index] || matches[0];
-        if (!element || element.disabled) {
+        if (!element || element.disabled || element.closest("[hidden], [inert]")) {
             return;
         }
         try {
@@ -795,6 +803,7 @@
             return;
         }
         renderApp({ passive: true, force: true });
+        if (state.screen === "chat") syncChatTurnControls();
     }
 
     function flushPassiveRenderSoon() {
@@ -1455,6 +1464,7 @@
                 }
             }
         }
+        var origin = document.activeElement;
         var textarea = document.createElement("textarea");
         textarea.value = text;
         textarea.setAttribute("readonly", "");
@@ -1462,7 +1472,7 @@
         textarea.style.left = "-9999px";
         textarea.style.top = "0";
         document.body.appendChild(textarea);
-        textarea.focus();
+        textarea.focus({ preventScroll: true });
         textarea.select();
         try {
             if (!document.execCommand || !document.execCommand("copy")) {
@@ -1470,6 +1480,7 @@
             }
         } finally {
             document.body.removeChild(textarea);
+            focusWithoutScroll(origin);
         }
     }
 
@@ -1602,7 +1613,7 @@
         var iconMarkup = pending
             ? "<span class=\"ayu-btn-spinner\" aria-hidden=\"true\"></span>"
             : (iconName ? icon(iconName) : "");
-        return "<button class=\"ayu-btn ayu-btn-" + escapeHtml(variant || "secondary") + (size ? " ayu-btn-" + escapeHtml(size) : "") + (pending ? " is-loading" : "") + "\" type=\"button\" data-action=\"" + escapeHtml(action) + "\"" + (pending ? " disabled aria-busy=\"true\"" : "") + (extraAttrs ? " " + extraAttrs : "") + ">" + iconMarkup + "<span>" + escapeHtml(label) + "</span></button>";
+        return "<button class=\"ayu-btn ayu-btn-" + escapeHtml(variant || "secondary") + (size ? " ayu-btn-" + escapeHtml(size) : "") + (pending ? " is-loading" : "") + "\" type=\"button\" data-action=\"" + escapeHtml(action) + "\"" + (pending ? " aria-disabled=\"true\" aria-busy=\"true\"" : "") + (extraAttrs ? " " + extraAttrs : "") + ">" + iconMarkup + "<span>" + escapeHtml(label) + "</span></button>";
     }
 
     function iconButton(action, label, iconName, extraClass, extraAttrs) {
@@ -1651,10 +1662,10 @@
         return groups[0][0];
     }
 
-    function organizeSettingsSections() {
+    function organizeSettingsSections(scope) {
         var groups = SETTINGS_SECTIONS[state.screen];
         if (!groups) return;
-        var screen = root.querySelector(".ayu-screen");
+        var screen = (scope || root).querySelector(".ayu-screen");
         if (!screen) return;
         var panels = Array.from(screen.querySelectorAll(".ayu-panel[data-panel-title]")).filter(function (element) {
             return !element.parentElement.closest(".ayu-panel, .ayu-disclosure");
@@ -1668,6 +1679,7 @@
         state.sections[state.screen] = selected;
         var nav = document.createElement("nav");
         nav.className = "ayu-section-nav";
+        nav.dataset.activeSection = selected;
         nav.setAttribute("aria-label", currentTitle() + " sections");
         nav.innerHTML = available.map(function (group) {
             return "<button type=\"button\" class=\"ayu-tab" + (selected === group[0] ? " active" : "") + "\" data-action=\"settings-section:" + group[0] + "\" aria-current=\"" + (selected === group[0] ? "page" : "false") + "\">" + escapeHtml(group[1]) + "</button>";
@@ -3334,7 +3346,9 @@
     }
 
     function scrollIntoViewIfPresent(selector, options) {
+        var revision = routeRevision;
         window.requestAnimationFrame(function () {
+            if (revision !== routeRevision) return;
             var element = document.querySelector(selector);
             if (!element || typeof element.scrollIntoView !== "function") {
                 return;
@@ -3344,26 +3358,12 @@
     }
 
     function scrollShellToTop() {
-        window.requestAnimationFrame(function () {
-            var scrollRoot = document.scrollingElement || document.documentElement || document.body;
-            var main = document.querySelector(".ayu-main");
-            var mainWrap = document.querySelector(".ayu-main-wrap");
-            if (scrollRoot) {
-                scrollRoot.scrollTop = 0;
-            }
-            if (document.documentElement) {
-                document.documentElement.scrollTop = 0;
-            }
-            if (document.body) {
-                document.body.scrollTop = 0;
-            }
-            if (main) {
-                main.scrollTop = 0;
-            }
-            if (mainWrap) {
-                mainWrap.scrollTop = 0;
-            }
-            window.scrollTo(0, 0);
+        if (!root) return;
+        // The destination is mounted. A later frame can race the first scroll
+        // gesture on this page, then save an incorrect position for Back.
+        window.scrollTo(0, 0);
+        root.querySelectorAll(".ayu-main, .ayu-main-wrap").forEach(function (node) {
+            node.scrollTop = 0;
         });
     }
 
@@ -3830,6 +3830,19 @@
         }
     }
 
+    // A completed download or a save in a different panel can bring a full
+    // bootstrap with it. Retain edits whose server value has not changed.
+    // These are the old values of ordinary fields, never a second credential store.
+    var editedFields = new Map();
+    function trackFieldEdit(input) {
+        var path = input.getAttribute("data-bind");
+        if (!path || input.type === "password" || /(?:password|secret|token|key|credential|^security\.|^agentWorkbench\.|^desktopAssets\.|\.\d+\.)/i.test(path)) return;
+        var initial = editedFields.has(path) ? editedFields.get(path) : getByPath(state.forms, path, null);
+        var value = input.type === "checkbox" ? input.checked : input.value;
+        if (initial == null || String(initial) === String(value)) editedFields.delete(path);
+        else editedFields.set(path, initial);
+    }
+
     function applyBootstrap(bootstrap) {
         state.bootstrap = bootstrap;
         if (!state.profileImage.dataUrl && !state.profileImage.loading) state.profileImage.checked = false;
@@ -3843,13 +3856,18 @@
         state.agentWorkbench.stale = true;
         state.agentWorkbench.payload = null;
         state.operations.stale = true;
-        state.profileMenuOpen = false;
         if (state.selectedAgentName && !getByPath(bootstrap, "agents.agent_details." + state.selectedAgentName, null)) {
             state.selectedAgentName = "";
             state.agentWorkbench.detail = null;
         }
+        var previous = state.forms;
         initializeForms(bootstrap);
-        applyTheme(getByPath(bootstrap, "admin.theme", "dark"));
+        editedFields.forEach(function (initial, path) {
+            var draft = getByPath(previous, path, null);
+            if (draft != null && getByPath(state.forms, path, null) === initial) setByPath(state.forms, path, draft);
+            else editedFields.delete(path);
+        });
+        applyTheme(getByPath(state.forms, "overview.adminTheme", getByPath(bootstrap, "admin.theme", "dark")));
     }
 
     async function refreshBootstrap(successMessage) {
@@ -4690,7 +4708,7 @@
 
     function chatDataUrl(attachment) {
         if (!attachment) return "";
-        if (attachment.previewUrl) return attachment.previewUrl;
+        if (chatTrackedObjectUrls.indexOf(attachment.previewUrl) >= 0) return attachment.previewUrl;
         if (!attachment.data) return "";
         return "data:" + String(attachment.mimetype || "application/octet-stream") + ";base64," + attachment.data;
     }
@@ -4713,7 +4731,8 @@
         var item = attachment || {};
         var kind = String(item.kind || chatKindForMime(item.mimetype));
         var serverUrl = item.available === false ? "" : chatMediaUrl(item, false);
-        var source = item.previewUrl || serverUrl || (item.data ? chatDataUrl(item) : "");
+        var localUrl = chatTrackedObjectUrls.indexOf(item.previewUrl) >= 0 ? item.previewUrl : "";
+        var source = localUrl || serverUrl || (item.data ? chatDataUrl(item) : "");
         var preview = "";
         if (source && kind === "image") {
             preview = "<a class=\"ayu-chat-attachment-link\" href=\"" + escapeHtml(source) + "\" target=\"_blank\" rel=\"noopener\"><img class=\"ayu-chat-attachment-preview\" src=\"" + escapeHtml(source) + "\" alt=\"" + escapeHtml(chatAttachmentLabel(item)) + "\" loading=\"lazy\"></a>";
@@ -4721,6 +4740,10 @@
             preview = "<audio class=\"ayu-chat-audio\" controls preload=\"" + (item.data ? "metadata" : "none") + "\" src=\"" + escapeHtml(source) + "\"></audio>";
         } else if (source && kind === "video") {
             preview = "<video class=\"ayu-chat-video\" controls preload=\"none\" src=\"" + escapeHtml(source) + "\"></video>";
+        }
+        if (!preview && source && window.AutoYouRich) {
+            var file = window.AutoYouRich.file(chatAttachmentLabel(item), source);
+            if (file) preview = file.outerHTML;
         }
         var sourceLabel = CHAT_MEDIA_SOURCE_LABELS[String(item.source || "")] || "";
         var meta = [sourceLabel, formatByteSize(item.size_bytes || item.sizeBytes || 0)].filter(Boolean).join(" · ");
@@ -4731,6 +4754,21 @@
         return "<div class=\"ayu-chat-attachment\"><div class=\"ayu-chat-attachment-icon\">" + icon(kind === "audio" ? "mic" : (kind === "video" ? "video" : (kind === "image" ? "page" : "file"))) + "</div><div class=\"ayu-chat-attachment-copy\"><strong>" + escapeHtml(chatAttachmentLabel(item)) + "</strong><small>" + escapeHtml(meta) + "</small>" + missing + transcript + preview + "</div>" + download + remove + "</div>";
     }
 
+    // Parsing a long document once per voice update made polling proportional
+    // to the entire transcript. Discard its cached markup with the message.
+    var chatDocuments = new WeakMap();
+    function chatDocument(item, body) {
+        var cached = chatDocuments.get(item);
+        if (cached && cached.source === body) return cached;
+        var result = { source: body, formatted: "", actions: "" };
+        if (body && window.AutoYouRich) {
+            result.formatted = window.AutoYouRich.render(body).outerHTML;
+            result.actions = window.AutoYouRich.actions(body).outerHTML;
+        } else result.formatted = "<p>" + escapeHtml(body).replace(/\n/g, "<br>") + "</p>";
+        chatDocuments.set(item, result);
+        return result;
+    }
+
     function chatMessageMarkup(message) {
         var item = message || {};
         var role = item.role === "user" ? "user" : "assistant";
@@ -4738,6 +4776,8 @@
         var body = String(item.content || "").trim();
         var attachmentHtml = attachments.map(function (attachment) { return chatAttachmentMarkup(attachment); }).join("");
         var timestamp = item.timestamp ? formatTimestamp(item.timestamp) : "";
+        var doc = chatDocument(item, body);
+        var formatted = doc.formatted, actions = doc.actions;
         // The owner's turns read as theirs even inside someone else's
         // conversation; everyone else keeps their own name and face.
         var counterpart = chatThreadIdentity();
@@ -4746,7 +4786,13 @@
         var human = role === "assistant" && item.human === true;
         var face = role === "user" ? chatFaceMarkup(mine ? { is_self: true } : counterpart, "message") : (human ? chatFaceMarkup({ is_self: true }, "message") : "<div class=\"ayu-chat-avatar\">AI</div>");
         var authorName = role === "user" ? (mine ? "You" : counterpart.name) : (human ? "You · sent to the device" : "AutoYou");
-        return "<article class=\"ayu-chat-message " + role + (role === "user" && !mine ? " from-other" : "") + "\">" + face + "<div class=\"ayu-chat-message-body\"><div class=\"ayu-chat-message-meta\"><strong>" + escapeHtml(authorName) + "</strong>" + (timestamp ? "<span>" + escapeHtml(timestamp) + "</span>" : "") + "</div>" + (body ? "<div class=\"ayu-chat-bubble\"><p>" + escapeHtml(body).replace(/\n/g, "<br>") + "</p>" + attachmentHtml + "</div>" : attachmentHtml) + (item.requestId ? chatTurnStatusMarkup(item) : ((item.pending ? "<small class=\"ayu-chat-pending\">Sending…</small>" : "") + (item.failed ? "<small class=\"ayu-chat-error\">Could not send</small>" : ""))) + "</div></article>";
+        var key = item.requestId || item.message_id || item.id || item.timestamp;
+        if (!key) {
+            var hash = 0;
+            for (var i = 0; i < body.length; i++) hash = (Math.imul(hash, 31) + body.charCodeAt(i)) | 0;
+            key = String(hash) + "/" + attachments.map(chatAttachmentLabel).join("/");
+        }
+        return "<article data-message-key=\"" + escapeHtml(role + ":" + key) + "\" class=\"ayu-chat-message " + role + (role === "user" && !mine ? " from-other" : "") + "\">" + face + "<div class=\"ayu-chat-message-body\"><div class=\"ayu-chat-message-meta\"><strong>" + escapeHtml(authorName) + "</strong>" + (timestamp ? "<span>" + escapeHtml(timestamp) + "</span>" : "") + actions + "</div>" + (body ? "<div class=\"ayu-chat-bubble\">" + formatted + attachmentHtml + "</div>" : attachmentHtml) + (item.requestId ? chatTurnStatusMarkup(item) : ((item.pending ? "<small class=\"ayu-chat-pending\">Sending…</small>" : "") + (item.failed ? "<small class=\"ayu-chat-error\">Could not send</small>" : ""))) + "</div></article>";
     }
 
     function chatThreadIdentity() {
@@ -4801,6 +4847,8 @@
     function chatSessionListMarkup() {
         var sessions = chatVisibleSessions();
         var library = chatTrainingLibraryRow();
+        var drafts = chatDraftRows();
+        if (!sessions.length && drafts) return drafts + library;
         if (!sessions.length) {
             return (library ? "<div class=\"ayu-chat-history-group\">" + library + "</div>" : "") + chatEmptyHistoryMarkup();
         }
@@ -4809,7 +4857,7 @@
             var date = String(item.last_activity || item.created_at || "").slice(0, 10) || "Earlier";
             (groups[date] = groups[date] || []).push(item);
         });
-        return (library ? "<div class=\"ayu-chat-history-group\">" + library + "</div>" : "") + Object.keys(groups).map(function (date) {
+        return drafts + (library ? "<div class=\"ayu-chat-history-group\">" + library + "</div>" : "") + Object.keys(groups).map(function (date) {
             var rows = groups[date].map(function (item) {
                 var selected = state.chat.view !== "training" && state.chat.selected && state.chat.selected.session_id === item.session_id && state.chat.selected.user_id === item.user_id;
                 var ids = " data-user-id=\"" + escapeHtml(item.user_id) + "\" data-session-id=\"" + escapeHtml(item.session_id) + "\"";
@@ -4821,11 +4869,30 @@
         }).join("");
     }
 
+    var chatLoadRevision = 0;
+    var chatListLoading = false;
+
+    function leaveChatThread() {
+        // Never let a hidden call keep listening or deliver transcripts to a
+        // different conversation. The old transport is invalidated immediately.
+        if (state.chat.call && state.chat.call.phase !== "idle") endAdminCall(true).catch(function () {});
+        var recording = state.chat.recording;
+        if (recording && recording.phase === "recording") {
+            recording.phase = "stopping";
+            if (recording.recorder.state !== "inactive") recording.recorder.stop();
+            recording.stream.getTracks().forEach(function (track) { track.stop(); });
+        }
+    }
+
     async function ensureChatData(force) {
-        if (state.chat.loading) return;
+        if (chatListLoading) return;
         if (!state.chat.userId) state.chat.userId = chatDefaultUserId();
+        if (!state.chat.loaded && !state.chat.composer) {
+            hydrateChatDrafts();
+            restoreChatDraft();
+        }
         if (!force && state.chat.loaded) return;
-        state.chat.loading = true;
+        chatListLoading = true;
         renderApp({ passive: true });
         try {
             var response = await requestJson("/api/chat/sessions?limit=100");
@@ -4841,27 +4908,34 @@
         } catch (error) {
             setNotice("error", error.message || "Chat history is unavailable.");
         } finally {
-            state.chat.loading = false;
+            chatListLoading = false;
             renderApp({ passive: true });
         }
     }
 
     async function loadChatSession(userId, sessionId) {
+        var revision = ++chatLoadRevision;
+        leaveChatThread();
         state.chat.loading = true;
         state.chat.view = "thread";
         state.chat.renaming = false;
         state.chat.pendingTitle = "";
+        saveChatDraft();
         state.chat.userId = userId || chatDefaultUserId();
         state.chat.sessionId = sessionId || "";
+        state.chat.selected = null;
+        restoreChatDraft();
         var requestedUser = state.chat.userId, requestedSession = state.chat.sessionId;
+        var closingHistory = state.chat.mobileHistoryOpen;
         state.chat.mobileHistoryOpen = false;
         state.chat.messages = [];
         state.chat.files = [];
         state.chat.training = [];
         renderApp();
+        if (closingHistory) focusWithoutScroll(root.querySelector(".ayu-chat-thread-head h2") || root.querySelector('[data-action="chat-history-toggle"]'));
         try {
             var response = await requestJson("/api/chat/session?user_id=" + encodeURIComponent(state.chat.userId) + "&session_id=" + encodeURIComponent(state.chat.sessionId));
-            if (state.chat.userId !== requestedUser || state.chat.sessionId !== requestedSession) return;
+            if (revision !== chatLoadRevision || state.chat.userId !== requestedUser || state.chat.sessionId !== requestedSession) return;
             var pendingTurns = chatConversationTurns(requestedUser, requestedSession);
             state.chat.messages = pendingTurns.length ? pendingTurns[0].messages : (Array.isArray(response && response.messages) ? response.messages : []);
             state.chat.files = Array.isArray(response && response.files) ? response.files : [];
@@ -4874,9 +4948,9 @@
                 identity: (listed && listed.identity) || (response && response.identity) || null
             });
         } catch (error) {
-            setNotice("error", error.message || "Conversation could not be opened.");
+            if (revision === chatLoadRevision) setNotice("error", error.message || "Conversation could not be opened.");
         } finally {
-            if (state.chat.userId === requestedUser && state.chat.sessionId === requestedSession) {
+            if (revision === chatLoadRevision && state.chat.userId === requestedUser && state.chat.sessionId === requestedSession) {
                 state.chat.loading = false;
                 renderApp();
             }
@@ -4887,54 +4961,19 @@
     async function refreshChatFollowUps() {
         var chat = state.chat;
         if (chatFollowUpsLoading || document.hidden || state.screen !== "chat" || chat.view === "training"
-            || chat.loading || !chat.sessionId || chatConversationTurns(chat.userId, chat.sessionId).length || hasActiveTextSelection()) return;
-        var user = chat.userId, session = chat.sessionId;
+            || chat.loading || chat.call.phase !== "idle" || !chat.sessionId || chatConversationTurns(chat.userId, chat.sessionId).length || hasActiveTextSelection()) return;
+        var user = chat.userId, session = chat.sessionId, revision = chatLoadRevision;
         chatFollowUpsLoading = true;
         try {
             var response = await requestJson("/api/chat/session?user_id=" + encodeURIComponent(user) + "&session_id=" + encodeURIComponent(session));
-            if (state.screen !== "chat" || chat.userId !== user || chat.sessionId !== session
+            if (revision !== chatLoadRevision || chat.loading || chat.call.phase !== "idle" || state.screen !== "chat" || chat.userId !== user || chat.sessionId !== session
                 || chatConversationTurns(user, session).length) return;
             var messages = Array.isArray(response.messages) ? response.messages : [];
             var files = Array.isArray(response.files) ? response.files : [];
             if (JSON.stringify(messages) === JSON.stringify(chat.messages) && JSON.stringify(files) === JSON.stringify(chat.files)) return;
-            var previousMessages = chat.messages.map(chatMessageMarkup);
-            var previousFiles = chatFilesPanelMarkup();
-            var previousHeading = chatThreadHeadMarkup(getByPath(state.bootstrap, "admin.server_name", "AutoYou-Server"));
             chat.messages = messages;
             chat.files = files;
-            var messageMarkup = messages.map(chatMessageMarkup);
-            var fileMarkup = chatFilesPanelMarkup();
-            var transcript = root.querySelector('[data-role="chat-messages"]');
-            if (transcript) {
-                var scroller = transcript.closest(".ayu-chat-transcript");
-                var atBottom = scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-                var articles = transcript.querySelectorAll("article.ayu-chat-message");
-                var appendOnly = previousMessages.length && articles.length === previousMessages.length
-                    && previousMessages.every(function (markup, index) { return markup === messageMarkup[index]; });
-                if (appendOnly) {
-                    var panel = transcript.querySelector(".ayu-chat-files");
-                    if (previousFiles !== fileMarkup) {
-                        if (panel) panel.outerHTML = fileMarkup;
-                        else if (fileMarkup) transcript.insertAdjacentHTML("afterbegin", fileMarkup);
-                    }
-                    transcript.insertAdjacentHTML("beforeend", messageMarkup.slice(previousMessages.length).join(""));
-                } else {
-                    transcript.innerHTML = fileMarkup + messageMarkup.join("");
-                }
-                if (atBottom) scroller.scrollTop = scroller.scrollHeight;
-            }
-            var heading = root.querySelector(".ayu-chat-thread-head");
-            var headingMarkup = chatThreadHeadMarkup(getByPath(state.bootstrap, "admin.server_name", "AutoYou-Server"));
-            if (heading && !chat.renaming) heading.outerHTML = headingMarkup;
-            // Align only the regions patched above, so a later passive render
-            // does not remount the transcript and stop an existing player.
-            var previousTranscript = previousFiles + previousMessages.join("");
-            if (previousTranscript && renderState.markup && renderState.markup.indexOf(previousTranscript) !== -1) {
-                renderState.markup = renderState.markup.replace(previousTranscript, fileMarkup + messageMarkup.join(""));
-                if (!chat.renaming) renderState.markup = renderState.markup.replace(previousHeading, headingMarkup);
-            } else {
-                renderState.markup = null;
-            }
+            renderApp({ passive: true });
         } catch (_) {
             // A transient poll failure must leave the draft and transcript intact.
         } finally {
@@ -4952,17 +4991,22 @@
     }
 
     async function loadChatTrainingLibrary() {
+        var revision = ++chatLoadRevision;
+        leaveChatThread();
         state.chat.view = "training";
+        state.chat.mobileHistoryOpen = false;
         state.chat.renaming = false;
         state.chat.loading = true;
         renderApp();
         try {
             state.chat.trainingLibrary = await requestJson("/api/chat/voice-training?limit=300");
         } catch (error) {
-            setNotice("error", error.message || "Voice training clips are unavailable.");
+            if (revision === chatLoadRevision) setNotice("error", error.message || "Voice training clips are unavailable.");
         } finally {
-            state.chat.loading = false;
-            renderApp();
+            if (revision === chatLoadRevision) {
+                state.chat.loading = false;
+                renderApp();
+            }
         }
     }
 
@@ -4971,16 +5015,15 @@
         state.chat.renaming = true;
         state.chat.titleDraft = state.chat.selected ? String(state.chat.selected.title || "") : String(state.chat.pendingTitle || "");
         renderApp();
-        window.setTimeout(function () {
-            var input = root && root.querySelector("[data-role=\"chat-title-input\"]");
-            if (input) { input.focus(); input.select(); }
-        }, 0);
+        var input = root && root.querySelector('[data-role="chat-title-input"]');
+        if (input && !state.modal) { focusWithoutScroll(input); input.select(); }
     }
 
     function chatCancelRename() {
         state.chat.renaming = false;
         state.chat.titleDraft = "";
         renderApp();
+        if (root) focusWithoutScroll(root.querySelector('[data-action="chat-title-edit"]'));
     }
 
     async function chatSaveTitle(useAutomatic) {
@@ -4993,44 +5036,59 @@
             renderApp();
             return;
         }
-        var target = state.chat.selected;
+        var target = state.chat.selected, revision = chatLoadRevision;
         var response = await postJson("/api/chat/session/title", { user_id: target.user_id, session_id: target.session_id, title: title });
         var applied = {
             title: response.title || target.auto_title || "Conversation",
             custom_title: Boolean(response.custom_title)
         };
-        state.chat.selected = Object.assign({}, target, applied);
         state.chat.sessions = (state.chat.sessions || []).map(function (item) {
             return item.user_id === target.user_id && item.session_id === target.session_id
                 ? Object.assign({}, item, applied, { title: response.title || item.auto_title || "Conversation" })
                 : item;
         });
+        if (revision !== chatLoadRevision) return;
+        state.chat.selected = Object.assign({}, state.chat.selected, applied);
         state.chat.renaming = false;
         state.chat.titleDraft = "";
         setNotice("success", applied.custom_title ? "Conversation renamed on this server." : "Automatic name restored.");
     }
 
-    function chatNewConversation() {
+    function chatNewConversation(draftId) {
+        chatLoadRevision++;
+        leaveChatThread();
+        state.chat.loading = false;
+        saveChatDraft();
         state.chat.userId = chatDefaultUserId();
-        state.chat.sessionId = chatUuid("admin-chat");
+        state.chat.sessionId = typeof draftId === "string" ? draftId : chatUuid("admin-chat");
         state.chat.selected = null;
         state.chat.view = "thread";
         state.chat.renaming = false;
         state.chat.pendingTitle = "";
+        state.chat.mobileHistoryOpen = false;
         state.chat.messages = [];
         state.chat.files = [];
         state.chat.training = [];
-        state.chat.composer = "";
-        chatRevokeAttachmentUrls(state.chat.attachments);
-        state.chat.attachments = [];
+        restoreChatDraft();
         renderApp();
-        window.setTimeout(function () {
-            var input = root && root.querySelector("[data-role=\"chat-input\"]");
-            if (input) input.focus();
-        }, 0);
+        if (root && !state.modal) focusWithoutScroll(root.querySelector('[data-role="chat-input"]'));
+    }
+
+    function stageChatFiles(key, attachments, local) {
+        if (key === chatDraftKey()) {
+            state.chat.attachments = state.chat.attachments.concat(attachments);
+            saveChatDraft();
+            renderApp({ passive: true });
+        } else {
+            var drafts = state.chat.drafts || (state.chat.drafts = new Map());
+            var previous = drafts.get(key) || { text: "", files: [] };
+            drafts.set(key, { text: previous.text, files: previous.files.concat(attachments), local: previous.local || local });
+            renderApp({ passive: true });
+        }
     }
 
     async function chatReadSelectedFiles(files) {
+        var key = chatDraftKey(), local = !state.chat.selected && !state.chat.loading;
         var selected = Array.prototype.slice.call(files || []);
         var accepted = [];
         // Files travel inside the chat request, so the browser must hold them in memory.
@@ -5042,8 +5100,7 @@
             }
             accepted.push(await chatReadFile(selected[index]));
         }
-        state.chat.attachments = state.chat.attachments.concat(accepted);
-        renderApp();
+        if (accepted.length) stageChatFiles(key, accepted, local);
     }
 
     function chatRecorderMime() {
@@ -5065,8 +5122,14 @@
             setNotice("error", "This browser cannot record voice notes.");
             return;
         }
+        var key = chatDraftKey(), revision = chatLoadRevision, route = routeRevision;
+        var local = !state.chat.selected && !state.chat.loading;
         try {
             var stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            if (revision !== chatLoadRevision || route !== routeRevision || state.screen !== "chat" || key !== chatDraftKey() || state.chat.recording || state.chat.view === "training") {
+                stream.getTracks().forEach(function (track) { track.stop(); });
+                return;
+            }
             var mime = chatRecorderMime();
             var recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
             var recording = { phase: "recording", startedAt: Date.now(), recorder: recorder, stream: stream, chunks: [] };
@@ -5075,14 +5138,19 @@
             recorder.onstop = function () {
                 var blob = new Blob(recording.chunks, { type: recorder.mimeType || mime || "audio/webm" });
                 stream.getTracks().forEach(function (track) { track.stop(); });
-                var file = new File([blob], "voice-note." + (blob.type.indexOf("ogg") >= 0 ? "ogg" : "webm"), { type: blob.type || "audio/webm" });
+                if (!blob.size || blob.size > 25 * 1024 * 1024) {
+                    state.chat.recording = null;
+                    setNotice("error", blob.size ? "This voice note exceeds the 25 MB browser limit." : "No audio was recorded.");
+                    return;
+                }
+                var extension = blob.type.indexOf("ogg") >= 0 ? "ogg" : blob.type.indexOf("mp4") >= 0 ? "m4a" : "webm";
+                var file = new File([blob], "voice-note." + extension, { type: blob.type || "audio/webm" });
                 chatReadFile(file).then(function (attachment) {
                     attachment.kind = "audio";
                     attachment.meta.kind = "audio";
                     attachment.duration_seconds = Math.max(1, Math.round((Date.now() - recording.startedAt) / 1000));
-                    state.chat.attachments.push(attachment);
                     state.chat.recording = null;
-                    renderApp();
+                    stageChatFiles(key, [attachment], local);
                 }).catch(function (error) {
                     state.chat.recording = null;
                     setNotice("error", error.message || "Voice note could not be saved.");
@@ -5092,6 +5160,8 @@
             recorder.start(250);
             renderApp();
         } catch (error) {
+            if (stream) stream.getTracks().forEach(function (track) { track.stop(); });
+            if (state.chat.recording === recording) state.chat.recording = null;
             setNotice("error", error.name === "NotAllowedError" ? "Microphone access was blocked." : (error.message || "Voice note could not start."));
         }
     }
@@ -5168,6 +5238,19 @@
         if (type === "voice_call_control") {
             var payload = frame.payload || {};
             var event = String(payload.event || "").toLowerCase();
+            if (event === "transcript_preview") {
+                var live = state.chat.call;
+                if (live.phase !== "active" || live.muted) return;
+                clearTimeout(live.captionTimer);
+                live.caption = String(payload.detail || "").slice(-320);
+                if (live.caption) live.captionTimer = setTimeout(function () {
+                    if (state.chat.call !== live) return;
+                    live.caption = "";
+                    renderApp({ passive: true });
+                }, 4500);
+                renderApp({ passive: true });
+                return;
+            }
             chatCallAssistantEvent(event, payload);
             if (event === "readiness") {
                 state.chat.call.readiness = String(payload.state || "unknown");
@@ -5179,8 +5262,27 @@
         if (type === "chat") {
             var chatPayload = frame.payload || {};
             var metadata = chatPayload.metadata || {};
+            var content = String(chatPayload.message || chatPayload.text || "");
+            if (metadata.is_status || metadata.is_progress) {
+                state.chat.call.status = content;
+                renderApp({ passive: true });
+                return;
+            }
             var fromUser = Boolean(metadata.is_from_user || metadata.is_transcription || (frame.header.session_id && frame.header.session_id === frame.header.user_id));
-            state.chat.messages.push({ role: fromUser ? "user" : "assistant", author: fromUser ? "self" : "", content: String(chatPayload.message || chatPayload.text || ""), timestamp: Number(frame.header.timestamp || 0) * 1000, attachments: Array.isArray(chatPayload.context) ? chatPayload.context.reduce(function (all, group) { return all.concat(group.attachments || []); }, []) : [] });
+            var reply = !fromUser && metadata.source !== "media_reply" && metadata.original_message_id;
+            var id = reply ? "call:" + reply : frame.header.message_id;
+            var previous = id && state.chat.messages.find(function (item) { return item.id === id; });
+            if (previous && !previous.streaming) return;
+            var message = {
+                id: id, role: fromUser ? "user" : "assistant", author: fromUser ? "self" : "",
+                content: content, timestamp: Number(frame.header.timestamp || 0) * 1000,
+                streaming: Boolean(metadata.is_streaming),
+                attachments: Array.isArray(chatPayload.context) ? chatPayload.context.reduce(function (all, group) {
+                    return all.concat(group && group.attachments || []);
+                }, []) : []
+            };
+            if (previous) Object.assign(previous, message);
+            else state.chat.messages.push(message);
             renderApp({ passive: true });
         }
     }
@@ -5197,21 +5299,28 @@
         call.status = "Requesting microphone…";
         call.readiness = "warming";
         call.sessionId = chatUuid("admin-call");
+        call.userId = state.chat.userId;
         renderApp();
         try {
             var stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-            var pc = new RTCPeerConnection({ iceServers: [] });
-            var dataChannel = pc.createDataChannel("chat", { ordered: true });
+            if (state.chat.call !== call) {
+                stream.getTracks().forEach(function (track) { track.stop(); });
+                return;
+            }
             call.localStream = stream;
+            var pc = new RTCPeerConnection({ iceServers: [] });
             call.pc = pc;
+            var dataChannel = pc.createDataChannel("chat", { ordered: true });
             call.dataChannel = dataChannel;
             stream.getAudioTracks().forEach(function (track) { pc.addTrack(track, stream); });
             pc.ontrack = function (event) {
+                if (state.chat.call !== call) return;
                 call.remoteStream = event.streams && event.streams[0] ? event.streams[0] : call.remoteStream;
                 var audio = root && root.querySelector("[data-role=\"chat-call-audio\"]");
                 if (audio && call.remoteStream) audio.srcObject = call.remoteStream;
             };
             pc.onconnectionstatechange = function () {
+                if (state.chat.call !== call) return;
                 if (["failed", "disconnected", "closed"].indexOf(pc.connectionState) >= 0 && call.phase !== "idle") {
                     call.status = "Voice call disconnected.";
                     endAdminCall(false).catch(function () {});
@@ -5219,15 +5328,17 @@
                 renderApp({ passive: true });
             };
             dataChannel.onopen = function () {
+                if (state.chat.call !== call) return;
                 call.phase = "active";
                 call.status = "Connected · waiting for voice pipeline";
-                chatSendCallControl({ event: "call_state", active: true });
+                chatSendCallControl({ event: "call_state", active: true, transcript_previews: true });
                 renderApp({ passive: true });
             };
             dataChannel.onmessage = function (event) {
+                if (state.chat.call !== call) return;
                 try { chatHandleCallFrame(JSON.parse(typeof event.data === "string" ? event.data : "")); } catch (error) {}
             };
-            dataChannel.onclose = function () { if (call.phase !== "idle") endAdminCall(false).catch(function () {}); };
+            dataChannel.onclose = function () { if (state.chat.call === call && call.phase !== "idle") endAdminCall(false).catch(function () {}); };
             var offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
             await new Promise(function (resolve) {
@@ -5237,15 +5348,22 @@
                     if (pc.iceGatheringState === "complete") { window.clearTimeout(timer); resolve(); }
                 };
             });
+            if (state.chat.call !== call) return;
             var response = await postJson("/api/chat/call/offer", {
                 session_id: call.sessionId,
-                user_id: state.chat.userId,
+                user_id: call.userId,
                 offer: { type: pc.localDescription.type, sdp: pc.localDescription.sdp, iceServers: [] }
             });
+            if (state.chat.call !== call) {
+                await postJson("/api/chat/call/close", { session_id: call.sessionId, user_id: call.userId });
+                return;
+            }
             await pc.setRemoteDescription(response.answer || response);
+            if (state.chat.call !== call) return;
             call.status = "Secure voice link established.";
             renderApp({ passive: true });
         } catch (error) {
+            if (state.chat.call !== call) return;
             call.status = error.message || "Voice call could not start.";
             await endAdminCall(true);
             setNotice("error", call.status);
@@ -5255,23 +5373,24 @@
     async function endAdminCall(notifyServer) {
         var call = state.chat.call;
         var callId = call.sessionId;
+        clearTimeout(call.captionTimer);
         if (call.dataChannel && call.dataChannel.readyState === "open" && notifyServer !== false) {
             try { chatSendCallControl({ event: "call_state", active: false }); } catch (error) {}
         }
+        state.chat.call = { phase: "idle", status: "Voice pipeline is waiting for a call.", readiness: "unknown", muted: false, sessionId: "", pc: null, dataChannel: null, localStream: null, remoteStream: null, chunks: {} };
         if (call.localStream) call.localStream.getTracks().forEach(function (track) { track.stop(); });
         if (call.pc) { try { call.pc.close(); } catch (error) {} }
-        if (notifyServer !== false && callId) {
-            try { await postJson("/api/chat/call/close", { session_id: callId, user_id: state.chat.userId || chatDefaultUserId() }); } catch (error) {}
-        }
-        state.chat.call = { phase: "idle", status: "Voice pipeline is waiting for a call.", readiness: "unknown", muted: false, sessionId: "", pc: null, dataChannel: null, localStream: null, remoteStream: null, chunks: {} };
         renderApp({ passive: true });
+        if (notifyServer !== false && callId) {
+            try { await postJson("/api/chat/call/close", { session_id: callId, user_id: call.userId || chatDefaultUserId() }); } catch (error) {}
+        }
     }
 
     function renderChatCallCard() {
         var call = state.chat.call;
         if (call.phase === "idle") return "";
         var readinessTone = call.readiness === "ready" ? "green" : (call.readiness === "unavailable" ? "red" : "amber");
-        return "<section class=\"ayu-chat-call-card\"><audio data-role=\"chat-call-audio\" autoplay></audio><div class=\"ayu-chat-call-orb\"><span></span><span></span><span></span></div><div class=\"ayu-chat-call-copy\"><span class=\"ayu-chat-eyebrow\">Voice call · microphone only</span><h2>Talk to AutoYou</h2><p>" + escapeHtml(call.status || "Connecting…") + "</p><div class=\"ayu-chat-call-status\">" + badge(String(call.readiness || "warming"), readinessTone) + "<span>STT + TTS stays on the server</span></div>" + chatCallAssistantMarkup() + "</div><div class=\"ayu-chat-call-controls\">" + button(call.muted ? "Unmute" : "Mute", "chat-call-mute", call.muted ? "secondary" : "ghost", "mic", "sm", "aria-pressed=\"" + String(Boolean(call.muted)) + "\"") + button("Stop talking", "chat-call-stop", "secondary", "stop", "sm") + button("End call", "chat-call-end", "danger", "close", "sm") + "</div></section>";
+        return "<section class=\"ayu-chat-call-card\"><audio data-role=\"chat-call-audio\" autoplay></audio><div class=\"ayu-chat-call-orb\"><span></span><span></span><span></span></div><div class=\"ayu-chat-call-copy\"><span class=\"ayu-chat-eyebrow\">Voice call · microphone only</span><h2>Talk to AutoYou</h2><p>" + escapeHtml(call.caption || call.status || "Connecting…") + "</p><div class=\"ayu-chat-call-status\">" + badge(String(call.readiness || "warming"), readinessTone) + "<span>STT + TTS stays on the server</span></div>" + chatCallAssistantMarkup() + "</div><div class=\"ayu-chat-call-controls\">" + button(call.muted ? "Unmute" : "Mute", "chat-call-mute", call.muted ? "secondary" : "ghost", "mic", "sm", "aria-pressed=\"" + String(Boolean(call.muted)) + "\"") + button("Stop talking", "chat-call-stop", "secondary", "stop", "sm") + button("End call", "chat-call-end", "danger", "close", "sm") + "</div></section>";
     }
 
     function chatTrainingClipMarkup(clip, showConversation) {
@@ -5880,6 +5999,7 @@
             var after = root && root.querySelector('[data-role="chat-input"]');
             state.chat.composer = draft || "";
             if (after) after.value = draft || "";
+            saveChatDraft();
         }
         assistantState().lastWake = { at: Date.now(), via: wake, text: text };
     }
@@ -6697,7 +6817,12 @@
             : (chat.loading && !chat.messages.length
                 ? '<div class="ayu-chat-empty"><div class="ayu-spinner"></div><span>Opening conversation…</span></div>'
                 : chatFilesPanelMarkup() + (chat.messages.length
-                    ? chat.messages.map(chatMessageMarkup).join("")
+                    ? chat.messages.map(function (message) {
+                        var turn = message.requestId && chat.turns.find(function (item) { return item.id === message.requestId; });
+                        var preview = turn && turn.preview && !turn.cancelRequested && ["completed", "failed", "stopped"].indexOf(turn.status) < 0;
+                        return chatMessageMarkup(message) + (preview
+                            ? '<article class="ayu-chat-message assistant ayu-chat-preview" data-chat-preview="' + escapeHtml(turn.id) + '" aria-busy="true"></article>' : "");
+                    }).join("")
                     : ""));
         var composerAttachmentMarkup = chat.attachments.map(function (attachment, index) { return chatAttachmentMarkup(attachment, index); }).join("");
         var recordingMarkup = chat.recording
@@ -6709,8 +6834,9 @@
         var deviceLive = !counterpart.is_self && chat.view !== "training" && Boolean(chat.selected && chat.selected.live);
         var replyContextMarkup = counterpart.is_self || chat.view === "training"
             ? ""
-            : '<div class="ayu-chat-reply-context">' + chatFaceMarkup({ is_self: true }, "row") + '<span>You are in the conversation with <strong>' + escapeHtml(counterpart.name) + '</strong>. ↑ asks AutoYou here. '
-                + (deviceLive ? '<em>Send to ' + escapeHtml(counterpart.name) + '</em> delivers your own words to that device.' : escapeHtml(counterpart.name) + ' is not connected, so your own words cannot reach it now.') + '</span></div>';
+            : '<div class="ayu-chat-reply-context"><span>Ask AutoYou here. '
+                + (deviceLive ? 'Use <strong>Send to ' + escapeHtml(counterpart.name) + '</strong> for a direct reply.'
+                    : '<strong>' + escapeHtml(counterpart.name) + '</strong> is offline.') + '</span></div>';
         var deviceReplyMarkup = deviceLive
             ? '<button type="button" class="ayu-chat-device-reply" data-action="chat-reply-device" title="Deliver this text to the device as your own message. AutoYou is not asked." ' + (isActionPending("chat-reply-device") ? "disabled" : "") + '>' + (isActionPending("chat-reply-device") ? "Sending…" : "Send to " + escapeHtml(counterpart.name)) + '</button>'
             : "";
@@ -6721,12 +6847,12 @@
         var mediaFactoryButton = mediaFactoryInstalled
             ? '<a class="ayu-btn ayu-btn-secondary ayu-btn-sm" href="/agent/media_generation_agent/" target="_blank" rel="noopener" title="Open Media Factory Studio for long-running videos and image editing">Media Factory</a>'
             : "";
-        return '<div class="ayu-screen ayu-chat-screen"><div class="ayu-chat-heading"><div><span class="ayu-chat-eyebrow">AutoYou workspace</span><h1>Chat &amp; History</h1><p>One calm place for conversations, voice notes, files, and live calls with your server.</p></div><div class="ayu-chat-heading-actions"><button type="button" class="ayu-btn ayu-btn-secondary ayu-btn-sm ayu-chat-history-toggle" data-action="chat-history-toggle" aria-expanded="' + Boolean(chat.mobileHistoryOpen) + '">Conversations</button><span class="ayu-chat-server-pill"><span></span>Server connected</span>' + mediaFactoryButton + assistantHeadingButton()
-            + button("New chat", "chat-new", "primary", "plus", "sm") + '</div></div><div class="ayu-chat-workspace' + (chat.mobileHistoryOpen ? ' history-open' : '') + '"><aside class="ayu-chat-history"><div class="ayu-chat-history-top"><div><span class="ayu-chat-eyebrow">Your workspace</span><h2>Conversations</h2></div>'
-            + button("Refresh", "chat-refresh", "ghost", "refresh", "sm") + '</div><label class="ayu-chat-search"><span>⌕</span><input data-role="chat-search" type="search" value="' + escapeHtml(chat.search || "") + '" placeholder="Search messages and sessions" aria-label="Search conversations"></label><div class="ayu-chat-filters">' + filters + '</div><div class="ayu-chat-history-list">'
-            + (chat.loading && !chat.sessions.length ? '<div class="ayu-chat-history-loading"><div class="ayu-spinner"></div>Loading history…</div>' : chatSessionListMarkup())
+        return '<div class="ayu-screen ayu-chat-screen"><div class="ayu-chat-heading"><h1>Chat &amp; History</h1><div class="ayu-chat-heading-actions"><button type="button" class="ayu-btn ayu-btn-secondary ayu-btn-sm ayu-chat-history-toggle" data-action="chat-history-toggle" aria-controls="ayu-chat-history" aria-expanded="' + Boolean(chat.mobileHistoryOpen) + '">' + (chat.mobileHistoryOpen ? 'Back to chat' : 'Conversations') + '</button><span class="ayu-chat-server-pill"><span></span>Server connected</span>' + mediaFactoryButton + assistantHeadingButton()
+            + button("New chat", "chat-new", "primary", "plus", "sm") + '</div></div><div class="ayu-chat-workspace' + (chat.mobileHistoryOpen ? ' history-open' : '') + '"><aside class="ayu-chat-history" id="ayu-chat-history"><div class="ayu-chat-history-top"><div><span class="ayu-chat-eyebrow">Your workspace</span><h2>Conversations</h2></div>'
+            + button("Refresh", "chat-refresh", "ghost", "refresh", "sm") + '</div><label class="ayu-chat-search"><span>⌕</span><input data-role="chat-search" type="search" value="' + escapeHtml(chat.search || "") + '" placeholder="Search conversations" aria-label="Search conversations"></label><div class="ayu-chat-filters">' + filters + '</div><div class="ayu-chat-history-list">'
+            + (chatListLoading && !chat.sessions.length ? '<div class="ayu-chat-history-loading"><div class="ayu-spinner"></div>Loading history…</div>' : chatSessionListMarkup())
             + '</div>' + chatSelfCardMarkup() + '</aside><section class="ayu-chat-thread">' + chatThreadHeadMarkup(serverName) + '<div class="ayu-chat-transcript" data-keep-scroll="chat-transcript:' + escapeHtml(String(chat.userId || "") + "/" + String(chat.sessionId || "")) + '">'
-            + renderChatCallCard() + '<div class="ayu-chat-message-list" data-role="chat-messages" aria-live="polite" aria-relevant="additions">' + messageMarkup + '</div>' + '</div><div class="ayu-chat-composer"' + (chat.view === "training" ? " hidden" : "") + '>' + replyContextMarkup + '<div class="ayu-chat-attachment-tray">' + composerAttachmentMarkup + recordingMarkup + assistantListeningMarkup() + '</div><textarea data-role="chat-input" rows="2" placeholder="Message ' + escapeHtml(serverName) + '…">' + inputValue + '</textarea><div class="ayu-chat-turn-controls" data-role="chat-turn-controls">' + chatTurnControlsMarkup() + '</div><div class="ayu-chat-composer-footer"><div class="ayu-chat-composer-tools"><button type="button" data-action="chat-file-select" aria-label="Attach file" title="Attach file">＋</button><button type="button" data-action="chat-record-toggle" class="' + (chat.recording ? "active" : "") + '" aria-label="Record voice note" title="Record voice note">♩</button><button type="button" data-action="chat-call-toggle" class="ayu-chat-call-tool" aria-label="Start voice call" title="Start voice call">◉</button><button type="button" data-action="assistant-listen-toggle" class="ayu-chat-assistant-tool' + (assistantState().listen ? " active" : "") + '" aria-label="Listen for the wake word" title="' + (assistantState().listen ? "Stop listening for the wake word" : "Listen for the wake word in this browser") + '">◎</button><input type="file" data-role="chat-file-input" multiple accept="image/*,video/*,audio/*,.pdf,.txt,.md,.csv,.json"></div><div class="ayu-chat-composer-hint">Enter to send · Shift+Enter for a new line</div>' + deviceReplyMarkup + '<button type="button" class="ayu-chat-send" data-action="chat-send" aria-label="Send message" title="Send message">↑</button></div></div></section></div></div>';
+            + renderChatCallCard() + '<div class="ayu-chat-message-list" data-role="chat-messages" aria-live="polite" aria-relevant="additions">' + messageMarkup + '</div>' + '</div><div class="ayu-chat-composer"' + (chat.view === "training" ? " hidden" : "") + '>' + replyContextMarkup + '<div class="ayu-chat-attachment-tray">' + composerAttachmentMarkup + recordingMarkup + assistantListeningMarkup() + '</div><textarea data-role="chat-input" data-editor="' + escapeHtml(chatDraftKey()) + '" rows="2" placeholder="Message ' + escapeHtml(serverName) + '…">' + inputValue + '</textarea><div class="ayu-chat-turn-controls" data-role="chat-turn-controls">' + chatTurnControlsMarkup() + '</div><div class="ayu-chat-composer-footer"><div class="ayu-chat-composer-tools"><button type="button" data-action="chat-file-select" aria-label="Attach file" title="Attach file">＋</button><button type="button" data-action="chat-record-toggle" class="' + (chat.recording ? "active" : "") + '" aria-label="Record voice note" title="Record voice note">♩</button><button type="button" data-action="chat-call-toggle" class="ayu-chat-call-tool" aria-label="Start voice call" title="Start voice call">◉</button><button type="button" data-action="assistant-listen-toggle" class="ayu-chat-assistant-tool' + (assistantState().listen ? " active" : "") + '" aria-label="Listen for the wake word" title="' + (assistantState().listen ? "Stop listening for the wake word" : "Listen for the wake word in this browser") + '">◎</button><input type="file" data-role="chat-file-input" multiple accept="image/*,video/*,audio/*,.pdf,.txt,.md,.csv,.json"></div><div class="ayu-chat-composer-hint">Enter to send · Shift+Enter for a new line</div>' + deviceReplyMarkup + '<button type="button" class="ayu-chat-send" data-action="chat-send" aria-label="Send message" title="Send message">↑</button></div></div></section></div></div>';
     }
 
     async function sendChatTurn() {
@@ -6740,6 +6866,7 @@
             setNotice("error", "Server restart required. Restart AutoYou Server, then reload this page. Your message has not been sent.");
             return;
         }
+        if (!state.chat.sessionId) saveChatDraft(true);
         state.chat.userId = state.chat.userId || chatDefaultUserId();
         state.chat.sessionId = state.chat.sessionId || chatUuid("admin-chat");
         if (chatConversationTurns(state.chat.userId, state.chat.sessionId).length >= 20) {
@@ -6758,8 +6885,13 @@
             deliveryState: "queued"
         };
         state.chat.messages.push(userMessage);
+        if (input) {
+            input.value = "";
+            if (input.dataset) input.dataset.editor = chatDraftKey();
+        }
         state.chat.composer = "";
         state.chat.attachments = [];
+        saveChatDraft();
         var pendingTitle = state.chat.selected ? "" : String(state.chat.pendingTitle || "");
         state.chat.selected = state.chat.selected || {
             user_id: state.chat.userId,
@@ -6780,6 +6912,104 @@
         chatPumpQueue(state.chat.userId, state.chat.sessionId);
     }
 
+    // Text survives tab reloads. Keep attachment bytes and object URLs in memory only.
+    function chatDraftPrefix() {
+        // Different remote web workspaces may share the same browser origin.
+        return "ayu:chat-draft:" + (window.location ? window.location.pathname : "") + ":";
+    }
+
+    function chatDraftKey() {
+        return chatDraftPrefix() + JSON.stringify([state.chat.userId || chatDefaultUserId(), state.chat.sessionId || ""]);
+    }
+
+    function hydrateChatDrafts() {
+        var prefix = chatDraftPrefix();
+        var drafts = state.chat.drafts || (state.chat.drafts = new Map());
+        try {
+            Object.keys(sessionStorage).forEach(function (key) {
+                if (!key.startsWith(prefix) || drafts.has(key)) return;
+                try {
+                    var stored = JSON.parse(sessionStorage.getItem(key));
+                    if (stored && typeof stored.text === "string" && stored.text) {
+                        drafts.set(key, { text: stored.text, files: [], local: stored.local === true });
+                    }
+                } catch (_) {}
+            });
+        } catch (_) {}
+    }
+
+    function chatDraftRows() {
+        if (!state.chat.drafts || state.chat.filter !== "all") return "";
+        var query = String(state.chat.search || "").toLowerCase();
+        var rows = "";
+        state.chat.drafts.forEach(function (draft, key) {
+            if (!draft.local || key === chatDraftKey()) return;
+            var ids;
+            try { ids = JSON.parse(key.slice(chatDraftPrefix().length)); } catch (_) { return; }
+            if (!Array.isArray(ids) || ids[0] !== chatDefaultUserId() || typeof ids[1] !== "string") return;
+            var title = (draft.text || chatAttachmentLabel(draft.files[0])).trim().slice(0, 100);
+            if (query && !title.toLowerCase().includes(query)) return;
+            rows += '<button type="button" class="ayu-chat-session-row" data-action="chat-open-draft" data-session-id="' +
+                escapeHtml(ids[1]) + '"><span class="ayu-chat-session-copy"><strong>Draft</strong><small>' +
+                escapeHtml(title) + '</small></span></button>';
+        });
+        return rows ? '<div class="ayu-chat-history-group ayu-chat-drafts">' + rows + '</div>' : "";
+    }
+
+    function saveChatDraft(clear) {
+        var key = chatDraftKey();
+        var text = clear ? "" : state.chat.composer;
+        var local = !state.chat.selected && !state.chat.loading && !state.chat.messages.length;
+        var drafts = state.chat.drafts || (state.chat.drafts = new Map());
+        if (!clear && (text || state.chat.attachments.length)) drafts.set(key, { text: text, files: state.chat.attachments, local: local });
+        else drafts.delete(key);
+        try {
+            if (text) sessionStorage.setItem(key, JSON.stringify({ text: text, local: local }));
+            else sessionStorage.removeItem(key);
+        } catch (_) {}
+    }
+
+    function restoreChatDraft() {
+        var key = chatDraftKey();
+        var draft = state.chat.drafts && state.chat.drafts.get(key);
+        state.chat.attachments = draft ? draft.files : [];
+        state.chat.composer = draft ? draft.text : "";
+    }
+
+    function syncChatPreview(turn) {
+        if (!root || state.chat.userId !== turn.userId || state.chat.sessionId !== turn.sessionId) return;
+        var node = root.querySelector('[data-chat-preview="' + turn.id + '"]');
+        if (node && (hasActiveTextSelection() || renderState.pointerDown)) {
+            renderState.passiveQueued = true;
+            return;
+        }
+        // The final answer takes over the existing article in the same render.
+        // Removing a long preview first would collapse the reader's viewport.
+        if (turn.status === "completed") return;
+        if (!turn.preview || turn.cancelRequested || ["failed", "stopped"].includes(turn.status)) {
+            if (node) node.remove();
+            return;
+        }
+        if (node && node.dataset.revision === String(turn.revision)) return;
+        var marker = root.querySelector('[data-chat-request-id="' + turn.id + '"]');
+        var row = marker && marker.closest("article");
+        if (!row) return;
+        var scroller = root.querySelector(".ayu-chat-transcript");
+        var follow = scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+        if (!node) {
+            node = document.createElement("article");
+            node.className = "ayu-chat-message assistant ayu-chat-preview";
+            node.dataset.chatPreview = turn.id;
+            node.setAttribute("aria-busy", "true");
+            row.after(node);
+        }
+        node.dataset.revision = String(turn.revision);
+        var next = document.createDocumentFragment();
+        next.append(window.AutoYouRich ? window.AutoYouRich.render(turn.preview) : turn.preview);
+        reconcileAdminChildren(node, next);
+        if (follow) scroller.scrollTop = scroller.scrollHeight;
+    }
+
     var chatViewportFrame = 0, chatViewportBaseline = 0, chatViewportWidth = 0;
 
     function scheduleChatViewport() {
@@ -6793,9 +7023,8 @@
     function syncChatViewport() {
         if (!root) return;
         var workspace = root.querySelector(".ayu-chat-workspace");
-        if (!workspace || window.innerWidth > 720) {
+        if (!workspace) {
             root.classList.remove("ayu-chat-keyboard-open");
-            if (workspace) workspace.style.removeProperty("--ayu-chat-available-height");
             return;
         }
         var viewport = window.visualViewport;
@@ -6805,10 +7034,11 @@
         chatViewportWidth = window.innerWidth;
         chatViewportBaseline = Math.max(chatViewportBaseline, height);
         var focused = document.activeElement && document.activeElement.getAttribute("data-role") === "chat-input";
-        var keyboard = Boolean(focused && Math.max(chatViewportBaseline, window.innerHeight) - height > 120);
+        var keyboard = Boolean(window.innerWidth <= 1050 && focused && Math.max(chatViewportBaseline, window.innerHeight) - height > 120);
         root.classList.toggle("ayu-chat-keyboard-open", keyboard);
         var bottom = height + (viewport ? viewport.offsetTop : 0);
-        var available = Math.max(170, bottom - workspace.getBoundingClientRect().top - 12);
+        var top = Math.max(0, workspace.getBoundingClientRect().top);
+        var available = Math.max(170, bottom - top - 12);
         workspace.style.setProperty("--ayu-chat-available-height", Math.floor(available) + "px");
     }
 
@@ -6834,6 +7064,7 @@
         var active = turns.find(function (turn) { return turn.dispatched; });
         var queued = turns.filter(function (turn) { return !turn.dispatched; }).length;
         var label = active ? ({ sending: "Sending", thinking: "Thinking", queued: "Waiting at server", stopping: "Stopping", reconnecting: "Reconnecting" }[active.status] || "Thinking") : "";
+        if (active && active.status === "thinking") label = active.progress || (active.preview ? "Writing" : label);
         return '<span role="status" aria-live="polite">' + escapeHtml([label, queued ? queued + " queued" : ""].filter(Boolean).join(" - ")) + '</span>'
             + (active ? button(active.status === "stopping" ? "Stopping" : "Stop", "chat-stop", "secondary", "stop", "sm", active.status === "stopping" ? "disabled" : "") : "");
     }
@@ -6843,13 +7074,27 @@
         var controls = root.querySelector('[data-role="chat-turn-controls"]');
         if (controls) {
             var markup = chatTurnControlsMarkup();
-            if (controls._chatMarkup !== markup) { controls.innerHTML = markup; controls._chatMarkup = markup; }
+            if (controls._chatMarkup !== markup) {
+                if (controls.nodeType === 1) {
+                    var template = document.createElement("template");
+                    template.innerHTML = markup;
+                    reconcileAdminChildren(controls, template.content);
+                } else controls.innerHTML = markup;
+                controls._chatMarkup = markup;
+            }
         }
         (state.chat.turns || []).forEach(function (turn) {
+            syncChatPreview(turn);
             var marker = root.querySelector('[data-chat-request-id="' + turn.id + '"]');
             if (marker) {
                 var statusMarkup = chatTurnStatusMarkup(turn.message);
-                if (marker.outerHTML !== statusMarkup) marker.outerHTML = statusMarkup;
+                if (marker.outerHTML !== statusMarkup) {
+                    if (marker.nodeType === 1) {
+                        var status = document.createElement("template");
+                        status.innerHTML = statusMarkup;
+                        reconcileAdminNode(marker, status.content.firstElementChild);
+                    } else marker.outerHTML = statusMarkup;
+                }
             }
         });
         var send = root.querySelector('[data-action="chat-send"]');
@@ -6937,6 +7182,9 @@
                             turn.stopSent = true;
                         } catch (stopError) {}
                     }
+                    turn.preview = response.preview || "";
+                    turn.revision = response.revision;
+                    turn.progress = response.progress || "";
                     chatUpdateTurn(turn, turn.cancelRequested ? "stopping" : response.status);
                     var pollDelayMs = turn.cancelRequested
                         ? 400
@@ -6961,18 +7209,15 @@
             (response.media_reply_attachments || []).forEach(function (item) {
                 attachments.push(Object.assign({ kind: chatKindForMime(item.mimetype) }, item));
             });
-            var answer = { role: "assistant", content: response.response || "No response returned.", timestamp: response.timestamp || Date.now(), attachments: attachments };
-            turn.messages.push(answer);
+            var answer = { role: "assistant", id: turn.id, content: response.response || "No response returned.", timestamp: response.timestamp || Date.now(), attachments: attachments };
+            function insertAnswer(messages) {
+                var index = messages.findIndex(function (message) { return message.requestId === turn.id; });
+                messages.splice(index < 0 ? messages.length : index + 1, 0, answer);
+            }
+            insertAnswer(turn.messages);
             if (state.chat.userId === turn.userId && state.chat.sessionId === turn.sessionId) {
-                if (state.chat.messages !== turn.messages) state.chat.messages.push(answer);
-                var transcript = root && root.querySelector('[data-role="chat-messages"]');
-                if (transcript) {
-                    var scroller = root.querySelector(".ayu-chat-transcript");
-                    var atBottom = !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-                    transcript.insertAdjacentHTML("beforeend", chatMessageMarkup(answer));
-                    if (scroller && atBottom) scroller.scrollTop = scroller.scrollHeight;
-                }
-                else renderApp({ passive: true });
+                if (state.chat.messages !== turn.messages) insertAnswer(state.chat.messages);
+                renderApp({ passive: true });
             }
             if (turn.pendingTitle) {
                 try { await postJson("/api/chat/session/title", { user_id: turn.userId, session_id: turn.sessionId, title: turn.pendingTitle }); }
@@ -7004,10 +7249,18 @@
             setNotice("error", (response && response.reason) || "The reply was not delivered.");
             return;
         }
-        state.chat.composer = "";
+        if (state.chat.userId !== target.user_id || state.chat.sessionId !== target.session_id) return;
+        if (state.chat.composer.trim() === text) {
+            state.chat.composer = "";
+            if (input && input.isConnected && input.value.trim() === text) input.value = "";
+        }
+        saveChatDraft();
         await ensureChatData(true);
-        // It lands in the device's current conversation, which may be newer than the one open.
-        await loadChatSession(target.user_id, response.session_id || target.session_id);
+        // A delayed delivery must never switch away from a newer conversation or draft.
+        if (state.screen !== "chat" || state.chat.userId !== target.user_id || state.chat.sessionId !== target.session_id) return;
+        if (response.session_id && response.session_id !== target.session_id && !state.chat.composer && !state.chat.attachments.length) {
+            await loadChatSession(target.user_id, response.session_id);
+        } else await refreshChatFollowUps();
     }
 
     async function refreshTelegramSenders(showNotice) {
@@ -7405,7 +7658,7 @@
             tile.image.alt = feed.name + " camera video";
             var detail = feed.name + (feed.width && feed.height ? " · " + feed.width + "×" + feed.height : "");
             if (tile.caption.textContent !== detail) tile.caption.textContent = detail;
-            node.appendChild(tile.element);
+            if (tile.element.parentElement !== node) node.appendChild(tile.element);
         });
         var empty = node.querySelector(".ayu-empty");
         if (!feeds.length && !empty) {
@@ -7469,13 +7722,69 @@
         return panel("Participant cameras", "View cameras that participants turn on from their devices.", body);
     }
 
+    // Browser history owns only the screen and tab. Drafts, identifiers, focus
+    // and reading positions stay in memory and never become deep-link data.
+    var routeRevision = 0;
+    var routePositions = new Map();
+    var activeRoute = "";
+    var lastRouteHash = "";
+
+    function routeName() {
+        var section = state.sections[state.screen];
+        return state.screen + (section && SETTINGS_SECTIONS[state.screen] ? "/" + section : "");
+    }
+
+    function rememberRoute() {
+        routeRevision++;
+        if (!root || !activeRoute) return;
+        routePositions.set(activeRoute, captureScrollState());
+    }
+
+    function commitRoute(fromHistory) {
+        if (assistantSetupView || !window.history) return;
+        var next = routeName();
+        if (!fromHistory && activeRoute !== next) {
+            try {
+                window.history.pushState(window.history.state, "", "#" + next);
+            } catch (_) {}
+        }
+        activeRoute = next;
+        lastRouteHash = window.location.hash;
+    }
+
+    function focusWithoutScroll(element) {
+        if (!element || !element.isConnected || element.disabled || element.closest("[hidden],[inert]")) return;
+        if (!element.matches("button, input, select, textarea, a[href], summary, [tabindex]")) element.tabIndex = -1;
+        element.focus({ preventScroll: true });
+    }
+
+    function focusPage(section) {
+        if (!root) return;
+        var target = section && root.querySelector(".ayu-section-nav .ayu-tab.active");
+        focusWithoutScroll(target || root.querySelector(".ayu-main h1") || root.querySelector(".ayu-main"));
+    }
+
     function setScreen(screen, options) {
         options = options || {};
+        if (!NAV.some(function (item) { return item.id === screen; })) return;
+        rememberRoute();
+        var menu = root && root.querySelector(".ayu-nav");
+        var menuOffset = menu ? menu.scrollTop : 0;
+        if (state.modal) {
+            clearTotpCodeTimer();
+            state.modal = null;
+            syncPairingModalMonitor();
+        }
+        state.profileCropper = null;
         if (options.section && (SETTINGS_SECTIONS[screen] || []).some(function (group) { return group[0] === options.section; })) {
             state.sections[screen] = options.section;
         }
         if (interactTimer) { clearInterval(interactTimer); interactTimer = null; }
         if (screen !== "interact") stopInteractVideo();
+        if (state.screen === "chat" && screen !== "chat") {
+            saveChatDraft();
+            leaveChatThread();
+        }
         if (state.screen === "guides" && screen !== "guides" && bootSweepState.running) {
             stopBootSweep({ report: false }).catch(function () {});
         }
@@ -7486,11 +7795,15 @@
         state.navOpen = false;
         state.profileMenuOpen = false;
         renderApp();
-        scrollShellToTop();
-        if (options.section && root) {
-            var sectionTab = root.querySelector(".ayu-section-nav .ayu-tab.active");
-            if (sectionTab) sectionTab.focus({ preventScroll: true });
+        commitRoute(options.fromHistory);
+        var bookmark = options.fromHistory && routePositions.get(activeRoute);
+        if (bookmark) restoreScrollState(bookmark);
+        else {
+            menu = root && root.querySelector(".ayu-nav");
+            if (menu) menu.scrollTop = menuOffset;
+            scrollShellToTop();
         }
+        focusPage(options.section);
         if (screen === "connectivity") {
             ensureLocalPairInfo(false);
         }
@@ -7937,14 +8250,14 @@
         var updateMarkup = getByPath(updateStatus, "update_available", false)
             ? "<button type=\"button\" class=\"ayu-sidebar-update\" data-action=\"software-update-open\"><span class=\"ayu-sidebar-update-icon\">" + icon("bolt") + "</span><span><strong>Update ready</strong><small>Version " + escapeHtml(getByPath(updateStatus, "latest_version", "")) + "</small></span></button>"
             : "";
-        return "<aside class=\"ayu-sidebar\"><div class=\"ayu-sidebar-header\"><div class=\"ayu-logo-wrap\"><img src=\"" + escapeHtml(adminAssetUrl(getByPath(admin, "logo_url", "/assets/logo.png"))) + "\" alt=\"AutoYou logo\"></div><div class=\"ayu-sidebar-header-copy\"><div class=\"ayu-brand-title\" style=\"font-size:" + nameFontSize + "\" title=\"" + escapeHtml(serverName) + "\">" + escapeHtml(serverName) + "</div><div class=\"ayu-brand-subtitle\">Server Admin</div></div></div><nav class=\"ayu-nav\">" + NAV.map(function (item) {
+        return "<aside id=\"ayu-sidebar\" class=\"ayu-sidebar\"><div class=\"ayu-sidebar-header\"><div class=\"ayu-logo-wrap\"><img src=\"" + escapeHtml(adminAssetUrl(getByPath(admin, "logo_url", "/assets/logo.png"))) + "\" alt=\"AutoYou logo\"></div><div class=\"ayu-sidebar-header-copy\"><div class=\"ayu-brand-title\" style=\"font-size:" + nameFontSize + "\" title=\"" + escapeHtml(serverName) + "\">" + escapeHtml(serverName) + "</div><div class=\"ayu-brand-subtitle\">Server Admin</div></div></div><nav class=\"ayu-nav\">" + NAV.map(function (item) {
             var heading = { overview: "Workspace", setup: "Set up", ai: "Capabilities", permissions: "Administration" }[item.id];
-            return (heading ? "<div class=\"ayu-nav-group\">" + heading + "</div>" : "") + "<button type=\"button\" class=\"ayu-nav-btn" + (item.id === state.screen ? " active" : "") + "\" data-action=\"nav:" + escapeHtml(item.id) + "\">" + icon(item.icon) + "<span class=\"ayu-nav-label\">" + escapeHtml(item.label) + "</span></button>";
+            return (heading ? "<div class=\"ayu-nav-group\">" + heading + "</div>" : "") + "<button type=\"button\" class=\"ayu-nav-btn" + (item.id === state.screen ? " active" : "") + "\"" + (item.id === state.screen ? " aria-current=\"page\"" : "") + " data-action=\"nav:" + escapeHtml(item.id) + "\">" + icon(item.icon) + "<span class=\"ayu-nav-label\">" + escapeHtml(item.label) + "</span></button>";
         }).join("") + "</nav>" + updateMarkup + "<div class=\"ayu-sidebar-footer\"><div class=\"ayu-sidebar-profile\"><div class=\"ayu-sidebar-server\"><div class=\"ayu-sidebar-server-main\">" + avatarMarkup + "<div class=\"ayu-sidebar-server-copy\"><strong style=\"font-size:" + nameFontSize + "\" title=\"" + escapeHtml(serverName) + "\">" + escapeHtml(serverName) + "</strong><div class=\"ayu-hint\">Admin port " + escapeHtml(getByPath(admin, "admin_port", "")) + "</div></div></div>" + iconButton("toggle-profile-menu", "Profile image and server actions", "more", "", "aria-expanded=\"" + escapeHtml(String(Boolean(state.profileMenuOpen))) + "\"") + "</div><input class=\"ayu-file-input\" type=\"file\" accept=\"image/*\" data-role=\"profile-image-input\">" + profileMenu + "</div></div></aside>";
     }
 
     function renderMobileBar() {
-        return "<div class=\"ayu-mobilebar\"><button type=\"button\" class=\"ayu-btn ayu-btn-secondary ayu-btn-sm\" data-action=\"toggle-nav\">" + icon(state.navOpen ? "close" : "menu") + "<span>Menu</span></button><div class=\"ayu-mobilebar-title\">" + escapeHtml(currentTitle()) + "</div><button type=\"button\" class=\"ayu-btn ayu-btn-secondary ayu-btn-sm\" data-action=\"refresh-bootstrap\">" + icon("refresh") + "<span>Refresh</span></button></div>";
+        return "<div class=\"ayu-mobilebar\"><button type=\"button\" class=\"ayu-btn ayu-btn-secondary ayu-btn-sm\" data-action=\"toggle-nav\" aria-controls=\"ayu-sidebar\" aria-expanded=\"" + String(state.navOpen) + "\">" + icon(state.navOpen ? "close" : "menu") + "<span>Menu</span></button><div class=\"ayu-mobilebar-title\">" + escapeHtml(currentTitle()) + "</div><button type=\"button\" class=\"ayu-btn ayu-btn-secondary ayu-btn-sm\" data-action=\"refresh-bootstrap\">" + icon("refresh") + "<span>Refresh</span></button></div>";
     }
 
     function normalizeOverviewBindHost(value) {
@@ -11897,7 +12210,7 @@
             if (key !== deviceApproval.key) {
                 deviceApproval.key = key;
                 deviceApproval.waiting = next;
-                renderApp();
+                renderApp({ passive: true });
             }
         } catch (error) {
             // Locked or signed out: keep asking, just less often.
@@ -12009,9 +12322,198 @@
             + "</div>";
     }
 
+    // Parse an inert copy and update only changed nodes. Replacing the shell
+    // drops the system keyboard, undo history, file chooser, playback and focus.
+    // Keys are local to a parent. No untrusted data becomes a selector.
+    var adminKeyAttributes = ["id", "data-editor", "data-active-section", "data-keep-scroll", "data-chat-preview",
+        "data-chat-request-id", "data-panel-title", "data-disclosure", "data-bind", "data-virtual-bind",
+        "data-telegram-sender-id", "data-speaker-field", "data-assistant-field", "data-speaker-setting", "data-action", "data-role", "data-rich"];
+
+    function adminNodeKey(node) {
+        if (node.nodeType !== 1) return node.nodeName;
+        var tag = node.tagName;
+        if (tag === "INPUT") tag += ":" + node.type;
+        if (tag === "A") return tag + ":" + node.getAttribute("href");
+        if (/^(AUDIO|VIDEO|IFRAME|SOURCE|IMG)$/.test(tag)) return tag + ":" + node.getAttribute("src");
+        if (node.classList.contains("ay-file") && node.firstElementChild) return tag + ":file:" + node.firstElementChild.dataset.url;
+        if (node.hasAttribute("data-session-id")) return tag + ":thread:" + JSON.stringify([node.dataset.action, node.dataset.userId, node.dataset.sessionId]);
+        if (node.hasAttribute("data-chat-preview")) return tag + ":assistant:" + node.dataset.chatPreview;
+        if (node.classList.contains("ayu-chat-session-item")) {
+            var row = node.querySelector("[data-session-id]");
+            if (row) return tag + ":session:" + JSON.stringify([row.dataset.userId, row.dataset.sessionId]);
+        }
+        if (node.classList.contains("ayu-chat-message")) {
+            return tag + ":" + (node.dataset.messageKey || node.className);
+        }
+        for (var i = 0; i < adminKeyAttributes.length; i++) {
+            var attribute = adminKeyAttributes[i];
+            if (node.hasAttribute(attribute)) return tag + ":" + attribute + ":" + node.getAttribute(attribute);
+        }
+        return tag + ":" + (node.classList[0] || "");
+    }
+
+    function reconcileAdminChildren(parent, next) {
+        var available = new Map();
+        Array.from(parent.childNodes).forEach(function (node) {
+            var key = adminNodeKey(node);
+            if (!available.has(key)) available.set(key, []);
+            available.get(key).push(node);
+        });
+        var pairs = Array.from(next.childNodes).map(function (node) {
+            var matches = available.get(adminNodeKey(node));
+            return { fresh: node, current: matches && matches.shift() };
+        });
+        // Delete obsolete siblings first so inserting/removing a banner never
+        // detaches any of the surviving controls or their ancestor panels.
+        available.forEach(function (nodes) { nodes.forEach(function (node) { node.remove(); }); });
+        var cursor = parent.firstChild;
+        pairs.forEach(function (pair) {
+            var node = pair.current || pair.fresh;
+            if (node !== cursor) {
+                if (pair.current && parent.moveBefore) parent.moveBefore(node, cursor);
+                else parent.insertBefore(node, cursor);
+            }
+            if (pair.current) reconcileAdminNode(node, pair.fresh);
+            cursor = node.nextSibling;
+        });
+    }
+
+    function reconcileAdminNode(node, fresh) {
+        if (node.nodeType !== 1) {
+            if (node.nodeValue !== fresh.nodeValue) node.nodeValue = fresh.nodeValue;
+            return;
+        }
+        // These regions have their own controllers and live state.
+        if (fresh.hasAttribute("data-chat-preview")) return;
+        if (node.matches("[data-content-host], [data-interact-video-slot], #ayu-boot-sweep-board, .ay-file")) return;
+        if (node.matches("a") && node.querySelector("img") && fresh.dataset.rich === "image") return;
+        var focused = node === document.activeElement;
+        var editing = focused && isAdminFormControl(node);
+        if (node.isEqualNode(fresh) && !node.matches("input,textarea,select") &&
+                !node.querySelector("input,textarea,select")) return;
+        var keepOpen = node.tagName === "DETAILS" && !node.hasAttribute("data-disclosure");
+        Array.from(node.attributes).forEach(function (attr) {
+            if (keepOpen && attr.name === "open") return;
+            if (focused && attr.name === "tabindex" && node.tabIndex === -1) return;
+            if (attr.name === "inert" && node === root.firstElementChild) return;
+            if (attr.name === "style" && node.classList.contains("ayu-chat-workspace")) return;
+            if (!fresh.hasAttribute(attr.name)) node.removeAttribute(attr.name);
+        });
+        Array.from(fresh.attributes).forEach(function (attr) {
+            if (editing && attr.name === "value") return;
+            if (attr.name === "class" && node.matches(".ay-actions[open]")) return;
+            if (node.getAttribute(attr.name) !== attr.value) node.setAttribute(attr.name, attr.value);
+        });
+        if (node.isContentEditable && focused) return;
+        if (node.tagName === "TEXTAREA" || node.tagName === "INPUT") {
+            if (node.type === "file" || node.hasAttribute("data-telegram-sender-id")) return;
+            if (node.type === "checkbox" || node.type === "radio") {
+                if (!editing && node.checked !== fresh.checked) node.checked = fresh.checked;
+            } else if (!editing && node.value !== fresh.value) {
+                node.value = fresh.value;
+            }
+            return;
+        }
+        if (node.tagName === "SELECT" && editing) return;
+        // Inserting a new option moves it out of the detached select.
+        var selected = node.tagName === "SELECT" ? fresh.value : null;
+        reconcileAdminChildren(node, fresh);
+        if (selected !== null && node.value !== selected) node.value = selected;
+    }
+
+    function prepareAdminMarkup(markup) {
+        var template = document.createElement("template");
+        template.innerHTML = markup;
+        var next = template.content;
+        next.querySelectorAll('input[type="file"]').forEach(function (input) {
+            input.tabIndex = -1;
+            input.setAttribute("aria-hidden", "true");
+        });
+        organizeSettingsSections(next);
+        if (state.screen === "agents" && (state.sections.agents || "library") === "library") {
+            var sectionNav = next.querySelector(".ayu-section-nav");
+            var libraryToolbar = document.createElement("div");
+            libraryToolbar.className = "ayu-agent-library-controls";
+            libraryToolbar.innerHTML = renderAgentLibraryToolbar(getByPath(state.bootstrap, "agents.agent_overview", []));
+            if (sectionNav) sectionNav.insertAdjacentElement("afterend", libraryToolbar);
+        }
+        return next;
+    }
+
+    var dialogOpener = null;
+    var modalWasOpen = false;
+    var menuWasOpen = false;
+    function syncOverlayFocus(previous) {
+        var dialog = root.querySelector(".ayu-modal-card");
+        var shell = root.firstElementChild;
+        if (shell) shell.inert = Boolean(dialog);
+        if (dialog) {
+            if (!modalWasOpen) dialogOpener = previous;
+            if (!dialog.contains(document.activeElement)) {
+                focusWithoutScroll(dialog.querySelector(".ayu-modal-head button:not(:disabled)") || dialog);
+            }
+        } else if (modalWasOpen) {
+            focusWithoutScroll(dialogOpener && dialogOpener.isConnected ? dialogOpener : root.querySelector('[data-action="toggle-profile-menu"]'));
+            dialogOpener = null;
+        } else if (state.navOpen !== menuWasOpen) {
+            focusWithoutScroll(root.querySelector(state.navOpen ? ".ayu-nav-btn.active" : '[data-action="toggle-nav"]'));
+        }
+        modalWasOpen = Boolean(dialog);
+        menuWasOpen = state.navOpen;
+    }
+
+    function cycleOverlayFocus(event) {
+        var overlay = root && (root.querySelector(".ayu-modal-card") || (state.navOpen && root.querySelector(".ayu-sidebar")));
+        if (!overlay || event.key !== "Tab") return;
+        var items = Array.from(overlay.querySelectorAll("a[href],button,input,textarea,select,summary,[tabindex]")).filter(function (node) {
+            return !node.disabled && node.tabIndex >= 0 && node.getClientRects().length;
+        });
+        var first = items[0], last = items[items.length - 1];
+        if (!first || !overlay.contains(document.activeElement) ||
+                document.activeElement === (event.shiftKey ? first : last)) {
+            event.preventDefault();
+            focusWithoutScroll((event.shiftKey ? last : first) || overlay);
+        }
+    }
+
+    var boundAdminNodes = new WeakSet();
+    var transcriptObserver = null;
+    var observedTranscript = null;
+
+    function followTranscript(scroller) {
+        return !scroller || scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 80;
+    }
+
+    function syncTranscriptScroll(previous, follow) {
+        var scroller = state.screen === "chat" && root.querySelector(".ayu-chat-transcript");
+        if (scroller !== observedTranscript) {
+            if (transcriptObserver) transcriptObserver.disconnect();
+            observedTranscript = scroller;
+            if (scroller) {
+                scroller.addEventListener("scroll", function () { scroller._following = followTranscript(scroller); }, { passive: true });
+                if (window.ResizeObserver) {
+                    transcriptObserver = new ResizeObserver(function () {
+                        if (scroller.isConnected && scroller._following && !hasActiveTextSelection() && !renderState.pointerDown) {
+                            scroller.scrollTop = scroller.scrollHeight;
+                        }
+                    });
+                    transcriptObserver.observe(scroller);
+                    transcriptObserver.observe(scroller.querySelector(".ayu-chat-message-list"));
+                }
+            }
+        }
+        if (!scroller) return;
+        scroller._following = previous !== scroller || follow;
+        if (scroller._following && !hasActiveTextSelection()) scroller.scrollTop = scroller.scrollHeight;
+    }
+
     function renderApp(options) {
         options = options || {};
         if (!root) {
+            return;
+        }
+        if (renderState.composing && root.firstElementChild && root.firstElementChild.dataset.screen === state.screen && !state.modal) {
+            renderState.passiveQueued = true;
             return;
         }
         if (options.passive && !options.force && hasActiveAdminControl()) {
@@ -12021,7 +12523,6 @@
         renderState.passiveQueued = false;
         var activeSnapshot = captureActiveControl();
         var activeTab = captureActiveTab();
-        var scrollSnapshot = captureScrollState();
         if (!state.bootstrap) {
             renderState.markup = null;
             root.innerHTML = "<div class=\"ayu-screen-loading\"><div class=\"ayu-loading-card\"><div class=\"ayu-spinner\"></div><h1>Loading admin shell</h1><p>Fetching the live bootstrap snapshot from the server.</p></div></div>";
@@ -12032,27 +12533,29 @@
             : "<div class=\"ayu-shell" + (state.navOpen ? " nav-open" : "") + "\" data-screen=\"" + escapeHtml(state.screen) + "\">" + renderSidebar() + "<div class=\"ayu-backdrop\" data-action=\"close-nav\"></div><div class=\"ayu-main-wrap\">" + renderMobileBar() + "<main class=\"ayu-main\">" + renderSecureStorageAlert() + renderDeviceApprovalAlert() + renderContextBar() + renderCurrentScreen() + "</main></div></div>" + renderNotice() + renderModal();
         // Polling often changes data that is not visible on the current screen.
         // Keep its DOM, scrolling, images, and file inputs mounted in that case.
-        // Only a background render may be skipped. A render someone asked for must
-        // always apply: the section tab strip, its hidden panels, and the agent
-        // toolbar are built from state on the live DOM below, so a tab click leaves
-        // this markup string unchanged while the screen still has to change.
+        // A tab click can change the panel selection without changing the
+        // underlying markup string, so only skip unchanged background renders.
         if (!options.passive || markup !== renderState.markup) {
             renderState.markup = markup;
-            detachContentScreen();
-            root.innerHTML = markup;
-            root.querySelectorAll('input[type="file"]').forEach(function (input) {
-                input.tabIndex = -1;
-                input.setAttribute("aria-hidden", "true");
-            });
-            organizeSettingsSections();
-            syncContentScreen();
-            if (state.screen === "agents" && (state.sections.agents || "library") === "library") {
-                var sectionNav = root.querySelector(".ayu-section-nav");
-                var libraryToolbar = document.createElement("div");
-                libraryToolbar.innerHTML = renderAgentLibraryToolbar(getByPath(state.bootstrap, "agents.agent_overview", []));
-                if (sectionNav) sectionNav.insertAdjacentElement("afterend", libraryToolbar);
+            var previousFocus = document.activeElement;
+            var previousTranscript = root.querySelector(".ayu-chat-transcript");
+            var follow = followTranscript(previousTranscript);
+            var next = prepareAdminMarkup(markup);
+            var sameScreen = root.firstElementChild && next.firstElementChild
+                && (assistantSetupView ? root.firstElementChild.matches(".ayu-assistant-embed")
+                    : root.firstElementChild.dataset.screen === state.screen);
+            var contentHost = root.querySelector("[data-content-host]");
+            if (sameScreen) reconcileAdminChildren(root, next);
+            else {
+                if (contentHost) detachContentScreen();
+                renderState.composing = false;
+                releaseScrollHold();
+                root.replaceChildren(next);
             }
+            if (!contentHost || !contentHost.isConnected) syncContentScreen();
             root.querySelectorAll("details[data-disclosure]").forEach(function (element) {
+                if (boundAdminNodes.has(element)) return;
+                boundAdminNodes.add(element);
                 element.addEventListener("toggle", function () {
                     if (!root.contains(element)) return;
                     var id = element.getAttribute("data-disclosure");
@@ -12060,12 +12563,15 @@
                     // Native disclosure toggles already changed the DOM. Keep the
                     // cached markup aligned so the next poll does not remount it.
                     var attribute = 'data-disclosure="' + escapeHtml(id) + '"';
+                    if (!renderState.markup) return;
                     renderState.markup = renderState.markup.replace(
                         attribute + (element.open ? ">" : " open>"),
                         attribute + (element.open ? " open>" : ">"));
                 });
             });
             root.querySelectorAll("img[data-admin-profile-image]").forEach(function (element) {
+                if (boundAdminNodes.has(element)) return;
+                boundAdminNodes.add(element);
                 element.addEventListener("error", function () {
                     var parent = element.parentElement;
                     parent.classList.remove("has-image");
@@ -12075,11 +12581,16 @@
                 });
             });
             if (state.screen === "interact") interactVideoSync();
-            restoreScrollState(scrollSnapshot);
             restoreActiveControl(activeSnapshot);
             syncChatTurnControls();
+            if (state.chat.call.remoteStream) {
+                var audio = root.querySelector('[data-role="chat-call-audio"]');
+                if (audio && audio.srcObject !== state.chat.call.remoteStream) audio.srcObject = state.chat.call.remoteStream;
+            }
+            syncTranscriptScroll(previousTranscript, follow);
             scheduleChatViewport();
             restoreActiveTab(activeTab);
+            syncOverlayFocus(previousFocus);
         }
         syncBootSweepUi();
         syncCropper();
@@ -12528,6 +13039,10 @@
             }
             return;
         }
+        if (action === "chat-open-draft") {
+            chatNewConversation(element.getAttribute("data-session-id"));
+            return;
+        }
         if (action === "chat-new") {
             chatNewConversation();
             return;
@@ -12557,6 +13072,7 @@
             var activeCall = state.chat.call;
             if (activeCall.phase !== "idle") {
                 activeCall.muted = !activeCall.muted;
+                if (activeCall.muted) activeCall.caption = "";
                 if (activeCall.localStream) {
                     activeCall.localStream.getAudioTracks().forEach(function (track) { track.enabled = !activeCall.muted; });
                 }
@@ -12576,6 +13092,7 @@
         if (action === "chat-history-toggle") {
             state.chat.mobileHistoryOpen = !state.chat.mobileHistoryOpen;
             renderApp();
+            if (state.chat.mobileHistoryOpen) focusWithoutScroll(root.querySelector('[data-role="chat-search"]'));
             return;
         }
         if (action === "chat-stop") {
@@ -12593,6 +13110,9 @@
             return;
         }
         if (action === "chat-send") {
+            // A pointer send disables its own button. Keep the next message
+            // ready without waiting for the network or a delayed focus timer.
+            if (root) focusWithoutScroll(root.querySelector('[data-role="chat-input"]'));
             await sendChatTurn();
             return;
         }
@@ -12636,6 +13156,7 @@
             var alreadyOpen = state.chat.view !== "training" && state.chat.selected && state.chat.selected.user_id === renameUser && state.chat.selected.session_id === renameSession;
             if (renameUser && renameSession && !alreadyOpen) {
                 await loadChatSession(renameUser, renameSession);
+                if (state.screen !== "chat" || !state.chat.selected || state.chat.userId !== renameUser || state.chat.sessionId !== renameSession) return;
             }
             chatStartRename();
             return;
@@ -12656,6 +13177,7 @@
             if (Number.isFinite(attachmentIndex)) {
                 var removed = state.chat.attachments.splice(attachmentIndex, 1);
                 chatRevokeAttachmentUrls(removed);
+                saveChatDraft();
                 renderApp();
             }
             return;
@@ -12746,8 +13268,10 @@
             return;
         }
         if (action.indexOf("settings-section:") === 0) {
+            rememberRoute();
             state.sections[state.screen] = action.slice("settings-section:".length);
             renderApp();
+            commitRoute(false);
             var activeSection = root.querySelector(".ayu-section-nav .ayu-tab.active");
             if (activeSection) activeSection.focus({ preventScroll: true });
             return;
@@ -14450,6 +14974,7 @@
         event.preventDefault();
         syncBoundControls();
         var action = actionTarget.getAttribute("data-action");
+        if (actionTarget.getAttribute("aria-disabled") === "true" || actionTarget.disabled) return;
         var runner = isImmediateAction(action)
             ? handleAction(action, actionTarget)
             : withPendingAction(action, function () {
@@ -14536,6 +15061,7 @@
         }
         if (target.getAttribute("data-role") === "chat-input") {
             state.chat.composer = target.value;
+            saveChatDraft();
             return;
         }
         if (target.getAttribute("data-assistant-field")) {
@@ -14566,8 +15092,9 @@
             state.chat.titleDraft = target.value;
             return;
         }
+        trackFieldEdit(target);
         syncBoundControl(target);
-        if (target.getAttribute("data-virtual-bind") === "agentQuery") renderApp();
+        if (target.getAttribute("data-virtual-bind") === "agentQuery" && !renderState.composing) renderApp();
     });
 
     document.addEventListener("compositionstart", function (event) {
@@ -14583,6 +15110,7 @@
         renderState.composing = false;
         if (root && root.contains(target)) {
             syncBoundControl(target);
+            if (target.getAttribute("data-virtual-bind") === "agentQuery") renderState.passiveQueued = true;
         }
         flushPassiveRenderSoon();
     });
@@ -14629,6 +15157,16 @@
         if (liveIntervals.modelJobs) refreshModelDownloads(true).catch(function () {});
         if (liveIntervals.speechJobs) refreshSpeechDownloads(true).catch(function () {});
         if (liveIntervals.telegramSenders && shouldPollTelegramSenders()) refreshTelegramSenders(false).catch(function () {});
+    });
+
+    document.addEventListener("click", function (event) {
+        if (!event.target.closest('a[href="/logout"]')) return;
+        try {
+            var prefix = chatDraftPrefix();
+            Object.keys(sessionStorage).forEach(function (key) {
+                if (key.startsWith(prefix)) sessionStorage.removeItem(key);
+            });
+        } catch (_) {}
     });
 
     window.addEventListener("beforeunload", function () {
@@ -14763,7 +15301,14 @@
     });
     document.addEventListener("focusin", scheduleChatViewport);
     document.addEventListener("focusout", scheduleChatViewport);
-    window.addEventListener("resize", scheduleChatViewport);
+    window.addEventListener("resize", function () {
+        if (state.navOpen && window.innerWidth > 900) {
+            state.navOpen = false;
+            renderApp();
+            focusWithoutScroll(root.querySelector(".ayu-nav-btn.active"));
+        }
+        scheduleChatViewport();
+    });
     if (window.visualViewport) {
         window.visualViewport.addEventListener("resize", scheduleChatViewport);
         window.visualViewport.addEventListener("scroll", scheduleChatViewport);
@@ -14817,6 +15362,8 @@
     });
 
     document.addEventListener("keydown", function (event) {
+        if (event.defaultPrevented || event.isComposing || renderState.composing) return;
+        cycleOverlayFocus(event);
         if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.target && event.target.getAttribute("data-role") === "chat-input") {
             event.preventDefault();
             withPendingAction("chat-send", sendChatTurn).catch(function (error) {
@@ -14841,6 +15388,12 @@
         if (event.key !== "Escape") {
             return;
         }
+        var openMenu = root && root.querySelector(".ay-actions[open]");
+        if (openMenu && !state.modal && !state.profileCropper) {
+            openMenu.open = false;
+            focusWithoutScroll(openMenu.querySelector("summary"));
+            return;
+        }
         if (state.profileCropper) {
             state.profileCropper = null;
             renderApp();
@@ -14850,9 +15403,20 @@
             setModal(null);
             return;
         }
-        if (state.navOpen) {
+        if (state.profileMenuOpen) {
+            state.profileMenuOpen = false;
+            renderApp();
+            focusWithoutScroll(root.querySelector('[data-action="toggle-profile-menu"]'));
+        } else if (state.navOpen) {
             state.navOpen = false;
             renderApp();
+        } else if (state.screen === "chat" && state.chat.mobileHistoryOpen) {
+            var historyToggle = root.querySelector('[data-action="chat-history-toggle"]');
+            if (historyToggle && historyToggle.getClientRects().length) {
+                state.chat.mobileHistoryOpen = false;
+                renderApp();
+                focusWithoutScroll(historyToggle);
+            }
         }
     });
 
@@ -14892,15 +15456,17 @@
         if (!target) {
             return false;
         }
-        setScreen(target.screen, target.section ? { section: target.section } : {});
+        setScreen(target.screen, { section: target.section, fromHistory: true });
         return true;
     }
 
-    window.addEventListener("hashchange", function () {
-        if (state.bootstrap) {
-            applyHashRoute();
-        }
-    });
+    function followBrowserRoute() {
+        if (!state.bootstrap || assistantSetupView || lastRouteHash === window.location.hash) return;
+        if (!window.location.hash) setScreen("overview", { fromHistory: true });
+        else applyHashRoute();
+    }
+    window.addEventListener("popstate", followBrowserRoute);
+    window.addEventListener("hashchange", followBrowserRoute);
 
     async function boot() {
         if (!root) {
@@ -14933,7 +15499,8 @@
             await assistantLoadStatus(true);
             return;
         }
-        applyHashRoute();
+        if (window.history && "scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
+        if (!applyHashRoute()) commitRoute(true);
         startDeviceRequestWatch();
         refreshLocalAi();
         if (state.screen === "ai") {

@@ -1949,6 +1949,10 @@ class AudioManager:
         self._preview_until = 0.0
         self._preview_pause = None
         self._preview_lock = threading.RLock()
+        self._caption_session = None
+        self._caption_until = 0.0
+        self._caption_next = 0.0
+        self._caption_text = ""
         self._tts_generation_lock = threading.Lock()
         self._stop_tts_event = threading.Event()  # set to cancel in-flight TTS synthesis
         self._settings_snapshot = normalize_speech_config(self.settings_provider())
@@ -2079,6 +2083,8 @@ class AudioManager:
         if self._closed:
             return
         self._closed = True
+        self._caption_session = None
+        self._caption_text = ""
         self._call_voice = None
         if hasattr(self, "_preview_lock"):
             self._end_preview_pause(resume=False)
@@ -2824,6 +2830,34 @@ class AudioManager:
         )
         return redone or text
 
+    def set_transcript_previews(self, enabled: bool) -> None:
+        """Opt into ephemeral captions on one live call, never a background recording."""
+        with self._preview_lock:
+            if enabled and not self._closed:
+                if self._caption_session is None:
+                    self._caption_session = object()
+            else:
+                self._caption_session = None
+                self._end_caption()
+
+    def _end_caption(self) -> None:
+        with self._preview_lock:
+            if self._caption_until and hasattr(self.recorder, "realtime_processing_pause"):
+                self.recorder.realtime_processing_pause = WUIFT_HOLD_SILENCE_SECONDS
+            self._caption_until = 0.0
+            if self._caption_text:
+                self._send_caption("")
+
+    def _send_caption(self, text: str) -> None:
+        self._caption_text = text
+        if self._caption_session is None or not self.status_callback:
+            return
+        try:
+            # The identity token is checked and removed on the transport loop.
+            self.status_callback({"event": "transcript_preview", "detail": text, "_session": self._caption_session})
+        except Exception:
+            LOGGER.debug("Dropping interim speech on a closed call")
+
     def _recording_started(self, generation: int, *, capture: bool = True) -> None:
         if self._closed or generation != self._stt_generation:
             return
@@ -2832,10 +2866,14 @@ class AudioManager:
             active = self._speech_pending or self._track_is_rendering_speech(self.tts_track)
             self._speech_overlap = (self._tts_generation, self._spoken_reply) if active else None
             self._preview_until = time.monotonic() + 4.0 if active else 0.0
+            self._end_caption()
             if hasattr(self.recorder, "realtime_processing_pause"):
-                # The recognizer otherwise repeatedly decodes a growing (up to
-                # ten minute) recording. Previews only help during spoken replies.
-                self.recorder.realtime_processing_pause = 0.45 if active else WUIFT_HOLD_SILENCE_SECONDS
+                # Decoding a growing recording indefinitely would monopolize the
+                # same recognizer that must deliver the final transcript.
+                caption = self._caption_session is not None and not active and not self._segmentation_hold
+                self._caption_next = 0.0
+                self._caption_until = time.monotonic() + 12.0 if caption else 0.0
+                self.recorder.realtime_processing_pause = 0.45 if active else (1.2 if caption else WUIFT_HOLD_SILENCE_SECONDS)
         if capture:
             self._start_voice_capture()
 
@@ -2853,7 +2891,20 @@ class AudioManager:
 
     def _speech_preview(self, generation: int, text: str) -> None:
         with self._preview_lock:
-            if self._closed or generation != self._stt_generation or not self._speech_overlap:
+            if self._closed or generation != self._stt_generation:
+                return
+            if not self._speech_overlap:
+                if not self._caption_until:
+                    return
+                now = time.monotonic()
+                if (now >= self._caption_until or self._segmentation_hold or self._speech_pending
+                        or self._track_is_rendering_speech(self.tts_track)):
+                    self._end_caption()
+                elif now >= self._caption_next:
+                    value = _normalize_transcription_text(text)[-320:]
+                    if value and value != self._caption_text:
+                        self._caption_next = now + 0.8
+                        self._send_caption(value)
                 return
             tts_generation, reply = self._speech_overlap
             if tts_generation != self._tts_generation or not self._track_is_rendering_speech(self.tts_track):
@@ -2880,6 +2931,8 @@ class AudioManager:
                 timer.start()
 
     def _final_speech(self, recorder, transcript) -> str:
+        if getattr(self, "_caption_until", 0):
+            self._end_caption()
         text = _normalize_transcription_text(transcript)
         if text and has_speech_signal(getattr(recorder, "last_transcription_bytes", None)):
             text = _normalize_transcription_text(self._in_owner_language(recorder, text))
@@ -3017,6 +3070,8 @@ class AudioManager:
         if self._closed:
             return False
         self._segmentation_hold = active
+        if active and getattr(self, "_caption_until", 0):
+            self._end_caption()
         if not active:
             self._held_recording_started_at = None
         recorder = self.recorder

@@ -56,7 +56,9 @@ Each screen has a render function, for example `renderAiScreen()`, `renderSpeech
 
 A single `state` object holds the console's state: the current `screen`, the server's `bootstrap` payload, unsaved `forms`, a `notice` and a `modal`, and per-screen sections such as `aiLibrary`, `speechLibrary`, `setup`, `interact`, and `localPair`.
 
-`renderApp()` rebuilds the shell from `state`: the sidebar and the current screen's markup go into `#autoyou-admin-root` as one HTML string. To avoid disturbing someone who is typing, a passive refresh is deferred while a form control has focus, and the active control and its selection are captured and restored around each render.
+`renderApp()` prepares the active screen from state in a detached template. Within the same screen it matches controls, messages, and media by stable identifiers and updates changed nodes in place. The content workspace, live video, and open file previews keep their own controllers. Keyboard focus and selection are recovered if a panel has to move.
+
+Screen and section changes add a browser history entry. Back and Forward restore the page and nested scroll positions for that route. The hash contains only the screen and section. A dialog keeps keyboard navigation inside it and returns focus to its opener on dismissal.
 
 User actions are dispatched by an action name carried on the clicked control, and mutations go through small helpers that send JSON to the admin app's routes (`requestJson()` for reads, `postJson()` for writes).
 
@@ -68,7 +70,7 @@ User actions are dispatched by an action name carried on the clicked control, an
 
 The console does not poll on one global timer. Features that need live data start their own timers while they are active: download jobs for models and speech models, the pairing dialogs, Telegram sender approvals, the Interact screen, and the authenticator code display.
 
-A poll re-renders only when its data changed, and waits while someone is typing, holding a pointer down, or has text selected. When it does re-render, `renderApp()` keeps the reader in place: the page scroll, inner scroll boxes such as the menu and chat lists, and keyboard focus on the button, link, or tab that had it. The page height is held until new images have loaded, so a picture that starts at zero height cannot pull the page up. Interact stops polling while its tab is hidden.
+A poll skips unchanged markup. Text inputs remain usable while results change. A refresh waits for composition, pointer gestures, native pickers, and text selections to finish. The transcript follows new replies and late media only while the reader is near the end. Interact pauses polling when its browser tab is hidden.
 
 ---
 

@@ -92,7 +92,8 @@ body {
     margin: 0;
     min-height: 100%;
     width: 100%;
-    overflow-x: hidden;
+    /* Keep the viewport as the scroll container for the sticky navigation. */
+    overflow-x: clip;
     background:
         radial-gradient(circle at top left, var(--ayu-bg-accent), transparent 34%),
         radial-gradient(circle at right 18%, var(--ayu-bg-accent-soft), transparent 28%),
@@ -138,7 +139,7 @@ code,
     min-height: 100dvh;
     min-width: 0;
     position: relative;
-    overflow-x: hidden;
+    overflow-x: clip;
 }
 
 .ayu-sidebar {
@@ -688,8 +689,6 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
     .ayu-guided-choice { padding: 14px; gap: 9px; }
 }
 @media (max-width: 1020px) {
-    .ayu-shell:not(.nav-open) .ayu-sidebar { visibility: hidden; }
-    .ayu-shell.nav-open .ayu-sidebar { visibility: visible; }
     .ayu-guided-layout { grid-template-columns: 1fr; }
     .ayu-plan-summary { position: static; }
     .ayu-plan-summary dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 20px; }
@@ -2892,6 +2891,8 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
 }
 
 @media (max-width: 900px) {
+    .ayu-shell:not(.nav-open) .ayu-sidebar { visibility: hidden; }
+    .ayu-shell.nav-open .ayu-sidebar { visibility: visible; }
     .ayu-shell {
         display: block;
     }
@@ -2919,7 +2920,7 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
         bottom: 0;
         z-index: 30;
         transform: translateX(-104%);
-        transition: transform 0.22s ease, visibility 0.22s ease;
+        transition: transform 0.22s ease;
         width: min(280px, calc(100vw - 24px));
         height: 100%;
         height: 100vh;
@@ -3431,7 +3432,7 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
 .ayu-chat-workspace {
     display: grid;
     grid-template-columns: minmax(230px, 278px) minmax(0, 1fr);
-    height: min(720px, calc(100dvh - 188px));
+    height: var(--ayu-chat-available-height, calc(100dvh - 188px));
     min-height: 0;
     overflow: hidden;
     border: 1px solid var(--ayu-border);
@@ -3779,7 +3780,7 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
 
 .ayu-chat-thread-head {
     flex: 0 0 auto;
-    padding: 22px 25px 17px;
+    padding: 13px 20px;
     border-bottom: 1px solid var(--ayu-border);
 }
 
@@ -3890,7 +3891,7 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
     background: var(--ayu-blue-soft);
 }
 
-.ayu-chat-bubble p {
+.ayu-chat-bubble > p {
     margin: 0;
     overflow-wrap: anywhere;
 }
@@ -3917,8 +3918,8 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    min-width: 170px;
-    max-width: 260px;
+    min-width: min(170px, 100%);
+    max-width: min(260px, 100%);
     padding: 8px;
     border: 1px solid var(--ayu-border);
     border-radius: 12px;
@@ -4595,14 +4596,19 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
     }
 }
 
-@media (max-width: 720px) {
+@media (max-width: 900px) {
+    /* The sticky mobile bar already identifies this screen. */
+    .ayu-chat-heading h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    .ayu-shell[data-screen="chat"] .ayu-contextbar { display: none; }
+}
+
+@media (max-width: 720px), (min-width: 901px) and (max-width: 1050px), (max-height: 500px) {
     .ayu-chat-heading {
         align-items: center;
         flex-wrap: wrap;
         gap: 10px;
     }
-    .ayu-chat-heading h1 { font-size: 27px; }
-    .ayu-shell[data-screen="chat"] .ayu-contextbar { display: none; }
+    .ayu-chat-heading h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
     .ayu-chat-heading-actions [data-action="chat-new"] { width: 40px; padding: 9px; justify-content: center; }
     .ayu-chat-heading-actions [data-action="chat-new"] span { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .ayu-chat-heading p {
@@ -4630,12 +4636,15 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
     }
     .ayu-chat-history {
         display: none;
-        max-height: 190px;
+        grid-area: 1 / 1;
         border-right: 0;
         border-bottom: 1px solid var(--ayu-border);
     }
-    .ayu-chat-workspace.history-open { grid-template-rows: auto minmax(0, 1fr); }
-    .ayu-chat-workspace.history-open .ayu-chat-history { display: flex; max-height: 190px; }
+    /* Both views own the same grid cell. Retain the reader's scroll position
+       when the conversation picker temporarily covers the thread. */
+    .ayu-chat-thread { grid-area: 1 / 1; }
+    .ayu-chat-workspace.history-open .ayu-chat-history { display: flex; }
+    .ayu-chat-workspace.history-open .ayu-chat-thread { visibility: hidden; }
     .ayu-chat-history-top {
         padding: 10px 12px 7px;
         align-items: center;
@@ -4652,7 +4661,6 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
         padding: 0 10px 6px;
     }
     .ayu-chat-history-list {
-        max-height: 66px;
         padding-bottom: 6px;
     }
     .ayu-chat-identity {
@@ -5398,16 +5406,6 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
     }
 }
 
-/* Keep the transcript usable on short screens; the page can scroll if needed. */
-@media (max-width: 1050px) and (max-height: 650px) {
-    .ayu-chat-workspace {
-        min-height: 420px;
-    }
-    .ayu-chat-keyboard-open .ayu-chat-workspace {
-        min-height: 0;
-    }
-}
-
 /* Interact: live camera video from connected devices. */
 .ayu-interact-video-grid {
     display: grid;
@@ -5554,4 +5552,82 @@ button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px soli
     inset: 0;
     opacity: 0;
     cursor: pointer;
+}
+
+/* The transcript is the reading column, even in a wide admin workspace. */
+.ayu-chat-message-list { width: min(100%, 52rem); margin-inline: auto; container-type: inline-size; }
+.ayu-chat-message { min-width: 0; max-width: 94%; }
+.ayu-chat-message.assistant { width: 100%; max-width: 100%; --chat-link: var(--ayu-blue); }
+.ayu-chat-message.assistant .ayu-chat-message-body { flex: 1; }
+.ayu-chat-message.assistant .ayu-chat-bubble { border: 0; padding: 0 6px; background: transparent; font-size: 15px; }
+.ayu-chat-message.user .ayu-chat-bubble { font-size: 14px; }
+.ayu-chat-message-meta { min-height: 26px; flex-wrap: wrap; font-size: 11px; }
+.ayu-chat-message-body .ayu-chat-attachment { width: 100%; max-width: 100%; margin-top: 10px; }
+.ayu-chat-message-body :is(.ayu-chat-attachment-preview,.ayu-chat-video) {
+    width: auto; max-width: 100%; height: auto; max-height: min(60vh, 35rem); object-fit: contain; border-radius: 12px;
+}
+.ayu-chat-message-body audio { max-width: 100%; }
+.ayu-chat-preview { padding: 0 6px 0 46px; font-size: 15px; }
+.ayu-chat-preview .ay-rich { width: 100%; }
+@container (max-width: 440px) {
+    .ayu-chat-message .ayu-chat-avatar { display: none; }
+    .ayu-chat-message.user { max-width: 96%; }
+    .ayu-chat-preview { padding-inline: 6px; }
+    .ayu-chat-message .ayu-chat-attachment-icon { display: none; }
+}
+
+.ayu-chat-heading { align-items: center; }
+.ayu-chat-heading h1 { margin: 0; font-size: 26px; }
+.ayu-chat-heading-actions { flex-wrap: wrap; }
+.ayu-chat-composer { max-height: 50%; overflow: auto; }
+.ayu-chat-composer textarea { max-height: min(25vh, 12rem); }
+.ayu-chat-attachment-tray { max-height: 18vh; overflow: auto; }
+.ayu-chat-reply-context { overflow-wrap: anywhere; }
+.ayu-chat-keyboard-open .ayu-chat-composer { max-height: 68%; }
+.ayu-chat-keyboard-open .ayu-chat-reply-context { display: none; }
+@media (max-width: 1050px) {
+    .ayu-chat-keyboard-open :is(.ayu-chat-heading, .ayu-chat-history, .ayu-chat-thread-head) { display: none !important; }
+    .ayu-chat-keyboard-open .ayu-chat-workspace { grid-template-columns: minmax(0, 1fr); }
+    .ayu-chat-heading .ayu-chat-server-pill { display: none; }
+}
+@media (max-width: 720px) {
+    .ayu-chat-screen { gap: 10px; }
+    .ayu-chat-heading-actions { gap: 6px; }
+    .ayu-chat-heading-actions > :is(.ayu-btn,.ayu-chat-assistant-pill) { padding-inline: 8px; font-size: 11px; }
+    .ayu-chat-composer-footer { flex-wrap: wrap; gap: 4px; }
+    .ayu-chat-composer-tools { gap: 3px; }
+    .ayu-chat-composer textarea { min-height: 38px; }
+    .ayu-chat-thread-head { padding-block: 8px; }
+    .ayu-chat-thread-head h2 { margin: 0; }
+}
+@media (min-width: 721px) and (max-width: 900px) {
+    .ayu-chat-history-top .ayu-btn { flex: 0 0 40px; justify-content: center; }
+    .ayu-chat-history-top .ayu-btn span:not(.ayu-btn-spinner) { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; }
+    .ayu-chat-heading-actions { margin-left: auto; }
+    .ayu-chat-transcript { padding-inline: 18px; }
+}
+@media (max-width: 370px) {
+    .ayu-mobilebar [data-action="refresh-bootstrap"] { width: 40px; padding: 9px; justify-content: center; }
+    .ayu-mobilebar [data-action="refresh-bootstrap"] span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; }
+}
+@media (max-height: 560px) {
+    .ayu-chat-thread-head p, .ayu-chat-thread-head .ayu-chat-eyebrow, .ayu-chat-composer-hint { display: none; }
+    .ayu-chat-composer { margin: 0 8px 6px; padding-block: 5px; }
+    .ayu-chat-composer textarea { min-height: 36px; height: 36px; }
+}
+@media (max-height: 500px) {
+    .ayu-shell[data-screen="chat"] .ayu-mobilebar { padding-block: 3px; }
+    .ayu-shell[data-screen="chat"] .ayu-contextbar { display: none; }
+    .ayu-shell[data-screen="chat"] .ayu-main { padding-block: 4px; }
+    .ayu-chat-screen { gap: 4px; }
+    .ayu-chat-heading-actions .ayu-btn { min-height: 34px; padding-block: 5px; }
+    .ayu-chat-thread-head { padding-block: 4px; }
+    .ayu-chat-thread-head h2 { margin: 0; font-size: 16px; }
+    .ayu-chat-history-top { padding-block: 4px; }
+    .ayu-chat-history-top .ayu-chat-eyebrow { display: none; }
+    .ayu-chat-composer { max-height: 60%; }
+    .ayu-chat-composer-footer { padding-top: 0; }
+    .ayu-chat-transcript { padding-block: 6px; }
+    .ayu-chat-composer textarea { height: 32px; min-height: 32px; }
+    .ayu-chat-composer-tools button, .ayu-chat-send { min-height: 36px; }
 }

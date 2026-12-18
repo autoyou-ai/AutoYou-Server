@@ -21,6 +21,7 @@ import contextlib
 import inspect
 import json
 import logging
+import codecs
 import os
 import uuid
 import base64
@@ -56,6 +57,7 @@ from shared.session_execution import (
     normalize_session_control_state,
     prepare_session_control_for_turn,
 )
+from shared.chat_preview import MAX_PREVIEW
 from shared.conversation_writes import serialize_conversation_turn
 from shared.adk_state import (
     AUTOYOU_CONVERSATION_SESSION_STATE_KEY,
@@ -69,6 +71,8 @@ from shared.adk_state import (
     AUTOYOU_ASSISTANT_TURN_STATE_KEY,
     AUTOYOU_TURN_ATTACHMENTS_STATE_KEY,
     AUTOYOU_TURN_CONTINUATION_STATE_KEY,
+    AUTOYOU_GOAL_REMAINING_STATE_KEY,
+    GOAL_CHECKPOINT,
     normalize_assistant_turn,
     normalize_reply_target,
     normalize_turn_attachments,
@@ -2244,6 +2248,29 @@ def _native_odysseus_settings() -> Dict[str, str]:
     }
 
 
+def _live_previews(callback) -> bool:
+    """Only interactive turns should change provider generation mode."""
+    return (callback is not None and getattr(callback, "interactive", True)
+            and os.getenv("AUTOYOU_CHAT_STREAM", "1").strip().lower() not in {"0", "false", "off"})
+
+
+async def _emit_answer_preview(on_chunk, text: str) -> None:
+    # Clean the entire prefix together, including tags split between tokens.
+    # A preview must never expose thought parts, tool results or raw JSON.
+    if not _live_previews(on_chunk) or not text or len(text) > MAX_PREVIEW:
+        return
+    try:
+        if text.lstrip().startswith(("{", "[")) and not text.lstrip().startswith("[[") and "](" not in text:
+            return
+        visible = _sanitize_direct_llm_text(text)
+        if visible:
+            result = on_chunk({"content": {"role": "model", "parts": [{"text": visible}]}})
+            if asyncio.iscoroutine(result):
+                await result
+    except Exception:
+        logger.debug("Chat preview could not be delivered", exc_info=True)
+
+
 async def send_message_to_native_ollama(
     message: str,
     session_id: str,
@@ -2251,6 +2278,7 @@ async def send_message_to_native_ollama(
     metadata: Optional[Dict[str, Any]] = None,
     attachments: Optional[List[Dict[str, Any]]] = None,
     system_prompt: str = "You are AutoYou, a helpful AI assistant.",
+    on_chunk: Optional[Callable[[Dict[str, Any]], Any]] = None,
 ) -> Dict[str, Any]:
     """Call native Ollama with the saved model behavior and no agent session."""
     settings = _native_ollama_settings()
@@ -2295,6 +2323,8 @@ async def send_message_to_native_ollama(
             "images": [encoded for _, encoded in prepared.media],
             "attachment_text": "\n\n".join(prepared.notes),
         }
+    if _live_previews(on_chunk):
+        media_options["on_preview"] = lambda text: _emit_answer_preview(on_chunk, text)
     result = await call_ollama_with_history(
         store=_NATIVE_OLLAMA_HISTORY,
         ollama_api=settings["api_base"],
@@ -3382,6 +3412,7 @@ async def send_message_to_ai_agent(
                 "app_name": "autoyou_agents",
                 "user_id": user_id,
                 "session_id": session_id,
+                "streaming": _live_previews(on_chunk),
                 "new_message": {
                     "role": "user",
                     "parts": parts
@@ -3416,20 +3447,55 @@ async def send_message_to_ai_agent(
                         )
                         try:
                             buffer = ""
+                            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                            draft = []
+                            draft_size = 0
+                            next_update = 0.0
+                            pending_partial = False
                             async for chunk in response.content.iter_any():
-                                try:
-                                    buffer += chunk.decode("utf-8", errors="ignore")
-                                except Exception:
-                                    continue
-                                events, buffer = _extract_sse_events(buffer)
+                                buffer += decoder.decode(chunk)
+                                # Keep a trailing CR until the next read (CRLF may straddle reads).
+                                tail = "\r" if buffer.endswith("\r") else ""
+                                events, buffer = _extract_sse_events(buffer[:-1] if tail else buffer)
+                                buffer += tail
                                 for event in events:
                                     try:
                                         data_content = event.get("data") or ""
                                         if data_content.strip() and data_content != "[DONE]":
                                             event_index += 1
+                                            raw = json.loads(data_content)
+                                            if raw.get("partial") is True:
+                                                # ADK sends token deltas, then one full event. Never select a
+                                                # draft as the final answer or append the full event to it.
+                                                container = raw.get("content") or raw.get("message") or {}
+                                                if isinstance(container, dict) and container.get("role") == "user":
+                                                    continue
+                                                pending_partial = True
+                                                last_chunk_state["last_real_chunk_at"] = loop.time()
+                                                if _payload_has_tool_activity(raw):
+                                                    if on_chunk:
+                                                        result = on_chunk(_sanitize_agent_event_payload(raw))
+                                                        if asyncio.iscoroutine(result):
+                                                            await result
+                                                    continue
+                                                if not isinstance(container, dict):
+                                                    continue
+                                                if draft_size <= MAX_PREVIEW:
+                                                    for part in _payload_content_parts(raw):
+                                                        if not part.get("thought") and isinstance(part.get("text"), str):
+                                                            draft.append(part["text"])
+                                                            draft_size += len(part["text"])
+                                                    if draft and loop.time() >= next_update:
+                                                        next_update = loop.time() + (0.2 if draft_size < 4096 else 0.65)
+                                                        await _emit_answer_preview(on_chunk, "".join(draft))
+                                                        last_chunk_state["last_visible_chunk_at"] = loop.time()
+                                                continue
+                                            pending_partial = False
+                                            draft.clear()
+                                            draft_size = 0
+                                            next_update = 0.0
                                             candidate = _sanitize_agent_event_payload(
-                                                json.loads(data_content),
-                                                stream_state=stream_sanitize_state,
+                                                raw, stream_state=stream_sanitize_state,
                                             )
                                             last_data = candidate
                                             if _payload_visible_agent_response_text(candidate):
@@ -3473,6 +3539,11 @@ async def send_message_to_ai_agent(
                             with contextlib.suppress(asyncio.CancelledError):
                                 await progress_task
 
+                        if pending_partial:
+                            # A dropped connection after generation started must not trigger an
+                            # automatic replay of the original tools, or commit the last token.
+                            return {"errorMessage": "The model stream ended before the answer was complete.",
+                                    "errorCode": "interrupted_stream"}
                         selected_payload = _select_agent_response_payload(
                             last_payload=last_data,
                             last_text_payload=last_text_data,
@@ -3510,6 +3581,8 @@ async def send_message_to_ai_agent(
                                         json.loads(data_content),
                                         stream_state=stream_sanitize_state,
                                     )
+                                    if response_data.get("partial") is True:
+                                        continue
                                     last_data = response_data
                                     if _payload_visible_agent_response_text(response_data):
                                         last_text_data = response_data
@@ -3999,7 +4072,10 @@ async def process_chat_message(
                     request.message,
                     request.session_id,
                     metadata=request.metadata,
-                    attachments=attachments,
+                    # Keep the full local transcript as the instruction. Audio-capable
+                    # models can also use the original note for tone and context.
+                    attachments=attachments or ([voice_note_saved_attachment] if voice_note_active and voice_note_saved_attachment else []),
+                    **({"on_chunk": on_chunk} if on_chunk else {}),
                 )
                 response_text = _sanitize_direct_llm_text(native_result.get("response"))
                 if not response_text:
@@ -4447,13 +4523,34 @@ async def process_chat_message(
         # Every model call in this turn streams through here, so the turn knows
         # whether a tool that may have changed something has run.
         turn_tool_activity = _TurnToolActivity()
+        goal = bool(re.match(r"^\s*/goal\s+\S", request.message, flags=re.IGNORECASE))
+        continuation_limit = _get_turn_continuation_limit()
+        checkpoints: list[str] = []
+
+        def goal_answer(value: str) -> str:
+            return "\n\n".join([*checkpoints, value.rstrip().removesuffix(GOAL_CHECKPOINT).rstrip()]).strip()
 
         async def _observed_chunk(candidate: Dict[str, Any]) -> None:
             turn_tool_activity.observe(candidate)
             if on_chunk:
+                if goal and not _payload_has_tool_activity(candidate):
+                    container = candidate.get("content") or candidate.get("message") or {}
+                    if isinstance(container, dict) and container.get("role") == "user":
+                        return
+                    visible = "".join(p["text"] for p in _payload_content_parts(candidate)
+                                      if isinstance(p.get("text"), str) and not p.get("thought"))
+                    if visible:
+                        # A checkpoint can straddle two snapshots.
+                        prefix, _, last = visible.rstrip().rpartition("\n")
+                        if last and GOAL_CHECKPOINT.startswith(last):
+                            visible = prefix
+                        candidate = {"content": {"parts": [{"text": goal_answer(visible)}]}}
                 result = on_chunk(candidate)
                 if asyncio.iscoroutine(result):
                     await result
+
+        # A callback is also installed on non-interactive turns to observe tools.
+        _observed_chunk.interactive = on_chunk is not None
 
         async def _send_once_with_session_recovery(
             payload_context: Optional[List[Dict[str, Any]]],
@@ -4473,6 +4570,7 @@ async def process_chat_message(
                     request.metadata, primed_control_state, authenticated_actor_role
                 ) or {})
                 delta[AUTOYOU_TURN_CONTINUATION_STATE_KEY] = int(continuation_attempt)
+                delta[AUTOYOU_GOAL_REMAINING_STATE_KEY] = continuation_limit - continuation_attempt if goal else -1
                 return delta
 
             agent_response_payload = await send_message_to_ai_agent(
@@ -4653,7 +4751,8 @@ async def process_chat_message(
         agent_response = _extract_visible_agent_response_text(
             _sanitize_agent_event_payload(agent_response_data)
         )
-        if _should_retry_empty_root_model_response(agent_response_data, agent_response):
+        if (not turn_tool_activity.acted and agent_response_data.get("errorCode") != "interrupted_stream"
+                and _should_retry_empty_root_model_response(agent_response_data, agent_response)):
             for retry_index in range(2):
                 logger.info(
                     "Retrying empty root model response index=%s session=%s user=%s",
@@ -4678,11 +4777,14 @@ async def process_chat_message(
         # 2026-11-03). The announcement stays on screen in the streamed reply
         # until the continuation's text replaces it.
         turn_continuations = 0
-        continuation_limit = _get_turn_continuation_limit()
+
+        def has_checkpoint(value: str) -> bool:
+            return goal and value.rstrip().endswith("\n" + GOAL_CHECKPOINT)
+
         while (
             agent_response
             and turn_continuations < continuation_limit
-            and is_progress_only_response(agent_response)
+            and (has_checkpoint(agent_response) or is_progress_only_response(agent_response))
         ):
             if turn_tool_activity.acted:
                 # A tool that may have changed something already ran (a note
@@ -4693,15 +4795,24 @@ async def process_chat_message(
                     ai_agent_session_id,
                 )
                 break
+            if has_checkpoint(agent_response):
+                checkpoint = agent_response.rstrip().removesuffix(GOAL_CHECKPOINT).strip()
+                if not checkpoint or checkpoint in checkpoints:
+                    break
             turn_continuations += 1
             logger.info(
-                "Continuing a turn whose reply only announced a step (%s/%s) session=%s user=%s",
+                "Continuing an unfinished turn (%s/%s) session=%s user=%s",
                 turn_continuations,
                 continuation_limit,
                 ai_agent_session_id,
                 request.user_id,
             )
-            await _reset_streamed_reply(on_chunk)
+            if has_checkpoint(agent_response):
+                checkpoints.append(checkpoint)
+                if on_chunk:
+                    await _emit_answer_preview(on_chunk, goal_answer(""))
+            else:
+                await _reset_streamed_reply(on_chunk)
             # The user's own words go again, without re-attaching files; the
             # root learns from session state that this is a continuation.
             continuation_payload = await _send_with_session_recovery(
@@ -4720,6 +4831,15 @@ async def process_chat_message(
                 break
             agent_response_data = continuation_payload
             agent_response = continuation_response
+
+        goal_incomplete = False
+        if goal and agent_response:
+            goal_incomplete = has_checkpoint(agent_response)
+            if goal_incomplete and agent_response.rstrip().removesuffix(GOAL_CHECKPOINT).strip() in checkpoints:
+                agent_response = ""
+            agent_response = goal_answer(agent_response)
+            if goal_incomplete:
+                agent_response += "\n\nFurther steps paused. Review the progress before continuing."
 
         # Generate response metadata
         end_time = datetime.now()
@@ -4812,8 +4932,14 @@ async def process_chat_message(
             response_metadata["recovery_actions"] = recovery_actions
         if context_usage:
             response_metadata["context_usage"] = context_usage
+        if goal:
+            response_metadata["goal"] = {"steps": turn_continuations + 1, "paused": goal_incomplete}
         if turn_continuations:
             response_metadata["turn_continuations"] = turn_continuations
+        if upstream_error_code == "interrupted_stream":
+            response_metadata["error"] = True
+            response_metadata["incomplete_agent_response"] = True
+            agent_response = "The connection to the model was interrupted. Check the results before trying again."
         if upstream_error_code:
             response_metadata["upstream_error_code"] = upstream_error_code
         if upstream_error_message:

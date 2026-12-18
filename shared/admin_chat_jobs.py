@@ -10,8 +10,11 @@ import asyncio
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
 from typing import Any, Awaitable, Callable
+
+from shared.chat_preview import ChatPreview
 
 LOGGER = logging.getLogger(__name__)
 TERMINAL = {"completed", "stopped", "failed"}
@@ -28,6 +31,7 @@ class _Job:
     stop_requested: bool = False
     task: asyncio.Task | None = None
     finished: float = 0.0
+    preview: ChatPreview = field(default_factory=ChatPreview)
 
 
 class AdminChatJobs:
@@ -94,7 +98,13 @@ class AdminChatJobs:
             job.status = "failed"
             job.error = "Chat request failed. You can retry the message."
         finally:
+            job.preview = ChatPreview()
             job.finished = time.monotonic()
+
+    async def update_preview(self, request_id: str, event: dict[str, Any]) -> None:
+        job = self._jobs.get(request_id)
+        if job and job.status == "thinking" and not job.stop_requested:
+            job.preview.update(event)
 
     def snapshot(self, request_id: str) -> dict[str, Any]:
         self._prune()
@@ -109,7 +119,9 @@ class AdminChatJobs:
                 ahead += 1
         return {"request_id": job.request_id, "session_id": job.conversation[1],
                 "status": job.status, "queue_position": ahead,
-                "response": job.response, "error": job.error}
+                "response": job.response, "error": job.error,
+                **({"preview": job.preview.text, "progress": job.preview.progress,
+                    "revision": job.preview.revision} if job.status == "thinking" and job.preview.revision else {})}
 
     async def stop(self, request_id: str) -> dict[str, Any]:
         job = self._jobs.get(request_id)

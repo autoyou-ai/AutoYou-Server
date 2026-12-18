@@ -509,18 +509,20 @@ def register_routes(
             # conversation, and where the owner typed them.
             "admin_surface": _admin_surface(request),
         }
+        request_id = ""
         async def process_turn():
             chat_request = server.ChatRequest(**payload)
             response = await server.process_chat_message(
                 chat_request,
                 f"http://127.0.0.1:{server.AI_AGENT_SERVER_PORT}",
                 authenticated_actor_role="admin",
+                **({"on_chunk": lambda event: chat_jobs.update_preview(request_id, event)} if request_id else {}),
             )
             return _chat_response_payload(response)
 
         try:
             if body.get("async") is True:
-                request_id = str(body.get("request_id") or "")
+                request_id = str(body.get("request_id") or uuid.uuid4().hex)
                 if request_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
                     return JSONResponse(status_code=400, content={"success": False, "error": "Invalid request ID"})
                 try:

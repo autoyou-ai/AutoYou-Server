@@ -101,6 +101,9 @@ def _scripted_model(monkeypatch, replies):
         tool_parts = [{"functionCall": {"name": name, "args": args}} for name, args in spec.get("calls", [])]
         if tool_parts and on_chunk and not spec.get("calls_in_body"):
             await on_chunk({"content": {"parts": tool_parts}, "author": "autoyou"})
+        if on_chunk:
+            for snapshot in spec.get("snapshots", []):
+                await on_chunk({"content": {"role": "model", "parts": [{"text": snapshot}]}})
         reply = _reply(spec["text"], len(calls))
         if spec.get("calls_in_body"):
             reply["message"]["parts"] = tool_parts + reply["message"]["parts"]
@@ -277,3 +280,43 @@ async def test_a_calculation_does_not_stop_the_turn_from_continuing(monkeypatch)
 
     assert len(calls) == 2
     assert response.response == ANSWER
+
+
+@pytest.mark.asyncio
+async def test_goal_preserves_read_only_checkpoints_as_one_turn(monkeypatch):
+    from shared.adk_state import AUTOYOU_GOAL_REMAINING_STATE_KEY, GOAL_CHECKPOINT
+
+    monkeypatch.setenv("AUTOYOU_TURN_MAX_CONTINUATIONS", "2")
+    manager, calls = _scripted_model(monkeypatch, [f"Survey complete.\n{GOAL_CHECKPOINT}", "Final report."])
+    chunks = []
+    response = await rest_api.process_chat_message(_request("/goal Compare the reports"), on_chunk=chunks.append)
+    assert [c["state_delta"][AUTOYOU_GOAL_REMAINING_STATE_KEY] for c in calls] == [2, 1]
+    assert response.response == "Survey complete.\n\nFinal report."
+    assert len(manager.event_writes) == 1 and manager.event_writes[0][3]["agent_response"] == response.response
+    assert response.metadata["goal"] == {"steps": 2, "paused": False}
+    assert "Survey complete." in str(chunks) and GOAL_CHECKPOINT not in str(chunks)
+
+
+@pytest.mark.asyncio
+async def test_goal_never_replays_a_write(monkeypatch):
+    from shared.adk_state import GOAL_CHECKPOINT
+
+    _, calls = _scripted_model(monkeypatch, [{"text": f"Note saved.\n{GOAL_CHECKPOINT}", "calls": [("save_note", {})]}])
+    response = await rest_api.process_chat_message(_request("/goal Save one note"))
+    assert len(calls) == 1 and response.metadata["goal"]["paused"]
+    assert "Note saved." in response.response and GOAL_CHECKPOINT not in response.response
+
+
+@pytest.mark.asyncio
+async def test_duplicate_checkpoint_pauses_and_partial_control_text_stays_hidden(monkeypatch):
+    from shared.adk_state import GOAL_CHECKPOINT
+
+    checkpoint = "Survey complete.\n" + GOAL_CHECKPOINT
+    monkeypatch.setenv("AUTOYOU_TURN_MAX_CONTINUATIONS", "4")
+    _, calls = _scripted_model(monkeypatch, [{"text": checkpoint, "snapshots": [checkpoint[:-4], checkpoint]}])
+    chunks = []
+    response = await rest_api.process_chat_message(_request("/goal Compare the reports"), on_chunk=chunks.append)
+    assert len(calls) == 2
+    assert response.metadata["goal"] == {"steps": 2, "paused": True}
+    assert response.response.count("Survey complete.") == 1
+    assert "[[goal" not in str(chunks) and "[[goal" not in response.response

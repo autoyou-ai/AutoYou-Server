@@ -18,12 +18,13 @@ __license__ = "AutoYou Source-Available License v1.5 (AI training prohibited)"
 
 
 import asyncio
+import json
 import logging
 import os
 import ssl as _ssl
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence
 
 import aiohttp
 
@@ -381,6 +382,37 @@ async def inspect_ollama_capabilities(ollama_api: str, model_name: str) -> Dict[
         }
 
 
+async def _read_chat_stream(lines, on_preview: Callable[[str], Awaitable[None]], preserve_thinking: bool):
+    """Consume Ollama NDJSON lines. Only a done frame can commit a history turn."""
+    from shared.chat_preview import MAX_PREVIEW
+
+    answer, thoughts = [], []
+    size = 0
+    next_update = 0.0
+    async for line in lines:
+        if not line.strip():
+            continue
+        frame = json.loads(line)
+        if not isinstance(frame, dict) or frame.get("error"):
+            raise OllamaGatewayError("Ollama interrupted the response.")
+        message = frame.get("message", {})
+        if not isinstance(message, dict) or not isinstance(message.get("content", ""), str):
+            raise OllamaGatewayError("Ollama returned an unexpected response.")
+        if preserve_thinking and isinstance(message.get("thinking"), str):
+            thoughts.append(message["thinking"])
+        piece = message.get("content", "")
+        if piece:
+            answer.append(piece)
+            size += len(piece)
+        if frame.get("done") is True:
+            return {**frame, "message": {"content": "".join(answer), "thinking": "".join(thoughts)}}
+        now = time.monotonic()
+        if piece and now >= next_update and size <= MAX_PREVIEW:
+            next_update = now + (0.2 if size < 4096 else 0.65)
+            await on_preview("".join(answer))
+    raise OllamaGatewayError("Ollama did not complete the response.")
+
+
 async def call_ollama_gateway(
     *,
     ollama_api: str,
@@ -391,6 +423,7 @@ async def call_ollama_gateway(
     response_format: Optional[Mapping[str, Any]] = None,
     timeout: float = 120.0,
     preserve_thinking: bool = False,
+    on_preview: Optional[Callable[[str], Awaitable[None]]] = None,
 ) -> Dict[str, Any]:
     """Send one native ``/api/chat`` request and return its plain reply metadata."""
     base = _base_url(ollama_api)
@@ -398,7 +431,7 @@ async def call_ollama_gateway(
     payload: Dict[str, Any] = {
         "model": selected_model,
         "messages": [dict(message) for message in messages],
-        "stream": False,
+        "stream": on_preview is not None,
     }
     if think is not None:
         payload["think"] = think
@@ -427,7 +460,10 @@ async def call_ollama_gateway(
             async with session.post(f"{base}/api/chat", json=payload) as response:
                 if response.status >= 400:
                     raise OllamaGatewayError(f"Ollama returned HTTP {response.status}.")
-                data = await response.json()
+                if on_preview is None:
+                    data = await response.json()
+                else:
+                    data = await _read_chat_stream(response.content, on_preview, preserve_thinking)
     except asyncio.CancelledError:
         raise
     except OllamaGatewayError:
@@ -471,6 +507,7 @@ async def call_ollama_with_history(
     images: Optional[Sequence[str]] = None,
     attachment_text: str = "",
     preserve_thinking: bool = False,
+    on_preview: Optional[Callable[[str], Awaitable[None]]] = None,
 ) -> Dict[str, Any]:
     """Run one native chat turn while maintaining the host's in-memory session."""
     thinking_source = ""
@@ -493,6 +530,7 @@ async def call_ollama_with_history(
             think=think,
             timeout=timeout,
             preserve_thinking=bool(thinking_source),
+            **({"on_preview": on_preview} if on_preview else {}),
         )
     except asyncio.CancelledError:
         store.discard_turn(session_id, turn)

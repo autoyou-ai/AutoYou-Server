@@ -108,6 +108,8 @@ from shared.adk_state import (
     AUTOYOU_SCHEDULED_TASK_STATE_KEY,
     AUTOYOU_TURN_ATTACHMENTS_STATE_KEY,
     AUTOYOU_TURN_CONTINUATION_STATE_KEY,
+    AUTOYOU_GOAL_REMAINING_STATE_KEY,
+    GOAL_CHECKPOINT,
 )
 from shared.session_execution import create_text_llm_response, create_tool_call_llm_response
 from shared.secure_storage import SecureStorageError
@@ -4890,6 +4892,21 @@ def _turn_continuation_note(callback_context: Any) -> str:
         attempt = int((state.get(AUTOYOU_TURN_CONTINUATION_STATE_KEY) if state is not None else 0) or 0)
     except (AttributeError, TypeError, ValueError):
         attempt = 0
+    try:
+        remaining = int(state.get(AUTOYOU_GOAL_REMAINING_STATE_KEY, -1)) if state is not None else -1
+    except (AttributeError, TypeError, ValueError):
+        remaining = -1
+    if remaining >= 0:
+        return (
+            "The user started a /goal task. Work toward the stated result, preserving the user's "
+            "permissions. Use the session history to continue from completed steps. Never repeat an "
+            "action or claim unverified success. Report concrete results in Markdown, in the user's "
+            "language. If blocked, state what is missing and stop. "
+            + (f"For unfinished read-only work you may give a concise progress update ending with "
+               f"{GOAL_CHECKPOINT} on its own last line to request another step ({remaining} remaining). "
+               "Omit this marker on completion or after an action that changes anything."
+               if remaining else "This is the last step. Summarize the results and any remaining work.")
+        )
     return _TURN_CONTINUATION_NOTE if attempt > 0 else ""
 
 

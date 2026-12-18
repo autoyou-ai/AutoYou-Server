@@ -12,6 +12,50 @@ The console configures the AI engine and the speech engine on two screens in `as
 
 ---
 
+## Chat previews and limits
+
+**Chat & History** keeps a single live answer under its question. You can type the
+next message while the previous one runs. **Stop** targets the active request.
+The **...** menu copies the original Markdown, selects the rendered text, and
+offers sharing when the browser supports it. Preview a `.md` file to read up to
+128 KB in the console. An external Markdown image loads only when you choose its
+link. Unsent text stays in tab storage per conversation, including drafts of
+new chats. Reselect unsent files after a reload. Signing out clears drafts in
+this tab.
+
+Interactive AutoYou agent requests ask for server-sent events. The native Ollama
+gateway reads the model's incremental response. A provider that sends only a final
+answer will display it when ready. The server batches text updates, slows them
+down for long messages and limits the preview to 32,768 characters. The final
+answer replaces it. Set `AUTOYOU_CHAT_STREAM=0` before starting the server to
+turn off incremental model generation on these paths. Progress and completed
+messages can still arrive. Preview text excludes model thought parts. The saved
+thinking preference still applies to supported models.
+
+For an AutoYou agent request beginning with `/goal ` and a task, the agent can
+request further read-only steps and report progress in the same answer. A
+repeated checkpoint or a tool that may have changed something stops automatic
+continuation. `AUTOYOU_TURN_MAX_CONTINUATIONS` controls extra steps for goals
+and ordinary unfinished replies. It defaults to 3 and accepts 0 through 5.
+A goal runs in the current turn. It does not create a scheduled task or grant
+additional tool permissions. Direct gateways handle the prompt themselves.
+
+Leaving a conversation or navigating away from Chat ends a console voice call
+and stops microphone capture. On an active call with AI voice replies enabled,
+Android, iOS, Chrome and the console request temporary captions. RealtimeSTT
+can show the first 12 seconds of an utterance, about once a second. Captions
+are suppressed during a spoken reply, while segmentation is held and in
+wake-word calls. They expire automatically and never enter chat history or
+trigger actions. Final-only recognizers still send the completed transcript.
+Speech synthesis uses the completed reply.
+
+Model input depends on provider capabilities. The native Ollama gateway can
+send images and WAV audio when the model advertises those capabilities. For a
+recorded voice note, the local speech recognizer supplies the transcript when
+available. An audio-capable model can also receive the first 30 seconds of the
+note. The agent path can use transcripts or sampled video frames. Live answer
+previews do not enable microphone access.
+
 ## AI screen
 
 ### Providers (`renderAiProviderSettingsBody()`)

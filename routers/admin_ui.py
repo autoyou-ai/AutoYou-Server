@@ -2168,6 +2168,14 @@ def register_routes(
             return auth_error
         return server._json_response_no_store(await server._software_update_status_payload(apply=True))
 
+    @admin_app.get("/assets/chat-rich.css")
+    async def chat_rich_css_asset():
+        return server._admin_ui_asset_response(server._resolve_admin_ui_asset("chat-rich.css"), "text/css")
+
+    @admin_app.get("/assets/chat-rich.js")
+    async def chat_rich_js_asset():
+        return server._admin_ui_asset_response(server._resolve_admin_ui_asset("chat-rich.js"), "text/javascript")
+
     @admin_app.get("/assets/admin-ui.css")
     async def admin_ui_css_asset():
         return server._admin_ui_asset_response(server._admin_ui_css_file(), "text/css")

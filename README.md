@@ -318,6 +318,16 @@ under its own plan and sees the prompts you send to it. The built-in model libra
 download, and switch local models, and the Model Picker agent recommends one that fits your
 hardware.
 
+In **Chat & History**, open a message's **...** menu to copy the Markdown or select
+the formatted text. You can preview Markdown attachments and play voice notes in
+the conversation. A draft stays with its conversation in the current browser tab.
+
+Interactive agent chat and the native Ollama gateway can show an answer as it is
+written. With AutoYou agents, start a multi-step request with `/goal`, for example
+`/goal Compare the reports and list unresolved questions`. The agent can continue
+read-only work for up to three extra steps by default. See
+[chat previews and limits](docs/admin-ui/ai-and-speech.mdx#chat-previews-and-limits).
+
 Small and quantized local models get help to stay accurate: an offline intent classifier sends
 common requests straight to the right agent, and a compact routing mode keeps the tool list
 short. See [how small models are kept on track](autoyou_agents/README.md#small-local-models).

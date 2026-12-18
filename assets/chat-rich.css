@@ -1,0 +1,47 @@
+/* Copyright (c) 2026 OpenStorey LLC. All rights reserved.
+   Licensed under the AutoYou Source-Available License. */
+.ay-rich, .ay-file {
+    --wash: color-mix(in srgb, currentColor 7%, transparent);
+    --rule: color-mix(in srgb, currentColor 17%, transparent);
+    min-width: 0; max-width: 100%; line-height: 1.6; white-space: normal;
+    overflow-wrap: anywhere; text-align: start; user-select: text; -webkit-user-select: text;
+}
+.ay-rich > :is(h1,h2,h3,h4,h5,h6) { margin: 1.1em 0 .38em; line-height: 1.3; color: inherit; font-weight: 680; }
+.ay-rich h1 { font-size: 1.43em; }
+.ay-rich h2 { font-size: 1.24em; }
+.ay-rich :is(h3,h4,h5,h6) { font-size: 1.09em; }
+.ay-rich > :is(ul,ol,p,blockquote,.ay-code,.ay-table) { margin: .72em 0; }
+.ay-rich > :first-child { margin-top: 0; }
+.ay-rich > :last-child { margin-bottom: 0; }
+.ay-rich :is(ul,ol) { padding-inline-start: 1.55em; }
+.ay-rich li + li { margin-top: .25em; }
+.ay-rich p, .ay-rich li { white-space: pre-wrap; }
+.ay-rich hr { border: 0; border-top: 1px solid var(--rule); margin: 1em 0; }
+.ay-rich blockquote { padding-inline-start: .9em; border-inline-start: 3px solid var(--rule); }
+.ay-rich a { color: var(--chat-link, inherit); text-decoration: underline; text-underline-offset: .18em; }
+.ay-rich img { display: block; max-width: 100%; max-height: min(60vh, 38rem); object-fit: contain; border-radius: .7em; }
+.ay-rich code { padding: .1em .34em; border-radius: .35em; background: var(--wash); font: .91em/1.55 ui-monospace, Consolas, monospace; }
+.ay-rich .ay-code, .ay-table { min-width: 0; border: 1px solid var(--rule); border-radius: .75em; overflow: hidden; }
+.ay-code > div { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .4em; padding: .42em .9em; background: var(--wash); font-size: .87em; }
+.ay-rich pre, .ay-file pre { margin: 0; padding: .9em; overflow: auto; white-space: pre; text-align: left; direction: ltr; tab-size: 4; }
+.ay-rich pre code { background: none; padding: 0; color: inherit; }
+.ay-rich .ay-table { overflow-x: auto; }
+.ay-rich table { border-collapse: collapse; width: 100%; font-size: .94em; }
+.ay-rich :is(th,td) { padding: .48em .78em; border: 1px solid var(--rule); text-align: start; min-width: 5em; }
+.ay-rich th { background: var(--wash); }
+.ay-file { margin-top: .45em; }
+.ay-file > div { max-height: min(50vh, 28rem); overflow: auto; padding: .65em; border-radius: .6em; background: var(--wash); }
+.ay-file > summary, .ay-actions > summary { cursor: pointer; width: fit-content; padding: .3em; font-weight: 600; }
+.ay-actions { position: relative; display: inline-block; margin-inline-start: auto; font-size: 13px; line-height: 1.2; white-space: normal; color: inherit; }
+.ay-actions > summary { list-style: none; padding: 4px 9px 8px; letter-spacing: .14em; border-radius: 8px; }
+.ay-actions > summary::-webkit-details-marker { display: none; }
+.ay-actions > div { position: absolute; inset-inline-end: 0; z-index: 4; display: grid; min-width: 6.4rem; padding: .25rem; border-radius: .75rem; background: Canvas; color: CanvasText; box-shadow: 0 3px 18px #0003; border: 1px solid #8885; }
+.ay-actions.ay-above > div { bottom: 100%; }
+.ay-actions.ay-start > div { left: 0; right: auto; }
+.ay-actions:not([open]) > div, .ay-actions > span[hidden] { display: none; }
+.ay-actions button, .ay-code button { font: inherit; color: inherit; padding: .35em .56em; border: none; border-radius: .46em; background: transparent; cursor: pointer; text-align: start; }
+.ay-actions button { min-height: 34px; }
+.ay-actions button:hover, .ay-actions summary:hover, .ay-code button:hover { background: color-mix(in srgb, currentColor 9%, transparent); }
+@media (pointer: coarse) {
+    .ay-actions button, .ay-actions summary, .ay-code button { min-height: 42px; min-width: 42px; box-sizing: border-box; }
+}

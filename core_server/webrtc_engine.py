@@ -28,6 +28,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Opti
 # build, different cwd) silently disabled the game inside a blanket except.
 # `shared` is a real package and carries no project-internal imports.
 from shared import game_catalog, game_ping_pong
+from shared.chat_preview import ChatPreview
 from shared.chat_stop_control import stop_acknowledgment, stop_target_error
 from shared.game_input import GameInputHub, describe_game_input, normalize_game_input
 from shared.datachannel_manager import (
@@ -897,6 +898,24 @@ class WebRTCManager:
     async def _publish_voice_call_status(self, session_id: str, payload: Dict[str, Any]) -> None:
         raw_payload = dict(payload or {}) if isinstance(payload, dict) else {}
         event_name = str(raw_payload.get("event") or "readiness").strip().lower() or "readiness"
+        if event_name == "transcript_preview":
+            # A partial utterance is private to this exact live transport. It
+            # cannot enter readiness caches, replay queues or the command path.
+            audio = _runtime.STATE.audio_managers.get(session_id)
+            channel = self.datachannel_managers.get(session_id)
+            if (raw_payload.get("_session") is None or raw_payload["_session"] is not getattr(audio, "_caption_session", None)
+                    or not self.voice_call_client_active_by_session.get(session_id)
+                    or self._assistant_gates_calls(session_id) or not self._datachannel_manager_is_live(channel)):
+                return
+            try:
+                await channel.send_message(_runtime.create_voice_call_control_message(
+                    payload={"event": event_name, "detail": str(raw_payload.get("detail") or "")[-320:],
+                             "timestamp_ms": int(_runtime.time.time() * 1000), "platform": "server"},
+                    session_id=session_id, user_id=_runtime.get_configured_server_name(),
+                ))
+            except Exception:
+                _runtime.LOGGER.debug("Dropped an interim transcript on a closing channel")
+            return
         if event_name == "playback":
             existing = self.voice_call_playback_by_session.get(session_id)
         else:
@@ -9296,7 +9315,7 @@ class WebRTCManager:
 
             progress_state = {"last_sent_at": _runtime.time.monotonic()}
             execution_state = {"queue_position": 0}
-            current_bubble = []
+            preview = ChatPreview()
 
             async def _on_execution_status(status) -> None:
                 execution_state["queue_position"] = int(getattr(status, "queue_position", 0) or 0)
@@ -9356,7 +9375,7 @@ class WebRTCManager:
                 if chunk.get("_autoyou_stream_reset"):
                     # What streamed so far only announced a step and the turn
                     # is continuing: the next text replaces it, not joins it.
-                    current_bubble.clear()
+                    preview.update(chunk)
                     return
                 if chunk.get("_autoyou_progress"):
                     now = _runtime.time.monotonic()
@@ -9380,25 +9399,20 @@ class WebRTCManager:
                     await _send_live_chat_message(progress_response)
                     return
 
-                parts = chunk.get("message", {}).get("parts", [])
-                for p in parts:
-                    if "text" in p:
-                        current_bubble.append(p["text"])
-                        partial_msg = "".join(current_bubble)
-
-                        live_response = _runtime.create_chat_message(
-                            message=partial_msg,
-                            session_id=session_id,
-                            user_id=_runtime.get_configured_server_name(),
-                            context=[],
-                            metadata={
-                                "source": "ai_agent",
-                                "original_message_id": message_id,
-                                "is_streaming": True,
-                                **_runtime._build_conversation_metadata(identity, reset=start_new_thread),
-                            }
-                        )
-                        await _send_live_chat_message(live_response)
+                if preview.update(chunk) and preview.text:
+                    live_response = _runtime.create_chat_message(
+                        message=preview.text,
+                        session_id=session_id,
+                        user_id=_runtime.get_configured_server_name(),
+                        context=[],
+                        metadata={
+                            "source": "ai_agent",
+                            "original_message_id": message_id,
+                            "is_streaming": True,
+                            **_runtime._build_conversation_metadata(identity, reset=start_new_thread),
+                        }
+                    )
+                    await _send_live_chat_message(live_response)
 
             async def _send_immediate_media_reply(attachments: List[Dict[str, Any]]) -> bool:
                 try:
@@ -9738,8 +9752,22 @@ class WebRTCManager:
             async def _on_execution_status(status) -> None:
                 execution_state["queue_position"] = int(getattr(status, "queue_position", 0) or 0)
 
+            voice_preview = ChatPreview()
+
             async def _on_chunk(chunk: Dict[str, Any]) -> None:
                 if not chunk.get("_autoyou_progress"):
+                    if not voice_preview.update(chunk) or not voice_preview.text:
+                        return
+                    # Mirror only on a live channel. Never queue snapshots or play them
+                    # through TTS. The complete turn still owns both audio and history.
+                    manager = self._datachannel_manager_for_session(dc_session_id, require_send_message=True)
+                    if manager and not execution_manager.cancellation_requested(identity):
+                        await manager.send_message(_runtime.create_chat_message(
+                            message=voice_preview.text, session_id=dc_session_id,
+                            user_id=_runtime.get_configured_server_name(), context=[],
+                            metadata={"source": "voice_call", "original_message_id": voice_reply_message_id,
+                                      "is_streaming": True, **_runtime._build_conversation_metadata(identity)},
+                        ))
                     return
                 now = _runtime.time.monotonic()
                 if now - progress_state["last_sent_at"] < 12.0:
@@ -12086,6 +12114,12 @@ class WebRTCManager:
             # Only prepare a voice once the caller has enabled spoken replies.
             for alias in self._ordered_related_session_ids(str(session_id or "")):
                 manager = _runtime.STATE.audio_managers.get(alias)
+                captions = getattr(manager, "set_transcript_previews", None)
+                if callable(captions):
+                    captions(active and not screen_requested and screen_mode != "game"
+                             and payload.get("transcript_previews") is True
+                             and not self._assistant_gates_calls(alias)
+                             and _runtime._get_ai_audio_replies_enabled(cfg=live_cfg))
                 set_call = getattr(manager, "set_voice_call_active", None)
                 if callable(set_call):
                     set_call(active and not screen_requested and screen_mode != "game"
