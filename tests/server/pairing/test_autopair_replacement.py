@@ -253,6 +253,85 @@ async def test_retired_peer_cleanup_preserves_voice_during_replacement_negotiati
     assert manager.session_peers[session_id] is _FakePeerConnection.last_instance
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["pair", "autopair"])
+@pytest.mark.parametrize("provider", ["emotivoice", "custom"])
+@pytest.mark.parametrize("storage_error", [FileNotFoundError, PermissionError])
+async def test_unavailable_voice_storage_does_not_break_pairing(
+    monkeypatch, tmp_path, autoyou_test_root, caplog, kind, provider, storage_error,
+):
+    from pathlib import Path
+    from shared import audio_manager
+
+    manager = server.WebRTCManager()
+    created, tasks = [], []
+    voice_dir = autoyou_test_root / tmp_path.name / "unavailable-voice-store"
+    settings = {"tts": {"provider": provider}}
+    monkeypatch.setenv("AUTOYOU_VOICE_TRAINING_DIR", str(voice_dir))
+    monkeypatch.setattr(server.STATE, "config", server._default_config())
+    monkeypatch.setattr(server.STATE, "audio_managers", {})
+    monkeypatch.setattr(server.STATE, "session_cache", {})
+    monkeypatch.setattr(server, "_speech_config", lambda: settings)
+    monkeypatch.setattr(server, "_get_video_call_audio_enabled", lambda **kwargs: True)
+    monkeypatch.setattr(server, "_get_video_call_agents_disabled", lambda **kwargs: False)
+    monkeypatch.setattr(server, "RTCPeerConnection", _FakePeerConnection)
+    monkeypatch.setattr(server, "RTCSessionDescription", lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(server, "TTSAudioStreamTrack", None)
+    monkeypatch.setattr(server, "_ensure_audio_manager_outbound_tracks", lambda **kwargs: (None, None))
+    monkeypatch.setattr(server, "track_background_task", lambda coro: tasks.append(asyncio.create_task(coro)))
+    monkeypatch.setattr(manager, "_arm_session_establishment_timeout", lambda *args, **kwargs: None)
+    monkeypatch.setattr(_FakePeerConnection, "last_instance", None)
+    original_mkdir = Path.mkdir
+
+    def unavailable_mkdir(path, *args, **kwargs):
+        if path == voice_dir:
+            raise storage_error("synthetic voice storage unavailable")
+        return original_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", unavailable_mkdir)
+
+    def real_audio(on_text, **kwargs):
+        audio = audio_manager.AudioManager(on_text, enable_stt=False, **kwargs)
+        created.append(audio)
+        return audio
+
+    monkeypatch.setattr(server, "AudioManager", real_audio)
+    session = f"synthetic-storage-{kind}-{provider}-{storage_error.__name__}"
+    offer = {"type": "offer", "sdp": AUDIO_OFFER_SDP, "iceServers": []}
+    try:
+        if kind == "pair":
+            server.STATE.session_cache[session] = {"authenticated": True}
+            answer = await manager.handle_session_offer(session, offer)
+        else:
+            answer = await manager.handle_autopair_offer(session, {
+                "offer": offer, "iceServers": [], "_autoyou_pairing_platform": "local",
+                "_autoyou_sender_id": session,
+            })
+        assert answer["type"] == "answer"
+        assert manager.session_peers[session] is _FakePeerConnection.last_instance
+        assert len(created) == 1
+        assert created[0].tts_available is False
+        assert audio_manager.voice_runtime_available(settings) is False
+        assert "storage is unavailable" in caplog.text
+        assert storage_error.__name__ in caplog.text
+        assert not voice_dir.exists()
+
+        monkeypatch.setattr(Path, "mkdir", original_mkdir)
+        created[0].reload_settings()
+        assert voice_dir.is_dir()
+        assert created[0]._current_settings()["tts"]["provider"] == provider
+    finally:
+        for audio in created:
+            audio.close()
+        if _FakePeerConnection.last_instance is not None:
+            await _FakePeerConnection.last_instance.close()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @pytest.mark.asyncio
 async def test_handle_autopair_offer_proceeds_when_stale_cleanup_times_out(monkeypatch):
     manager = server.WebRTCManager()

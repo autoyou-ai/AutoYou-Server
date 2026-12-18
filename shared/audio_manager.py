@@ -948,6 +948,14 @@ def _windows_sapi_rate(speech_rate: int) -> int:
 
 def voice_runtime_available(settings: Dict[str, Any]) -> bool:
     """Return True when the configured voice provider can actually run."""
+    try:
+        return _voice_runtime_available(settings)
+    except OSError:
+        # An offline model drive must not prevent a session or its system voice fallback.
+        return False
+
+
+def _voice_runtime_available(settings: Dict[str, Any]) -> bool:
     normalized = normalize_speech_config(settings or {})
     tts_settings = normalized.get("tts") or {}
     provider = str(tts_settings.get("provider") or "system").strip().lower()
@@ -2173,6 +2181,15 @@ class AudioManager:
         return settings
 
     def _setup_tts(self, settings: Dict[str, Any]):
+        try:
+            self._setup_tts_provider(settings)
+        except OSError as exc:
+            # Voice storage is optional; pairing must still return its transport answer.
+            self.tts_available = False
+            LOGGER.warning("TTS provider %s storage is unavailable (%s)",
+                           settings["tts"]["provider"], type(exc).__name__)
+
+    def _setup_tts_provider(self, settings: Dict[str, Any]):
         provider = settings["tts"]["provider"]
         if provider in {"auto", "native"}:
             self.tts_available = voice_runtime_available(settings)

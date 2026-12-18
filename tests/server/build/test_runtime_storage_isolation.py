@@ -7,6 +7,8 @@ from __future__ import annotations
 import importlib
 from pathlib import Path
 
+import pytest
+
 from autoyou_agents.notes_agent.notes_tool import NotesTool
 import server
 import service_manager
@@ -107,4 +109,73 @@ def test_voice_training_custom_storage_path_is_persisted_under_test_root(autoyou
     import shutil
 
     shutil.rmtree(custom_dir, ignore_errors=True)
+
+
+@pytest.mark.parametrize("source", ["argument", "environment", "persisted"])
+def test_voice_storage_rejects_paths_outside_test_root(monkeypatch, tmp_path, source):
+    from shared import voice_training_storage as storage
+
+    isolated = tmp_path / "test-runtime"
+    simulated_live = tmp_path / "simulated-live"
+    simulated_live.mkdir()
+    live_config = simulated_live / storage.VOICE_TRAINING_STORAGE_CONFIG_FILENAME
+    original = b'{"custom_dir":"synthetic-live-setting"}'
+    live_config.write_bytes(original)
+    outside = simulated_live / "voice-store"
+    monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(isolated))
+    monkeypatch.setenv("AUTOYOU_RUNTIME_ROOT", str(simulated_live))
+    monkeypatch.delenv("AUTOYOU_VOICE_TRAINING_DIR", raising=False)
+    monkeypatch.setattr(storage, "_repo_anchor", lambda: simulated_live / "server.py")
+    monkeypatch.setattr(platform_runtime, "get_user_data_dir", lambda app_name="AutoYou": simulated_live)
+
+    if source == "environment":
+        monkeypatch.setenv("AUTOYOU_VOICE_TRAINING_DIR", str(outside))
+    elif source == "persisted":
+        storage._write_storage_config({"custom_dir": str(outside)})
+
+    with pytest.raises(ValueError, match="AUTOYOU_TEST_ROOT"):
+        if source == "argument":
+            storage.set_voice_training_dir(outside)
+        else:
+            storage.get_voice_training_dir()
+
+    assert not outside.exists()
+    assert live_config.read_bytes() == original
+    assert storage.voice_training_storage_config_path().is_relative_to(isolated)
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_voice_storage_set_and_reset_preserve_live_config(monkeypatch, tmp_path, compiled):
+    from shared import voice_training_storage as storage
+
+    isolated = tmp_path / "test-runtime"
+    simulated_live = tmp_path / "simulated-live"
+    simulated_live.mkdir()
+    live_config = simulated_live / storage.VOICE_TRAINING_STORAGE_CONFIG_FILENAME
+    original = b'{"custom_dir":"synthetic-live-setting"}'
+    live_config.write_bytes(original)
+    monkeypatch.setenv("AUTOYOU_TEST_ROOT", str(isolated))
+    monkeypatch.setenv("AUTOYOU_RUNTIME_ROOT", str(simulated_live))
+    monkeypatch.delenv("AUTOYOU_VOICE_TRAINING_DIR", raising=False)
+    monkeypatch.setattr(platform_runtime, "is_compiled", lambda: compiled)
+    monkeypatch.setattr(storage, "_repo_anchor", lambda: simulated_live / "server.py")
+    monkeypatch.setattr(platform_runtime, "get_user_data_dir", lambda app_name="AutoYou": simulated_live)
+    custom = isolated / "voice-store"
+
+    assert storage.set_voice_training_dir(custom)["active_dir"] == str(custom.resolve())
+    assert storage.voice_training_storage_config_path().is_relative_to(isolated)
+    assert storage.get_voice_training_dir() == custom.resolve()
+    assert Path(storage.reset_voice_training_dir()["active_dir"]).is_relative_to(isolated)
+    assert storage._read_storage_config()["custom_dir"] == ""
+    assert live_config.read_bytes() == original
+
+
+def test_test_bootstrap_discards_inherited_live_voice_storage(tmp_path):
+    inherited = {
+        "AUTOYOU_TEST_ROOT": str(tmp_path),
+        "AUTOYOU_VOICE_TRAINING_DIR": str(tmp_path / "simulated-live-voice"),
+    }
+    platform_runtime.clear_test_runtime_state_overrides(inherited)
+    assert "AUTOYOU_VOICE_TRAINING_DIR" not in inherited
+    assert inherited["AUTOYOU_TEST_ROOT"] == str(tmp_path)
 
